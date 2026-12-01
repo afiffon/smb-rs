@@ -4,9 +4,9 @@ use std::{
 };
 
 use super::ResourceHandle;
-use crate::msg_handler::{OutgoingMessage, ReceiveOptions};
+use crate::msg_handler::{MessageHandler, OutgoingMessage, ReceiveOptions};
 use maybe_async::*;
-use smb_msg::{IoctlBuffer, PipeTransceiveRequest, ReadRequest, WriteRequest};
+use smb_msg::{FileId, IoctlBuffer, PipeTransceiveRequest, ReadRequest, Status, WriteRequest};
 use smb_rpc::{SmbRpcError, interface::*, ndr64::NDR64_SYNTAX_ID, pdu::*};
 pub struct Pipe {
     handle: ResourceHandle,
@@ -27,7 +27,7 @@ impl Pipe {
 
     /// Write raw bytes to the pipe in a single SMB2 WRITE, returning the number
     /// of bytes the server accepted. Empty input returns zero without a request.
-    /// Lengths exceeding `u32::MAX` are rejected.
+    /// Lengths exceeding the negotiated write or single-credit limit are rejected.
     ///
     /// This, together with [`Pipe::read`], lets a caller drive a DCE/RPC dialog
     /// that spans several fragments: the response to a request larger than the
@@ -39,7 +39,11 @@ impl Pipe {
         if data.is_empty() {
             return Ok(0);
         }
-        let length = Self::checked_io_length(data.len())?;
+        let length = Self::checked_io_length(
+            data.len(),
+            self.handle.conn_info.negotiation.max_write_size,
+            self.handle.conn_info.negotiation.caps.large_mtu(),
+        )?;
         const PIPE_OFFSET: u64 = 0;
         let file_id = self.handle.file_id()?;
         let write_result = self
@@ -52,22 +56,38 @@ impl Pipe {
                 ReceiveOptions::new().with_allow_async(true),
             )
             .await?;
-        Ok(write_result.message.content.to_write()?.count as usize)
+        let count = write_result.message.content.to_write()?.count as usize;
+        Self::check_response_length(count, length)?;
+        Ok(count)
     }
 
     /// Read up to `buf.len()` raw bytes from the pipe in a single SMB2 READ,
     /// returning the number of bytes read. See [`Pipe::write`] for why an
     /// external RPC layer needs this. Empty buffers return zero without a request;
-    /// lengths exceeding `u32::MAX` are rejected.
+    /// lengths exceeding the negotiated read or single-credit limit are rejected.
+    /// Partial message reads return their data even when the server reports
+    /// `STATUS_BUFFER_OVERFLOW`; subsequent reads retrieve the remaining bytes.
     pub async fn read(&self, buf: &mut [u8]) -> crate::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let length = Self::checked_io_length(buf.len())?;
+        let length = Self::checked_io_length(
+            buf.len(),
+            self.handle.conn_info.negotiation.max_read_size,
+            self.handle.conn_info.negotiation.caps.large_mtu(),
+        )?;
+        Self::read_from(&*self.handle.handler, self.handle.file_id()?, buf, length).await
+    }
+
+    /// Perform one pipe READ through the message handler and validate its payload.
+    async fn read_from(
+        handler: &impl MessageHandler,
+        file_id: FileId,
+        buf: &mut [u8],
+        length: u32,
+    ) -> crate::Result<usize> {
         const PIPE_OFFSET: u64 = 0;
-        let file_id = self.handle.file_id()?;
-        let read_result = self
-            .handle
+        let read_result = handler
             .send_recvo(
                 ReadRequest {
                     flags: Default::default(),
@@ -77,18 +97,46 @@ impl Pipe {
                     minimum_count: 1,
                 }
                 .into(),
-                ReceiveOptions::new().with_allow_async(true),
+                ReceiveOptions::new()
+                    .with_status(&[Status::Success, Status::BufferOverflow])
+                    .with_allow_async(true),
             )
             .await?;
         let content = read_result.message.content.to_read()?;
-        let n = content.buffer.len().min(buf.len());
+        let n = content.buffer.len();
+        Self::check_response_length(n, length)?;
         buf[..n].copy_from_slice(&content.buffer[..n]);
         Ok(n)
     }
 
-    /// Ensure a raw I/O buffer length fits the SMB2 request's 32-bit field.
-    fn checked_io_length(length: usize) -> crate::Result<u32> {
-        Ok(u32::try_from(length)?)
+    /// Validate the request against the server and connection transfer limits.
+    fn checked_io_length(
+        length: usize,
+        negotiated_max: u32,
+        large_mtu: bool,
+    ) -> crate::Result<u32> {
+        let length = u32::try_from(length)?;
+        let limit = if large_mtu {
+            negotiated_max
+        } else {
+            negotiated_max.min(65536)
+        };
+        if length > limit {
+            return Err(crate::Error::InvalidArgument(format!(
+                "pipe I/O length {length} exceeds the connection limit {limit}"
+            )));
+        }
+        Ok(length)
+    }
+
+    /// Reject a peer that claims to transfer more data than the request allows.
+    fn check_response_length(actual: usize, requested: u32) -> crate::Result<()> {
+        if actual > requested as usize {
+            return Err(crate::Error::InvalidMessage(format!(
+                "pipe I/O response length {actual} exceeds requested length {requested}"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -392,13 +440,118 @@ mod raw_io_tests {
 
     #[test]
     fn raw_io_length_cannot_wrap_the_smb2_length_field() {
-        assert_eq!(Pipe::checked_io_length(0).unwrap(), 0);
+        assert_eq!(Pipe::checked_io_length(0, u32::MAX, true).unwrap(), 0);
         assert_eq!(
-            Pipe::checked_io_length(u32::MAX as usize).unwrap(),
+            Pipe::checked_io_length(u32::MAX as usize, u32::MAX, true).unwrap(),
             u32::MAX
         );
         if let Some(oversized) = (u32::MAX as usize).checked_add(1) {
-            assert!(Pipe::checked_io_length(oversized).is_err());
+            assert!(Pipe::checked_io_length(oversized, u32::MAX, true).is_err());
         }
+    }
+
+    #[test]
+    fn raw_io_respects_negotiated_and_single_credit_limits() {
+        assert_eq!(Pipe::checked_io_length(32768, 32768, true).unwrap(), 32768);
+        assert!(Pipe::checked_io_length(32769, 32768, true).is_err());
+        assert_eq!(
+            Pipe::checked_io_length(65536, 1048576, false).unwrap(),
+            65536
+        );
+        assert!(Pipe::checked_io_length(65537, 1048576, false).is_err());
+        assert!(Pipe::checked_io_length(32769, 32768, false).is_err());
+        assert_eq!(
+            Pipe::checked_io_length(65537, 1048576, true).unwrap(),
+            65537
+        );
+    }
+
+    #[test]
+    fn a_peer_cannot_report_more_bytes_than_requested() {
+        assert!(Pipe::check_response_length(0, 1).is_ok());
+        assert!(Pipe::check_response_length(1, 1).is_ok());
+        assert!(matches!(
+            Pipe::check_response_length(2, 1),
+            Err(crate::Error::InvalidMessage(_))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod partial_read_tests {
+    use super::{FileId, MessageHandler, OutgoingMessage, Pipe, ReceiveOptions, Status};
+    use crate::msg_handler::{IncomingMessage, MessageForm, SendMessageResult};
+    use binrw::BinRead;
+    use maybe_async::maybe_async;
+    use smb_msg::{PlainResponse, ReadResponse};
+    use std::{collections::VecDeque, io::Cursor, sync::Mutex};
+
+    struct PipeResponses(Mutex<VecDeque<(Status, &'static [u8])>>);
+
+    impl MessageHandler for PipeResponses {
+        #[maybe_async]
+        async fn sendo(&self, msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
+            let read = msg.message.content.to_read()?;
+            assert_eq!(read.offset, 0);
+            assert_eq!(read.minimum_count, 1);
+            Ok(SendMessageResult::new(1, None))
+        }
+
+        #[maybe_async]
+        async fn recvo(&self, options: ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
+            let (status, payload) = self.0.lock().unwrap().pop_front().unwrap();
+            // Match the connection handler: a disallowed status consumes the
+            // response but returns an error, losing the partial pipe payload.
+            if !options.status.contains(&status) {
+                return Err(crate::Error::UnexpectedMessageStatus(status as u32));
+            }
+            assert!(options.allow_async);
+            // Parse a real READ response body, including its absolute data offset.
+            let mut bytes = vec![0; 64];
+            bytes.extend_from_slice(&[17, 0, 80, 0]);
+            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&[0; 8]);
+            bytes.extend_from_slice(payload);
+            let mut cursor = Cursor::new(bytes.clone());
+            cursor.set_position(64);
+            let content = ReadResponse::read_le(&mut cursor)?;
+            let mut response = PlainResponse::new(content.into());
+            response.header.status = status as u32;
+            Ok(IncomingMessage::new(
+                response,
+                bytes.into(),
+                MessageForm::default(),
+            ))
+        }
+    }
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn partial_message_reads_retain_every_byte() {
+        let handler = PipeResponses(Mutex::new(VecDeque::from([
+            (Status::BufferOverflow, b"abc".as_slice()),
+            (Status::Success, b"def".as_slice()),
+        ])));
+        let mut response = [0; 6];
+        let first = Pipe::read_from(&handler, FileId::EMPTY, &mut response[..3], 3)
+            .await
+            .unwrap();
+        assert_eq!(first, 3);
+        let rest = Pipe::read_from(&handler, FileId::EMPTY, &mut response[3..], 3)
+            .await
+            .unwrap();
+        assert_eq!(rest, 3);
+        assert_eq!(&response, b"abcdef");
+    }
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn oversized_peer_read_payload_is_rejected_before_copying() {
+        let handler = PipeResponses(Mutex::new(VecDeque::from([(
+            Status::Success,
+            b"ab".as_slice(),
+        )])));
+        let mut destination = [0];
+        let result = Pipe::read_from(&handler, FileId::EMPTY, &mut destination, 1).await;
+        assert!(matches!(result, Err(crate::Error::InvalidMessage(_))));
+        assert_eq!(destination, [0]);
     }
 }

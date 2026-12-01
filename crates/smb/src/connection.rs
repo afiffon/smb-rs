@@ -597,6 +597,19 @@ impl ConnectionMessageHandler {
     const CREDIT_CALC_RATIO: u32 = 65536;
     const CREDITS_PER_MSG_NO_LARGE_MTU: u32 = 1;
 
+    /// Calculate a wire-representable credit charge before acquiring any credits.
+    fn calc_credit_charge(payload_size: u32) -> crate::Result<u16> {
+        payload_size
+            .div_ceil(Self::CREDIT_CALC_RATIO)
+            .max(1)
+            .try_into()
+            .map_err(|_| {
+                Error::InvalidArgument(
+                    "request requires more credits than the SMB2 header can represent".into(),
+                )
+            })
+    }
+
     #[maybe_async]
     async fn process_sequence_outgoing(&self, msg: &mut OutgoingMessage) -> crate::Result<()> {
         if let Some(neg) = self.conn_info.get() {
@@ -605,10 +618,10 @@ impl ConnectionMessageHandler {
                 let cost = if Self::SET_CREDIT_CHARGE_CMDS.contains(&msg.message.header.command) {
                     let send_payload_size = msg.message.content.req_payload_size();
                     let expected_response_payload_size = msg.message.content.expected_resp_size();
-                    (1 + (max(send_payload_size, expected_response_payload_size) - 1)
-                        / Self::CREDIT_CALC_RATIO)
-                        .try_into()
-                        .unwrap()
+                    Self::calc_credit_charge(max(
+                        send_payload_size,
+                        expected_response_payload_size,
+                    ))?
                 } else {
                     1
                 };
@@ -621,7 +634,7 @@ impl ConnectionMessageHandler {
                 // Request additional credits if required: if balance < extra, add to request the diff:
                 let current_pool_size = self.credit_pool.load(Ordering::SeqCst);
                 if current_pool_size < self.credits_backlog {
-                    request += self.credits_backlog - current_pool_size;
+                    request = request.saturating_add(self.credits_backlog - current_pool_size);
                 }
 
                 msg.message.header.credit_charge = cost;
@@ -880,5 +893,21 @@ impl Drop for ConnectionMessageHandler {
         tokio::task::spawn(async move {
             worker.stop().await.ok();
         });
+    }
+}
+
+#[cfg(test)]
+mod credit_tests {
+    use super::ConnectionMessageHandler;
+
+    #[test]
+    fn request_credit_charge_handles_wire_boundaries_without_overflow() {
+        let charge = ConnectionMessageHandler::calc_credit_charge;
+        assert_eq!(charge(0).unwrap(), 1);
+        assert_eq!(charge(65536).unwrap(), 1);
+        assert_eq!(charge(65537).unwrap(), 2);
+        assert_eq!(charge(u32::from(u16::MAX) * 65536).unwrap(), u16::MAX);
+        assert!(charge(u32::from(u16::MAX) * 65536 + 1).is_err());
+        assert!(charge(u32::MAX).is_err());
     }
 }
