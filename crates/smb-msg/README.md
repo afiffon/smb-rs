@@ -18,10 +18,10 @@ Configure the features to your use case: use `server`, `client`, or `both`.
 
 Unknown negotiate contexts retain their wire identifier and raw payload in
 `NegotiateContextType::Unknown` and `NegotiateContextValue::Unknown`.
-Enable `posix` to parse and write the POSIX extensions negotiate context as
-`PosixExtensionsAvailable`. Without this feature, it is preserved as an unknown
-context. This feature provides the message structure; it does not enable POSIX
-filesystem semantics in the client.
+POSIX negotiate and CREATE contexts are supported without a feature flag.
+The client advertises POSIX version one on SMB 3.1.1 connections. Use
+`FileCreateArgs::posix_mode` to request a POSIX open; the client checks that the
+server negotiated support before sending it.
 
 ## Documentation Note
 

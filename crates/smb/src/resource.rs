@@ -37,6 +37,9 @@ pub struct FileCreateArgs {
     pub attributes: FileAttributes,
     pub options: CreateOptions,
     pub desired_access: FileAccessMask,
+    /// Request POSIX semantics with this creation mode. Use `Some(0)` to open
+    /// an existing file. Requires negotiated POSIX extension support.
+    pub posix_mode: Option<u32>,
 }
 
 impl FileCreateArgs {
@@ -46,6 +49,7 @@ impl FileCreateArgs {
             attributes: FileAttributes::new(),
             options: CreateOptions::new(),
             desired_access: access,
+            posix_mode: None,
         }
     }
 
@@ -57,6 +61,7 @@ impl FileCreateArgs {
             attributes,
             options,
             desired_access: FileAccessMask::new().with_generic_all(true),
+            posix_mode: None,
         }
     }
 
@@ -69,6 +74,7 @@ impl FileCreateArgs {
             attributes,
             options,
             desired_access: FileAccessMask::new().with_generic_all(true),
+            posix_mode: None,
         }
     }
 
@@ -81,7 +87,35 @@ impl FileCreateArgs {
             desired_access: FileAccessMask::new()
                 .with_generic_read(true)
                 .with_generic_write(true),
+            posix_mode: None,
         }
+    }
+
+    fn posix_context(
+        &self,
+        supports_posix: bool,
+        share_type: ShareType,
+    ) -> crate::Result<Option<PosixCreateRequest>> {
+        let Some(mode) = self.posix_mode else {
+            return Ok(None);
+        };
+        if !supports_posix {
+            return Err(Error::UnsupportedOperation(
+                "POSIX extensions were not negotiated with the server".into(),
+            ));
+        }
+        if share_type != ShareType::Disk {
+            return Err(Error::InvalidArgument(
+                "POSIX opens require a disk share".into(),
+            ));
+        }
+        Ok(Some(PosixCreateRequest {
+            posix_perms: if self.disposition == CreateDisposition::Open {
+                0
+            } else {
+                mode
+            },
+        }))
     }
 }
 
@@ -123,6 +157,16 @@ impl Resource {
             ));
         }
 
+        let mut contexts = vec![
+            QueryMaximalAccessRequest::default().into(),
+            QueryOnDiskIdReq.into(),
+        ];
+        if let Some(posix) =
+            create_args.posix_context(conn_info.negotiation.supports_posix, share_type)?
+        {
+            contexts.push(posix.into());
+        }
+
         let mut msg = OutgoingMessage::new(
             CreateRequest {
                 requested_oplock_level: OplockLevel::None,
@@ -133,11 +177,7 @@ impl Resource {
                 create_disposition: create_args.disposition,
                 create_options: create_args.options,
                 name: name.into(),
-                contexts: vec![
-                    QueryMaximalAccessRequest::default().into(),
-                    QueryOnDiskIdReq.into(),
-                ]
-                .into(),
+                contexts: contexts.into(),
             }
             .into(),
         );
@@ -175,7 +215,16 @@ impl Resource {
             access,
             share_type,
             conn_info: conn_info.clone(),
+            posix_info: CreateContextResponseData::first_posix(&response.create_contexts).cloned(),
         };
+
+        if create_args.posix_mode.is_some() && handle.posix_info.is_none() {
+            // A successful CREATE still owns a server handle even if POSIX was ignored.
+            handle.close().await?;
+            return Err(Error::UnsupportedOperation(
+                "Server did not acknowledge the POSIX create context".into(),
+            ));
+        }
 
         // Construct specific resource and return it.
 
@@ -270,6 +319,7 @@ pub struct ResourceHandle {
     access: FileAccessMask,
 
     conn_info: Arc<ConnectionInfo>,
+    posix_info: Option<PosixCreateResponse>,
 }
 
 #[maybe_async(AFIT)]
@@ -277,6 +327,11 @@ impl ResourceHandle {
     /// Returns the name of the resource.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// POSIX metadata returned when this resource was opened.
+    pub fn posix_info(&self) -> Option<&PosixCreateResponse> {
+        self.posix_info.as_ref()
     }
 
     /// Returns the creation time of the resource.
@@ -933,5 +988,42 @@ impl Drop for ResourceHandle {
                 log::error!("Error closing file: {e}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CreateDisposition, Error, FileCreateArgs, ShareType};
+
+    #[test]
+    fn posix_create_requires_negotiation() {
+        let mut args = FileCreateArgs::default();
+        assert!(
+            args.posix_context(false, ShareType::Disk)
+                .unwrap()
+                .is_none()
+        );
+        args.posix_mode = Some(0o644);
+        assert!(matches!(
+            args.posix_context(false, ShareType::Disk),
+            Err(Error::UnsupportedOperation(_))
+        ));
+        assert!(args.posix_context(true, ShareType::Pipe).is_err());
+        args.disposition = CreateDisposition::Create;
+        assert_eq!(
+            args.posix_context(true, ShareType::Disk)
+                .unwrap()
+                .unwrap()
+                .posix_perms,
+            0o644
+        );
+        args.disposition = CreateDisposition::Open;
+        assert_eq!(
+            args.posix_context(true, ShareType::Disk)
+                .unwrap()
+                .unwrap()
+                .posix_perms,
+            0
+        );
     }
 }

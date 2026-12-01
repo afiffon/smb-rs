@@ -305,6 +305,7 @@ impl Connection {
             signing_algo: None,
             encryption_cipher: None,
             compression: None,
+            supports_posix: false,
             dialect_rev,
         };
 
@@ -393,6 +394,10 @@ impl Connection {
                 }
                 .into(),
                 SigningCapabilities { signing_algorithms }.into(),
+                PosixExtensionsAvailable {
+                    posix_tag: PosixExtensionsAvailable::VERSION_1,
+                }
+                .into(),
             ];
             // QUIC
             #[cfg(feature = "quic")]

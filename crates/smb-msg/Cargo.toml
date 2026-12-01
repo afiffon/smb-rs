@@ -18,7 +18,6 @@ default = ["both"]
 client = []
 server = []
 both = ["client", "server"]
-posix = []
 
 [dependencies]
 smb-dtyp = { workspace = true }
