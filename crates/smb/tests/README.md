@@ -20,3 +20,17 @@ Then, you can run the tests as usual, using `cargo test`.
 > and use the `SMB_RUST_TESTS_SERVER=HOST:PORT` environment variable
 > to specify the new port.
 > The same goes for the IP address, if necessary.
+
+## POSIX extensions
+
+The POSIX integration test needs Samba 4.22+ with `smb3 unix extensions = yes`.
+Rebuild the test image to use a recent server, then run the opt-in test:
+
+```bash
+docker compose up -d --build tests
+cargo test -p smb --features test-posix --test posix
+```
+
+This checks negotiation, creates a file with POSIX permissions, verifies the
+returned metadata, reopens it with POSIX semantics, and deletes it. The test also
+supports the synchronous threading models through `maybe_async`.

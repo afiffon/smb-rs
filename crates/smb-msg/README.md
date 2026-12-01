@@ -16,13 +16,6 @@ See the documentation of the crate for more information.
 
 Configure the features to your use case: use `server`, `client`, or `both`.
 
-Unknown negotiate contexts retain their wire identifier and raw payload in
-`NegotiateContextType::Unknown` and `NegotiateContextValue::Unknown`.
-POSIX negotiate and CREATE contexts are supported without a feature flag.
-The client advertises POSIX version one on SMB 3.1.1 connections. Use
-`FileCreateArgs::posix_mode` to request a POSIX open; the client checks that the
-server negotiated support before sending it.
-
 ## Documentation Note
 
 Documentation for most of the structures in this crate is based on the official Microsoft documentation,

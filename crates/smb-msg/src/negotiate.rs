@@ -234,49 +234,14 @@ macro_rules! negotiate_context_type {
 /// Negotiate context type identifiers.
 ///
 /// Reference: MS-SMB2 2.2.3.1
-#[derive(Debug, PartialEq, Eq)]
+#[derive(BinRead, BinWrite, Debug, PartialEq, Eq)]
 pub enum NegotiateContextType {
     $(
+        #[brw(magic = $id)]
         $name,
     )+
     /// An unrecognized context type, retaining its wire identifier.
     Unknown(u16),
-}
-
-impl BinRead for NegotiateContextType {
-    type Args<'a> = ();
-
-    fn read_options<R: binrw::io::Read + binrw::io::Seek>(
-        reader: &mut R,
-        endian: binrw::Endian,
-        (): Self::Args<'_>,
-    ) -> binrw::BinResult<Self> {
-        Ok(match u16::read_options(reader, endian, ())? {
-            $(
-                $id => Self::$name,
-            )+
-            id => Self::Unknown(id),
-        })
-    }
-}
-
-impl BinWrite for NegotiateContextType {
-    type Args<'a> = ();
-
-    fn write_options<W: binrw::io::Write + binrw::io::Seek>(
-        &self,
-        writer: &mut W,
-        endian: binrw::Endian,
-        (): Self::Args<'_>,
-    ) -> binrw::BinResult<()> {
-        let id: u16 = match self {
-            $(
-                Self::$name => $id,
-            )+
-            Self::Unknown(id) => *id,
-        };
-        id.write_options(writer, endian, ())
-    }
 }
 
 /// Negotiate context values.
@@ -365,14 +330,14 @@ gen_impl_for_neg_msg_type!(NegotiateResponse);
 }
 
 negotiate_context_type!(
-    PreauthIntegrityCapabilities = 0x0001,
-    EncryptionCapabilities = 0x0002,
-    CompressionCapabilities = 0x0003,
-    NetnameNegotiateContextId = 0x0005,
-    TransportCapabilities = 0x0006,
-    RdmaTransformCapabilities = 0x0007,
-    SigningCapabilities = 0x0008,
-    PosixExtensionsAvailable = 0x0100,
+    PreauthIntegrityCapabilities = 0x0001u16,
+    EncryptionCapabilities = 0x0002u16,
+    CompressionCapabilities = 0x0003u16,
+    NetnameNegotiateContextId = 0x0005u16,
+    TransportCapabilities = 0x0006u16,
+    RdmaTransformCapabilities = 0x0007u16,
+    SigningCapabilities = 0x0008u16,
+    PosixExtensionsAvailable = 0x0100u16,
 );
 
 /// POSIX extension version offered during SMB negotiation.
@@ -385,10 +350,7 @@ pub struct PosixExtensionsAvailable {
 }
 
 impl PosixExtensionsAvailable {
-    pub const VERSION_1: [u8; 16] = [
-        0x93, 0xad, 0x25, 0x50, 0x9c, 0xb4, 0x11, 0xe7, 0xb4, 0x23, 0x83, 0xde, 0x96, 0x8b, 0xcd,
-        0x7c,
-    ];
+    pub const VERSION_1: [u8; 16] = hex_literal::hex!("93ad25509cb411e7b42383de968bcd7c");
 }
 
 /// Hash algorithms for pre-authentication integrity.

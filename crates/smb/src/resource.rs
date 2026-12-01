@@ -31,15 +31,50 @@ pub use pipe::*;
 
 type Upstream = HandlerReference<TreeMessageHandler>;
 
-#[derive(Default)]
+/// Arguments for creating or opening a resource (MS-SMB2 2.2.13).
+/// Start with a `make_*` constructor or [`Default`], then customize with setters
+/// or `with_*` methods.
+///
+/// ```
+/// use smb::{FileCreateArgs, PosixMode};
+/// let mode = PosixMode::new().with_owner_read(true).with_owner_write(true);
+/// let args = FileCreateArgs::make_create_new(Default::default(), Default::default())
+///     .with_posix_mode(Some(mode));
+/// assert_eq!(args.posix_mode(), Some(mode));
+/// ```
+#[derive(Clone, getset::CopyGetters, getset::Setters, getset::WithSetters)]
+#[getset(get_copy = "pub", set = "pub", set_with = "pub")]
 pub struct FileCreateArgs {
-    pub disposition: CreateDisposition,
-    pub attributes: FileAttributes,
-    pub options: CreateOptions,
-    pub desired_access: FileAccessMask,
-    /// Request POSIX semantics with this creation mode. Use `Some(0)` to open
+    /// How to handle an existing resource or a missing resource.
+    pub(crate) disposition: CreateDisposition,
+    /// Attributes to apply when creating the resource.
+    pub(crate) attributes: FileAttributes,
+    /// Options controlling how the resource is opened, such as directory access.
+    pub(crate) options: CreateOptions,
+    /// Access requested for this handle, independently of access allowed to other opens.
+    pub(crate) desired_access: FileAccessMask,
+    /// Access allowed to other opens. Defaults to shared read/write/delete access.
+    /// Empty flags request exclusive access. Ignored for pipe and printer shares.
+    pub(crate) share_access: ShareAccessFlags,
+    /// Request POSIX semantics with this creation mode. Use `Some(PosixMode::new())` to open
     /// an existing file. Requires negotiated POSIX extension support.
-    pub posix_mode: Option<u32>,
+    pub(crate) posix_mode: Option<PosixMode>,
+}
+
+impl Default for FileCreateArgs {
+    fn default() -> Self {
+        Self {
+            disposition: CreateDisposition::default(),
+            attributes: FileAttributes::new(),
+            options: CreateOptions::new(),
+            desired_access: FileAccessMask::new(),
+            share_access: ShareAccessFlags::new()
+                .with_read(true)
+                .with_write(true)
+                .with_delete(true),
+            posix_mode: None,
+        }
+    }
 }
 
 impl FileCreateArgs {
@@ -49,7 +84,7 @@ impl FileCreateArgs {
             attributes: FileAttributes::new(),
             options: CreateOptions::new(),
             desired_access: access,
-            posix_mode: None,
+            ..Default::default()
         }
     }
 
@@ -61,7 +96,7 @@ impl FileCreateArgs {
             attributes,
             options,
             desired_access: FileAccessMask::new().with_generic_all(true),
-            posix_mode: None,
+            ..Default::default()
         }
     }
 
@@ -74,7 +109,7 @@ impl FileCreateArgs {
             attributes,
             options,
             desired_access: FileAccessMask::new().with_generic_all(true),
-            posix_mode: None,
+            ..Default::default()
         }
     }
 
@@ -87,7 +122,7 @@ impl FileCreateArgs {
             desired_access: FileAccessMask::new()
                 .with_generic_read(true)
                 .with_generic_write(true),
-            posix_mode: None,
+            ..Default::default()
         }
     }
 
@@ -111,7 +146,7 @@ impl FileCreateArgs {
         }
         Ok(Some(PosixCreateRequest {
             posix_perms: if self.disposition == CreateDisposition::Open {
-                0
+                PosixMode::new()
             } else {
                 mode
             },
@@ -132,15 +167,13 @@ impl Resource {
         name: &str,
         upstream: &Upstream,
         create_args: &FileCreateArgs,
+        share_access: ShareAccessFlags,
         conn_info: &Arc<ConnectionInfo>,
         share_type: ShareType,
         is_dfs: bool,
     ) -> crate::Result<Resource> {
         let share_access = if share_type == ShareType::Disk {
-            ShareAccessFlags::new()
-                .with_read(true)
-                .with_write(true)
-                .with_delete(true)
+            share_access
         } else {
             ShareAccessFlags::new()
         };
@@ -993,7 +1026,7 @@ impl Drop for ResourceHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::{CreateDisposition, Error, FileCreateArgs, ShareType};
+    use super::{CreateDisposition, Error, FileCreateArgs, PosixMode, ShareType};
 
     #[test]
     fn posix_create_requires_negotiation() {
@@ -1003,26 +1036,28 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        args.posix_mode = Some(0o644);
+        args.set_posix_mode(Some(PosixMode::from_mode(0o644)));
         assert!(matches!(
             args.posix_context(false, ShareType::Disk),
             Err(Error::UnsupportedOperation(_))
         ));
         assert!(args.posix_context(true, ShareType::Pipe).is_err());
-        args.disposition = CreateDisposition::Create;
+        args.set_disposition(CreateDisposition::Create);
         assert_eq!(
             args.posix_context(true, ShareType::Disk)
                 .unwrap()
                 .unwrap()
-                .posix_perms,
+                .posix_perms
+                .mode(),
             0o644
         );
-        args.disposition = CreateDisposition::Open;
+        args.set_disposition(CreateDisposition::Open);
         assert_eq!(
             args.posix_context(true, ShareType::Disk)
                 .unwrap()
                 .unwrap()
-                .posix_perms,
+                .posix_perms
+                .mode(),
             0
         );
     }

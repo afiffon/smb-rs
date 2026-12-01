@@ -237,9 +237,10 @@ impl DialectMethods for Smb311 {
         if let Some(posix) = posix
             && posix.posix_tag != PosixExtensionsAvailable::VERSION_1
         {
-            return Err(Error::NegotiationError(
-                "Unsupported POSIX extension version received".into(),
-            ));
+            return Err(Error::NegotiationError(format!(
+                "Unsupported POSIX extension version received: {:02x?}",
+                posix.posix_tag
+            )));
         }
 
         state.signing_algo = signing_algo.copied();

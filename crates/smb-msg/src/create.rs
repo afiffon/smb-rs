@@ -531,13 +531,46 @@ make_create_context!(
     posix: b"\x93\xAD\x25\x50\x9C\xB4\x11\xE7\xB4\x23\x83\xDE\x96\x8B\xCD\x7C", PosixCreateRequest, PosixCreateResponse;
 );
 
+/// UNIX permission and file-type bits carried by POSIX create contexts.
+#[smb_dtyp::mbitfield]
+pub struct PosixMode {
+    pub other_execute: bool,
+    pub other_write: bool,
+    pub other_read: bool,
+    pub group_execute: bool,
+    pub group_write: bool,
+    pub group_read: bool,
+    pub owner_execute: bool,
+    pub owner_write: bool,
+    pub owner_read: bool,
+    pub sticky: bool,
+    pub set_gid: bool,
+    pub set_uid: bool,
+    /// UNIX file-type bits from the server's metadata.
+    pub file_type: B4,
+    #[skip]
+    __: B16,
+}
+
+impl PosixMode {
+    /// Construct a mode from its UNIX octal representation, such as `0o644`.
+    pub fn from_mode(mode: u32) -> Self {
+        Self::from_bytes(mode.to_le_bytes())
+    }
+
+    /// Return the UNIX mode bits, suitable for octal formatting.
+    pub fn mode(self) -> u32 {
+        u32::from_le_bytes(self.into_bytes())
+    }
+}
+
 /// POSIX permissions requested for a new file or directory.
 ///
 /// Reference: POSIX-SMB2 2.2.13.2.16
 #[smb_request_binrw]
 pub struct PosixCreateRequest {
     /// Creation mode. Must be zero when opening an existing file.
-    pub posix_perms: u32,
+    pub posix_perms: PosixMode,
 }
 
 /// POSIX metadata returned for an open.
@@ -548,7 +581,7 @@ pub struct PosixCreateRequest {
 pub struct PosixCreateResponse {
     pub number_of_links: u32,
     pub reparse_tag: u32,
-    pub posix_perms: u32,
+    pub posix_perms: PosixMode,
     pub owner_sid: SID,
     pub group_sid: SID,
 }
@@ -899,11 +932,14 @@ mod tests {
     type PosixRequestContexts = ChainedItemList<CreateContextRequest, 8>;
     type PosixResponseContexts = ChainedItemList<CreateContextResponse, 8>;
 
+    // Captured from test_posix_create_and_reopen against Samba 4.23.8.
     test_binrw_request! {
         PosixRequestContexts:
-        PosixRequestContexts::from(vec![PosixCreateRequest { posix_perms: 0o644 }.into()])
+        PosixRequestContexts::from(vec![PosixCreateRequest {
+            posix_perms: PosixMode::new().with_owner_read(true).with_owner_write(true).with_group_read(true),
+        }.into()])
         => "00000000100010000000200004000000
-            93ad25509cb411e7b42383de968bcd7ca4010000"
+            93ad25509cb411e7b42383de968bcd7ca0010000"
     }
 
     test_binrw_response! {
@@ -911,14 +947,14 @@ mod tests {
         PosixResponseContexts::from(vec![PosixCreateResponse {
             number_of_links: 1,
             reparse_tag: 0,
-            posix_perms: 0o644,
-            owner_sid: "S-1-22-1-1000".parse().unwrap(),
+            posix_perms: PosixMode::from_mode(0o640),
+            owner_sid: "S-1-5-21-3044655413-2723821627-2728088643-3000".parse().unwrap(),
             group_sid: "S-1-22-2-1000".parse().unwrap(),
         }.into()])
-        => "0000000010001000000020002c000000
+        => "00000000100010000000200038000000
             93ad25509cb411e7b42383de968bcd7c
-            0100000000000000a4010000
-            010200000000001601000000e8030000
+            0100000000000000a0010000
+            01050000000000051500000035c179b53b385aa243549ba2b80b0000
             010200000000001602000000e8030000"
     }
 

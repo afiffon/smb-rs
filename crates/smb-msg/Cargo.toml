@@ -28,6 +28,7 @@ binrw = { workspace = true }
 modular-bitfield = { workspace = true }
 time = { workspace = true }
 pastey = { workspace = true }
+hex-literal = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

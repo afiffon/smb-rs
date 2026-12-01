@@ -1,0 +1,49 @@
+//! Requires Samba 4.22+ with SMB3 UNIX extensions enabled.
+#![cfg(feature = "test-posix")]
+
+mod common;
+
+use common::{TestConstants, make_server_connection};
+use smb::{Dialect, FileAccessMask, FileCreateArgs, PosixMode, connection::EncryptionMode};
+use smb_fscc::FileDispositionInformation;
+
+#[test_log::test(maybe_async::test(
+    not(feature = "async"),
+    async(feature = "async", tokio::test(flavor = "multi_thread"))
+))]
+async fn test_posix_create_and_reopen() -> smb::Result<()> {
+    let config = smb::ConnectionConfig {
+        min_dialect: Some(Dialect::Smb0311),
+        encryption_mode: EncryptionMode::Disabled,
+        ..common::default_connection_config()
+    };
+    let (client, share) =
+        make_server_connection(TestConstants::DEFAULT_SHARE, Some(config)).await?;
+    let connection = client.get_connection(share.server()).await?;
+    assert!(connection.conn_info().unwrap().negotiation.supports_posix);
+
+    let path = share.with_path(&format!("posix-{}.txt", smb::Guid::generate()));
+    let args = FileCreateArgs::make_create_new(Default::default(), Default::default())
+        .with_posix_mode(Some(PosixMode::from_mode(0o640)));
+    let file = client.create_file(&path, &args).await?.unwrap_file();
+    let info = file
+        .posix_info()
+        .expect("server must acknowledge POSIX CREATE");
+    assert_eq!(info.posix_perms.mode() & 0o777, 0o640);
+    assert_eq!(info.number_of_links, 1);
+    log::info!("POSIX CREATE metadata: {info:?}");
+    file.close().await?;
+
+    let args = FileCreateArgs::make_open_existing(
+        FileAccessMask::new()
+            .with_generic_read(true)
+            .with_generic_write(true)
+            .with_delete(true),
+    )
+    .with_posix_mode(Some(PosixMode::new()));
+    let file = client.create_file(&path, &args).await?.unwrap_file();
+    assert_eq!(file.posix_info().unwrap().posix_perms.mode() & 0o777, 0o640);
+    file.set_info(FileDispositionInformation::default()).await?;
+    file.close().await?;
+    client.close().await
+}

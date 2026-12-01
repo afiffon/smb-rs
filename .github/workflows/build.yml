@@ -102,11 +102,50 @@ jobs:
         run: |
           cargo build --no-default-features --features "single_threaded,${COMMON_FEATURES}"
 
+  posix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setting up Rust
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: stable
+          override: true
+      - name: Build POSIX-capable Samba test server
+        run: docker build -t smb-tests-posix crates/smb/tests
+      - name: Start Samba with POSIX extensions
+        run: |
+          docker run -d --name samba-posix -p 1445:445 \
+            -e ACCOUNT_LocalAdmin=123456 \
+            -e SAMBA_GLOBAL_CONFIG_smb_SPACE_ports=445 \
+            -e SAMBA_GLOBAL_CONFIG_smb3_SPACE_unix_SPACE_extensions=yes \
+            -e 'SAMBA_VOLUME_CONFIG_MyShare=[MyShare]; path=/shares/MyShare; read only = no; browseable = yes; smb encrypt = disabled' \
+            smb-tests-posix
+          for attempt in $(seq 1 30); do
+            if docker exec samba-posix smbcontrol smbd ping; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs samba-posix
+          exit 1
+      - name: Test POSIX and share access
+        env:
+          SMB_RUST_TESTS_SERVER: 127.0.0.1:1445
+        run: cargo test -p smb --features test-posix --test posix --test share_access
+      - name: Samba logs
+        if: failure()
+        run: docker logs samba-posix
+      - name: Stop Samba
+        if: always()
+        run: docker rm -f samba-posix
+
   publish:
     runs-on: ubuntu-latest
     container:
       image: rust:latest
-    needs: [test, build]
+    needs: [test, build, posix]
     environment: production
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
