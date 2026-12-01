@@ -26,7 +26,8 @@ impl Pipe {
     }
 
     /// Write raw bytes to the pipe in a single SMB2 WRITE, returning the number
-    /// of bytes the server accepted.
+    /// of bytes the server accepted. Empty input returns zero without a request.
+    /// Lengths exceeding `u32::MAX` are rejected.
     ///
     /// This, together with [`Pipe::read`], lets a caller drive a DCE/RPC dialog
     /// that spans several fragments: the response to a request larger than the
@@ -35,16 +36,19 @@ impl Pipe {
     /// [`Pipe::read`]. The built-in RPC client ([`PipeRpcConnection`]) does not
     /// reassemble, so a caller that needs to must go through these two methods.
     pub async fn write(&self, data: &[u8]) -> crate::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let length = Self::checked_io_length(data.len())?;
         const PIPE_OFFSET: u64 = 0;
         let file_id = self.handle.file_id()?;
         let write_result = self
             .handle
             .sendo_recvo(
                 OutgoingMessage::new(
-                    WriteRequest::new(PIPE_OFFSET, file_id, Default::default(), data.len() as u32)
-                        .into(),
+                    WriteRequest::new(PIPE_OFFSET, file_id, Default::default(), length).into(),
                 )
-                .with_additional_data(Arc::from(data.to_vec())),
+                .with_additional_data(Arc::from(data)),
                 ReceiveOptions::new().with_allow_async(true),
             )
             .await?;
@@ -53,8 +57,13 @@ impl Pipe {
 
     /// Read up to `buf.len()` raw bytes from the pipe in a single SMB2 READ,
     /// returning the number of bytes read. See [`Pipe::write`] for why an
-    /// external RPC layer needs this.
+    /// external RPC layer needs this. Empty buffers return zero without a request;
+    /// lengths exceeding `u32::MAX` are rejected.
     pub async fn read(&self, buf: &mut [u8]) -> crate::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let length = Self::checked_io_length(buf.len())?;
         const PIPE_OFFSET: u64 = 0;
         let file_id = self.handle.file_id()?;
         let read_result = self
@@ -62,7 +71,7 @@ impl Pipe {
             .send_recvo(
                 ReadRequest {
                     flags: Default::default(),
-                    length: buf.len() as u32,
+                    length,
                     offset: PIPE_OFFSET,
                     file_id,
                     minimum_count: 1,
@@ -75,6 +84,11 @@ impl Pipe {
         let n = content.buffer.len().min(buf.len());
         buf[..n].copy_from_slice(&content.buffer[..n]);
         Ok(n)
+    }
+
+    /// Ensure a raw I/O buffer length fits the SMB2 request's 32-bit field.
+    fn checked_io_length(length: usize) -> crate::Result<u32> {
+        Ok(u32::try_from(length)?)
     }
 }
 
@@ -369,5 +383,22 @@ impl Deref for Pipe {
 impl DerefMut for Pipe {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.handle
+    }
+}
+
+#[cfg(test)]
+mod raw_io_tests {
+    use super::Pipe;
+
+    #[test]
+    fn raw_io_length_cannot_wrap_the_smb2_length_field() {
+        assert_eq!(Pipe::checked_io_length(0).unwrap(), 0);
+        assert_eq!(
+            Pipe::checked_io_length(u32::MAX as usize).unwrap(),
+            u32::MAX
+        );
+        if let Some(oversized) = (u32::MAX as usize).checked_add(1) {
+            assert!(Pipe::checked_io_length(oversized).is_err());
+        }
     }
 }

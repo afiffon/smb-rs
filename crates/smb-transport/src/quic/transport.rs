@@ -12,7 +12,7 @@ compile_error!(
 
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     time::Duration,
 };
 
@@ -27,7 +27,7 @@ use futures_core::future::BoxFuture;
 use futures_util::FutureExt;
 use quinn::{Endpoint, crypto::rustls::QuicClientConfig};
 use rustls::pki_types::CertificateDer;
-use rustls_platform_verifier::ConfigVerifierExt;
+use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::select;
 
 pub struct QuicTransport {
@@ -42,15 +42,13 @@ pub struct QuicTransport {
 
 const LOCALHOST_V4: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(0, 0, 0, 0), 0));
 
-static CRYPTO_PROVIDER_INSTALLED: AtomicBool = AtomicBool::new(false);
-
 impl QuicTransport {
     pub fn new(quic_config: &QuicConfig, timeout: Duration) -> crate::error::Result<Self> {
-        Self::_init_crypto_provider();
+        let client_config = Self::make_client_config(quic_config)?;
 
         let client_addr = quic_config.local_address.unwrap_or(LOCALHOST_V4);
         let mut endpoint = Endpoint::client(client_addr)?;
-        endpoint.set_default_client_config(Self::make_client_config(quic_config)?);
+        endpoint.set_default_client_config(client_config);
         Ok(Self {
             recv_stream: None,
             send_stream: None,
@@ -60,31 +58,31 @@ impl QuicTransport {
         })
     }
 
-    fn _init_crypto_provider() {
-        if CRYPTO_PROVIDER_INSTALLED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .expect("Failed to install rustls crypto provider");
-    }
-
     fn make_client_config(quic_config: &QuicConfig) -> Result<quinn::ClientConfig> {
-        // Pinning replaces the whole verifier rather than adding a root, so it
-        // is built separately from the two trust-store based options.
-        if let super::config::QuicCertValidationOptions::PinnedFingerprints(fingerprints) =
-            &quic_config.cert_validation
-        {
-            return Self::make_pinned_client_config(fingerprints);
-        }
-
+        // Respect an application's provider, or use ring locally without
+        // installing or racing to initialize a process-wide default.
+        let provider = CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()?;
         let mut quic_client_config = match &quic_config.cert_validation {
             super::config::QuicCertValidationOptions::PlatformVerifier => {
-                rustls::ClientConfig::with_platform_verifier()?
+                builder.with_platform_verifier()?
             }
-            // Handled above: pinning replaces the verifier entirely.
-            super::config::QuicCertValidationOptions::PinnedFingerprints(_) => {
-                unreachable!("pinned fingerprints take the dedicated path above")
+            super::config::QuicCertValidationOptions::PinnedFingerprints(fingerprints) => {
+                if fingerprints.is_empty() {
+                    return Err(QuicError::InvalidFingerprint(
+                        "no fingerprints were given to pin".to_string(),
+                    ));
+                }
+                let verifier = super::fingerprint::PinnedFingerprintVerifier::new(
+                    fingerprints.clone(),
+                    provider,
+                );
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(verifier))
             }
             super::config::QuicCertValidationOptions::CustomRootCerts(items) => {
                 let mut roots = rustls::RootCertStore::empty();
@@ -101,45 +99,11 @@ impl QuicTransport {
                         }
                     }
                 }
-                rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth()
+                builder.with_root_certificates(roots)
             }
-        };
-        quic_client_config.alpn_protocols = vec![b"smb".to_vec()];
-        Ok(quinn::ClientConfig::new(Arc::new(
-            QuicClientConfig::try_from(quic_client_config)?,
-        )))
-    }
-
-    /// A client config that trusts exactly the pinned certificates.
-    fn make_pinned_client_config(fingerprints: &[String]) -> Result<quinn::ClientConfig> {
-        let parsed = fingerprints
-            .iter()
-            .map(|f| super::fingerprint::parse(f))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(QuicError::InvalidFingerprint)?;
-
-        if parsed.is_empty() {
-            return Err(QuicError::InvalidFingerprint(
-                "no fingerprints were given to pin".to_string(),
-            ));
         }
-
-        // The process-wide default is installed by `_init_crypto_provider`.
-        let provider = CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-
-        let verifier = super::fingerprint::PinnedFingerprintVerifier::new(parsed, provider.clone());
-
-        let mut quic_client_config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_no_client_auth();
+        .with_no_client_auth();
         quic_client_config.alpn_protocols = vec![b"smb".to_vec()];
-
         Ok(quinn::ClientConfig::new(Arc::new(
             QuicClientConfig::try_from(quic_client_config)?,
         )))
