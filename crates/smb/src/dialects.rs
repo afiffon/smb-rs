@@ -233,20 +233,17 @@ impl DialectMethods for Smb311 {
                 "Server returned duplicate POSIX negotiate contexts".into(),
             ));
         }
-        let posix = response.get_ctx_posix_extensions_available();
-        if let Some(posix) = posix
-            && posix.posix_tag != PosixExtensionsAvailable::VERSION_1
-        {
-            return Err(Error::NegotiationError(format!(
-                "Unsupported POSIX extension version received: {:02x?}",
-                posix.posix_tag
-            )));
-        }
+        let posix_version = response
+            .get_ctx_posix_extensions_available()
+            .map(PosixExtensionsAvailable::version)
+            .transpose()
+            .map_err(|error| Error::NegotiationError(error.to_string()))?
+            .unwrap_or_default();
 
         state.signing_algo = signing_algo.copied();
         state.encryption_cipher = first_cipher.copied();
         state.compression = compression;
-        state.supports_posix = posix.is_some();
+        state.posix_version = posix_version;
 
         Ok(())
     }
@@ -307,9 +304,9 @@ impl DialectMethods for Smb201 {
 mod tests {
     use super::*;
     use smb_dtyp::{Guid, binrw_util::prelude::FileTime};
-    use smb_msg::{NegotiateDialect, NegotiateSecurityMode};
+    use smb_msg::{NegotiateDialect, NegotiateSecurityMode, PosixVersion};
 
-    fn negotiate_posix(tags: &[[u8; 16]]) -> crate::Result<bool> {
+    fn negotiate_posix(tags: &[[u8; 16]]) -> crate::Result<PosixVersion> {
         let response = NegotiateResponse {
             security_mode: NegotiateSecurityMode::new(),
             dialect_revision: NegotiateDialect::Smb0311,
@@ -337,17 +334,20 @@ mod tests {
             signing_algo: None,
             encryption_cipher: None,
             compression: None,
-            supports_posix: false,
+            posix_version: PosixVersion::Unsupported,
             dialect_rev: Dialect::Smb0311,
         };
         Smb311.process_negotiate_request(&response, &mut state, &ConnectionConfig::default())?;
-        Ok(state.supports_posix)
+        Ok(state.posix_version)
     }
 
     #[test]
     fn posix_negotiation_checks_version_and_availability() {
-        assert!(!negotiate_posix(&[]).unwrap());
-        assert!(negotiate_posix(&[PosixExtensionsAvailable::VERSION_1]).unwrap());
+        assert_eq!(negotiate_posix(&[]).unwrap(), PosixVersion::Unsupported);
+        assert_eq!(
+            negotiate_posix(&[PosixExtensionsAvailable::VERSION_1]).unwrap(),
+            PosixVersion::Version1
+        );
         assert!(matches!(
             negotiate_posix(&[[0; 16]]),
             Err(Error::NegotiationError(_))

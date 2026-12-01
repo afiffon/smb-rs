@@ -305,7 +305,7 @@ impl Connection {
             signing_algo: None,
             encryption_cipher: None,
             compression: None,
-            supports_posix: false,
+            posix_version: PosixVersion::Unsupported,
             dialect_rev,
         };
 

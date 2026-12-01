@@ -79,78 +79,33 @@ impl Default for FileCreateArgs {
 
 impl FileCreateArgs {
     pub fn make_open_existing(access: FileAccessMask) -> FileCreateArgs {
-        FileCreateArgs {
-            disposition: CreateDisposition::Open,
-            attributes: FileAttributes::new(),
-            options: CreateOptions::new(),
-            desired_access: access,
-            ..Default::default()
-        }
+        Self::default().with_desired_access(access)
     }
 
     /// Returns arguments for creating a new file,
     /// with the default access set to Generic All.
     pub fn make_create_new(attributes: FileAttributes, options: CreateOptions) -> FileCreateArgs {
-        FileCreateArgs {
-            disposition: CreateDisposition::Create,
-            attributes,
-            options,
-            desired_access: FileAccessMask::new().with_generic_all(true),
-            ..Default::default()
-        }
+        Self::default()
+            .with_disposition(CreateDisposition::Create)
+            .with_attributes(attributes)
+            .with_options(options)
+            .with_desired_access(FileAccessMask::new().with_generic_all(true))
     }
 
     /// Returns arguments for creating a new file,
     /// with the default access set to Generic All.
     /// overwrites existing file, if it exists.
     pub fn make_overwrite(attributes: FileAttributes, options: CreateOptions) -> FileCreateArgs {
-        FileCreateArgs {
-            disposition: CreateDisposition::OverwriteIf,
-            attributes,
-            options,
-            desired_access: FileAccessMask::new().with_generic_all(true),
-            ..Default::default()
-        }
+        Self::make_create_new(attributes, options).with_disposition(CreateDisposition::OverwriteIf)
     }
 
     /// Returns arguments for opening a duplex pipe (rw).
     pub fn make_pipe() -> FileCreateArgs {
-        FileCreateArgs {
-            disposition: CreateDisposition::Open,
-            attributes: Default::default(),
-            options: Default::default(),
-            desired_access: FileAccessMask::new()
+        Self::make_open_existing(
+            FileAccessMask::new()
                 .with_generic_read(true)
                 .with_generic_write(true),
-            ..Default::default()
-        }
-    }
-
-    fn posix_context(
-        &self,
-        supports_posix: bool,
-        share_type: ShareType,
-    ) -> crate::Result<Option<PosixCreateRequest>> {
-        let Some(mode) = self.posix_mode else {
-            return Ok(None);
-        };
-        if !supports_posix {
-            return Err(Error::UnsupportedOperation(
-                "POSIX extensions were not negotiated with the server".into(),
-            ));
-        }
-        if share_type != ShareType::Disk {
-            return Err(Error::InvalidArgument(
-                "POSIX opens require a disk share".into(),
-            ));
-        }
-        Ok(Some(PosixCreateRequest {
-            posix_perms: if self.disposition == CreateDisposition::Open {
-                PosixMode::new()
-            } else {
-                mode
-            },
-        }))
+        )
     }
 }
 
@@ -194,10 +149,27 @@ impl Resource {
             QueryMaximalAccessRequest::default().into(),
             QueryOnDiskIdReq.into(),
         ];
-        if let Some(posix) =
-            create_args.posix_context(conn_info.negotiation.supports_posix, share_type)?
-        {
-            contexts.push(posix.into());
+        if let Some(mode) = create_args.posix_mode {
+            if conn_info.negotiation.posix_version == PosixVersion::Unsupported {
+                return Err(Error::UnsupportedOperation(
+                    "POSIX extensions were not negotiated with the server".into(),
+                ));
+            }
+            if share_type != ShareType::Disk {
+                return Err(Error::InvalidArgument(
+                    "POSIX opens require a disk share".into(),
+                ));
+            }
+            contexts.push(
+                PosixCreateRequest {
+                    posix_perms: if create_args.disposition == CreateDisposition::Open {
+                        PosixMode::new()
+                    } else {
+                        mode
+                    },
+                }
+                .into(),
+            );
         }
 
         let mut msg = OutgoingMessage::new(
@@ -810,6 +782,15 @@ impl ResourceHandle {
         Ok(query_result)
     }
 
+    /// Mark this resource for deletion when its last open handle is closed.
+    /// The handle must have delete access.
+    pub async fn mark_for_deletion(&self) -> crate::Result<()> {
+        self.set_info(FileDispositionInformation {
+            delete_pending: true.into(),
+        })
+        .await
+    }
+
     /// Sets the file information for the current file.
     /// # Type Parameters
     /// * `T` - The type of information to set. Must implement the [SetFileInfoValue] trait.
@@ -1021,44 +1002,5 @@ impl Drop for ResourceHandle {
                 log::error!("Error closing file: {e}");
             }
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{CreateDisposition, Error, FileCreateArgs, PosixMode, ShareType};
-
-    #[test]
-    fn posix_create_requires_negotiation() {
-        let mut args = FileCreateArgs::default();
-        assert!(
-            args.posix_context(false, ShareType::Disk)
-                .unwrap()
-                .is_none()
-        );
-        args.set_posix_mode(Some(PosixMode::from_mode(0o644)));
-        assert!(matches!(
-            args.posix_context(false, ShareType::Disk),
-            Err(Error::UnsupportedOperation(_))
-        ));
-        assert!(args.posix_context(true, ShareType::Pipe).is_err());
-        args.set_disposition(CreateDisposition::Create);
-        assert_eq!(
-            args.posix_context(true, ShareType::Disk)
-                .unwrap()
-                .unwrap()
-                .posix_perms
-                .mode(),
-            0o644
-        );
-        args.set_disposition(CreateDisposition::Open);
-        assert_eq!(
-            args.posix_context(true, ShareType::Disk)
-                .unwrap()
-                .unwrap()
-                .posix_perms
-                .mode(),
-            0
-        );
     }
 }

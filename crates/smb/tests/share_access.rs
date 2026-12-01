@@ -3,9 +3,7 @@
 mod common;
 
 use common::{TestConstants, make_server_connection};
-use smb::{
-    Error, FileAccessMask, FileCreateArgs, FileDispositionInformation, ShareAccessFlags, Status,
-};
+use smb::{Error, FileAccessMask, FileCreateArgs, ShareAccessFlags, Status};
 
 #[test_log::test(maybe_async::test(
     not(feature = "async"),
@@ -76,10 +74,7 @@ async fn test_share_access() -> smb::Result<()> {
         )
         .await?
         .unwrap_file();
-    file.set_info(FileDispositionInformation {
-        delete_pending: true.into(),
-    })
-    .await?;
+    file.mark_for_deletion().await?;
     file.close().await?;
     Ok(())
 }

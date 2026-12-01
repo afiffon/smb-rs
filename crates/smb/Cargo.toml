@@ -67,7 +67,7 @@ lz4_flex = { version = "0.11", default-features = false, features = [
 test-log = "0.2"
 serial_test = "3.2"
 temp-env = { version = "0.3.6", features = ["async_closure"] }
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [features]
 default = ["sign", "encrypt", "compress", "async", "std-fs-impls", "netbios-transport"]
@@ -134,7 +134,7 @@ test-multichannel = []
 test-ndr64 = []
 test-quic = []
 test-rdma = []
-test-posix = []
+test-unix = []
 
 [package.metadata.docs.rs]
 features = ["async", "sign", "encrypt", "compress", "kerberos", "quic"]

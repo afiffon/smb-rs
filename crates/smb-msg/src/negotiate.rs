@@ -351,6 +351,22 @@ pub struct PosixExtensionsAvailable {
 
 impl PosixExtensionsAvailable {
     pub const VERSION_1: [u8; 16] = hex_literal::hex!("93ad25509cb411e7b42383de968bcd7c");
+
+    /// Decode the offered POSIX extension version.
+    pub fn version(&self) -> crate::Result<PosixVersion> {
+        match self.posix_tag {
+            Self::VERSION_1 => Ok(PosixVersion::Version1),
+            tag => Err(crate::SmbMsgError::UnsupportedPosixVersion(tag)),
+        }
+    }
+}
+
+/// POSIX extension version negotiated for a connection.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PosixVersion {
+    #[default]
+    Unsupported = 0,
+    Version1 = 1,
 }
 
 /// Hash algorithms for pre-authentication integrity.
@@ -576,12 +592,19 @@ mod tests {
             "000110000000000093ad25509cb411e7b42383de968bcd7c"
         };
         let context = NegotiateContext::read_le(&mut Cursor::new(&bytes)).unwrap();
+        let posix = PosixExtensionsAvailable {
+            posix_tag: PosixExtensionsAvailable::VERSION_1,
+        };
+        assert_eq!(posix.version().unwrap(), PosixVersion::Version1);
+        assert_eq!(context, posix.into());
+        let error = PosixExtensionsAvailable {
+            posix_tag: [0xab; 16],
+        }
+        .version()
+        .unwrap_err();
         assert_eq!(
-            context,
-            PosixExtensionsAvailable {
-                posix_tag: PosixExtensionsAvailable::VERSION_1,
-            }
-            .into()
+            error.to_string(),
+            "Unsupported POSIX extension version received: [ab, ab, ab, ab, ab, ab, ab, ab, ab, ab, ab, ab, ab, ab, ab, ab]"
         );
     }
 
