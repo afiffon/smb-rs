@@ -8,7 +8,7 @@ use crate::FileCreateArgs;
 use crate::connection::connection_info::ConnectionInfo;
 use smb_fscc::{FileAccessMask, FileAttributes};
 use smb_msg::{
-    CreateOptions, RequestContent, ShareFlags, ShareType,
+    CreateOptions, RequestContent, ShareAccessFlags, ShareFlags, ShareType,
     create::CreateDisposition,
     tree_connect::{TreeConnectRequest, TreeDisconnectRequest},
 };
@@ -118,6 +118,10 @@ impl Tree {
     /// * `file_name` - The name of the resource to create. This should NOT contain the share name, or begin with a backslash.
     /// * `args` - The arguments for the create operation. This includes the desired access, file attributes, and create options.
     ///     See [`FileCreateArgs`] for more information.
+    ///
+    /// On disk shares, concurrent read, write, and delete/rename access is allowed.
+    /// Use [`Self::create_with_share_access`] to choose a different sharing mode.
+    /// Named pipes and printer files use no share access flags (MS-SMB2 2.2.13).
     /// # Returns
     /// * A [Resource] object representing the created resource. This can be a file, directory, pipe, or printer.
     /// # Notes
@@ -125,11 +129,53 @@ impl Tree {
     /// * *DFS operations*: If the share has been opened as a DFS referral share, the create operation will modify the file name to include the DFS path.
     ///     That is, assuming it is NOT prefixed with "\\". This is rquired for a proper DFS referral file open. ("DFS normalization", MS-SMB2 2.2.13 + 3.3.5.9)
     pub async fn create(&self, file_name: &str, args: &FileCreateArgs) -> crate::Result<Resource> {
+        self.create_with_share_access(
+            file_name,
+            args,
+            ShareAccessFlags::new()
+                .with_read(true)
+                .with_write(true)
+                .with_delete(true),
+        )
+        .await
+    }
+
+    /// Creates or opens a resource with an explicit sharing mode (MS-SMB2 2.2.13).
+    ///
+    /// `file_name` and `args` have the same meaning as in [`Self::create`], including
+    /// its DFS handling. `share_access` controls whether other opens may read,
+    /// write, or delete/rename the resource while this handle remains open; it does
+    /// not grant permissions to this handle. Empty flags request exclusive access.
+    /// The server checks compatibility with existing opens and may reject the request
+    /// with a sharing violation. For named pipes and printer files, the supplied
+    /// flags are ignored and empty flags are sent.
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "async")]
+    /// # async fn example(tree: &smb::Tree) -> smb::Result<()> {
+    /// use smb::{FileAccessMask, FileCreateArgs, ShareAccessFlags};
+    /// let args = FileCreateArgs::make_open_existing(
+    ///     FileAccessMask::new().with_generic_read(true),
+    /// );
+    /// let file = tree.create_with_share_access(
+    ///     "example.txt", &args, ShareAccessFlags::new().with_read(true),
+    /// ).await?;
+    /// file.unwrap_file().close().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn create_with_share_access(
+        &self,
+        file_name: &str,
+        args: &FileCreateArgs,
+        share_access: ShareAccessFlags,
+    ) -> crate::Result<Resource> {
         let info = self.handler.info()?;
         Resource::create(
             file_name,
             &self.handler,
             args,
+            share_access,
             &self.conn_info,
             info.share_type,
             info.share_flags.dfs(),

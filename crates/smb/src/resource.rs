@@ -31,11 +31,20 @@ pub use pipe::*;
 
 type Upstream = HandlerReference<TreeMessageHandler>;
 
+/// Arguments for creating or opening a remote resource (MS-SMB2 2.2.13).
+///
+/// [`crate::Tree::create`] permits concurrent read, write, and delete access on disk
+/// shares. Use [`crate::Tree::create_with_share_access`] to choose a sharing mode
+/// without changing these arguments.
 #[derive(Default)]
 pub struct FileCreateArgs {
+    /// How to handle an existing resource or a missing resource.
     pub disposition: CreateDisposition,
+    /// Attributes to apply when creating the resource.
     pub attributes: FileAttributes,
+    /// Options controlling how the resource is opened, such as directory access.
     pub options: CreateOptions,
+    /// Access requested for this handle, independently of access allowed to other opens.
     pub desired_access: FileAccessMask,
 }
 
@@ -98,15 +107,13 @@ impl Resource {
         name: &str,
         upstream: &Upstream,
         create_args: &FileCreateArgs,
+        share_access: ShareAccessFlags,
         conn_info: &Arc<ConnectionInfo>,
         share_type: ShareType,
         is_dfs: bool,
     ) -> crate::Result<Resource> {
         let share_access = if share_type == ShareType::Disk {
-            ShareAccessFlags::new()
-                .with_read(true)
-                .with_write(true)
-                .with_delete(true)
+            share_access
         } else {
             ShareAccessFlags::new()
         };
