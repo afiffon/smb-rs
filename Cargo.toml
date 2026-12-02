@@ -29,7 +29,7 @@ smb-fscc = { path = "crates/smb-fscc", version = "=0.12.1" }
 smb-transport = { path = "crates/smb-transport", version = "=0.12.1", default-features = false }
 
 # Binary encoding/decoding
-binrw = "0.15.0"
+binrw = "0.15.2"
 modular-bitfield = "0.11.2"
 
 # Utilities

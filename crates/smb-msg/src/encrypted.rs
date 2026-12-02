@@ -1,3 +1,5 @@
+#![allow(clippy::unit_arg)]
+
 //! Encrypted message and header implementation.
 
 use std::io::Cursor;

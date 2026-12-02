@@ -1,3 +1,5 @@
+#![allow(clippy::unit_arg)]
+
 //! FSCTL codes and structs.
 #[cfg(feature = "client")]
 use binrw::io::TakeSeekExt;

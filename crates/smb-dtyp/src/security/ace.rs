@@ -1,3 +1,5 @@
+#![allow(clippy::unit_arg)]
+
 //! MS-DTYP 2.4.4: ACE
 
 use binrw::io::TakeSeekExt;

@@ -1,3 +1,5 @@
+#![allow(clippy::unit_arg)]
+
 use binrw::prelude::*;
 
 #[binrw::binrw]

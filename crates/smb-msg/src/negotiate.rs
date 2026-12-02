@@ -1,3 +1,5 @@
+#![allow(clippy::unit_arg)]
+
 use binrw::io::{SeekFrom, TakeSeekExt};
 use binrw::prelude::*;
 use modular_bitfield::prelude::*;

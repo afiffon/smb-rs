@@ -1,3 +1,5 @@
+#![allow(clippy::unit_arg)]
+
 use std::ops::{Deref, DerefMut};
 
 /// A trait that helps calculating the size of the buffer for IOCTL requests.

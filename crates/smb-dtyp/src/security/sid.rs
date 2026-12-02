@@ -1,3 +1,5 @@
+#![allow(clippy::unit_arg)]
+
 //! MS-DTYP 2.4.2.2
 
 use std::str::FromStr;

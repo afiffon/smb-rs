@@ -1,3 +1,5 @@
+#![allow(clippy::unit_arg)]
+
 //! Directory-related messages.
 
 #[cfg(feature = "client")]

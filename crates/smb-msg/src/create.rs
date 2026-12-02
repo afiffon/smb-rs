@@ -1,3 +1,5 @@
+#![allow(clippy::unit_arg)]
+
 //! Create & Close (files) requests and responses.
 
 use std::fmt::{Debug, Display};

@@ -1,3 +1,5 @@
+#![allow(clippy::unit_arg)]
+
 //! DCE/RPC PDUs for connection-oriented RPC over SMB.
 #![allow(unused_parens)]
 

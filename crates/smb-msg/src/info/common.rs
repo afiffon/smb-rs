@@ -1,3 +1,5 @@
+#![allow(clippy::unit_arg)]
+
 //! Common data structures for query/set info messages.
 
 use binrw::prelude::*;

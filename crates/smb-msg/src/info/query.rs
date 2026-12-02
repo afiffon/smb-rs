@@ -1,3 +1,5 @@
+#![allow(clippy::unit_arg)]
+
 //! Get/Set Info Request/Response
 
 use crate::FileId;

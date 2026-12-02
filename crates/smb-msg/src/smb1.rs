@@ -1,3 +1,5 @@
+#![allow(clippy::unit_arg)]
+
 //! SMBv1 negotiation packet support.
 //!
 //! For multi-protocol negotiation only.
