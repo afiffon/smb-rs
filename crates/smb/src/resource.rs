@@ -225,7 +225,11 @@ impl Resource {
 
         if create_args.posix_mode.is_some() && handle.posix_info.is_none() {
             // A successful CREATE still owns a server handle even if POSIX was ignored.
-            handle.close().await?;
+            if let Err(error) = handle.close().await {
+                log::warn!("Failed to close unacknowledged POSIX open; retrying: {error}");
+                // Sync Drop cannot send CLOSE, so retry before returning in every build.
+                handle.close().await?;
+            }
             return Err(Error::UnsupportedOperation(
                 "Server did not acknowledge the POSIX create context".into(),
             ));
@@ -325,6 +329,36 @@ pub struct ResourceHandle {
 
     conn_info: Arc<ConnectionInfo>,
     posix_info: Option<PosixCreateResponse>,
+}
+
+/// Keep a failed or cancelled CLOSE recoverable while excluding concurrent closes.
+struct CloseAttempt<'a> {
+    open: &'a AtomicBool,
+    completed: bool,
+}
+
+impl<'a> CloseAttempt<'a> {
+    fn begin(open: &'a AtomicBool) -> crate::Result<Self> {
+        if !open.swap(false, Ordering::Relaxed) {
+            return Err(Error::InvalidState("Resource is already closed".into()));
+        }
+        Ok(Self {
+            open,
+            completed: false,
+        })
+    }
+
+    fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for CloseAttempt<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.open.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 #[maybe_async(AFIT)]
@@ -861,17 +895,16 @@ impl ResourceHandle {
     }
 
     /// Closes the resource.
-    /// The resource may not be used after calling this method.
+    /// The resource may not be used after a successful close. A failed close can be retried.
     ///
     /// # Returns
     /// A `Result` indicating success or failure.
     pub async fn close(&self) -> crate::Result<()> {
-        if !self.open.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            return Err(Error::InvalidState("Resource is already closed".into()));
-        }
+        let attempt = CloseAttempt::begin(&self.open)?;
 
         log::debug!("Closing handle for {} ({:?})", self.name, self._file_id);
         Self::send_close(self._file_id, &self.handler).await?;
+        attempt.complete();
 
         log::debug!("Closed file {}.", self.name);
 
@@ -1002,5 +1035,33 @@ impl Drop for ResourceHandle {
                 log::error!("Error closing file: {e}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CloseAttempt, Error};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn unfinished_close_remains_retryable() {
+        let open = AtomicBool::new(true);
+        let attempt = CloseAttempt::begin(&open).unwrap();
+        assert!(!open.load(Ordering::Relaxed));
+        assert!(matches!(
+            CloseAttempt::begin(&open),
+            Err(Error::InvalidState(_))
+        ));
+
+        // An error or cancellation drops the in-flight attempt without completing it.
+        drop(attempt);
+        assert!(open.load(Ordering::Relaxed));
+
+        CloseAttempt::begin(&open).unwrap().complete();
+        assert!(!open.load(Ordering::Relaxed));
+        assert!(matches!(
+            CloseAttempt::begin(&open),
+            Err(Error::InvalidState(_))
+        ));
     }
 }
