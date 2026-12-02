@@ -8,9 +8,12 @@ use crate::{
     crypto,
 };
 use smb_msg::{
-    Dialect, GlobalCapabilities, NegotiateContextType, NegotiateResponse, PosixExtensionsAvailable,
-    ShareCacheMode, ShareFlags, SigningAlgorithmId, TreeCapabilities,
+    Dialect, GlobalCapabilities, NegotiateResponse, ShareCacheMode, ShareFlags, SigningAlgorithmId,
+    TreeCapabilities,
 };
+
+#[cfg(feature = "posix")]
+use smb_msg::{NegotiateContextType, PosixExtensionsAvailable};
 
 /// This is a utility struct that returns constants and functions for the given dialect.
 #[derive(Debug)]
@@ -221,29 +224,33 @@ impl DialectMethods for Smb311 {
 
         let compression = response.get_ctx_compression_capabilities().cloned();
 
-        let posix_contexts = response
-            .negotiate_context_list
-            .as_ref()
-            .unwrap()
-            .iter()
-            .filter(|ctx| ctx.context_type == NegotiateContextType::PosixExtensionsAvailable)
-            .count();
-        if posix_contexts > 1 {
-            return Err(Error::NegotiationError(
-                "Server returned duplicate POSIX negotiate contexts".into(),
-            ));
+        #[cfg(feature = "posix")]
+        {
+            let posix_contexts = response
+                .negotiate_context_list
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|ctx| ctx.context_type == NegotiateContextType::PosixExtensionsAvailable)
+                .count();
+            if posix_contexts > 1 {
+                return Err(Error::NegotiationError(
+                    "Server returned duplicate POSIX negotiate contexts".into(),
+                ));
+            }
+            let posix_version = response
+                .get_ctx_posix_extensions_available()
+                .map(PosixExtensionsAvailable::version)
+                .transpose()
+                .map_err(|error| Error::NegotiationError(error.to_string()))?
+                .unwrap_or_default();
+
+            state.posix_version = posix_version;
         }
-        let posix_version = response
-            .get_ctx_posix_extensions_available()
-            .map(PosixExtensionsAvailable::version)
-            .transpose()
-            .map_err(|error| Error::NegotiationError(error.to_string()))?
-            .unwrap_or_default();
 
         state.signing_algo = signing_algo.copied();
         state.encryption_cipher = first_cipher.copied();
         state.compression = compression;
-        state.posix_version = posix_version;
 
         Ok(())
     }
@@ -300,7 +307,7 @@ impl DialectMethods for Smb201 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "posix"))]
 mod tests {
     use super::*;
     use smb_dtyp::{Guid, binrw_util::prelude::FileTime};

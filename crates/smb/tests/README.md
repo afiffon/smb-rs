@@ -23,21 +23,27 @@ Then, you can run the tests as usual, using `cargo test`.
 
 ## POSIX extensions
 
-The UNIX integration test needs Samba 4.22+ with `smb3 unix extensions = yes`.
-Rebuild the test image to use a recent server, then run the opt-in test:
+The `posix` feature enables the client's POSIX opens and their integration tests.
+The message structures remain available in `smb-msg` regardless of this feature.
+The server needs Samba 4.22+ with `smb3 unix extensions = yes`, which is enabled
+in the test Dockerfile.
 
 ```bash
-docker compose up -d --build tests
-cargo test -p smb --features test-unix --test posix
+docker compose build --pull tests
+docker compose up -d tests
+cargo test -p smb --features posix --test posix
 ```
 
-This checks negotiation, creates a file with POSIX permissions, verifies the
-returned metadata, reopens it with POSIX semantics, and deletes it. The test also
-supports the synchronous threading models through `maybe_async`.
+The tests check negotiation, create/reopen/delete with POSIX permissions, and
+rejection of POSIX opens when no extension version was negotiated. They also
+support the synchronous threading models through `maybe_async`.
 
-CI runs this test in the existing Samba-backed test matrix by enabling
-`test-unix`. The shared service uses the current upstream Samba image (the same
-base as the test Dockerfile), explicitly enables SMB3 UNIX extensions, and mounts
-the two share directories as writable tmpfs volumes. These mounts replace the
-directories pre-created by the custom test image. No separate CI job is needed.
-The local compose service also enables SMB3 UNIX extensions explicitly.
+CI enables `posix` in the existing Samba-backed test matrix and continues to use
+`ghcr.io/afiffon/smb-tests:latest`. The maintainer must rebuild and publish that
+image from the updated Dockerfile before CI can run these tests against a recent
+Samba server:
+
+```bash
+docker build --pull --platform linux/amd64 -t ghcr.io/afiffon/smb-tests:latest crates/smb/tests
+docker push ghcr.io/afiffon/smb-tests:latest
+```

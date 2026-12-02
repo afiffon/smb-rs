@@ -93,3 +93,21 @@ async fn test_tree_close() -> smb::Result<()> {
 
     Ok(())
 }
+
+#[test_log::test(maybe_async::test(
+    not(feature = "async"),
+    async(feature = "async", tokio::test(flavor = "multi_thread"))
+))]
+#[serial]
+async fn test_failed_close_keeps_handle_invalid() -> smb::Result<()> {
+    let (_client, connection, _session, _tree, file) = _close_tests_helper().await?;
+    connection.close().await?;
+    let result = file.close().await;
+    assert!(result.is_err());
+
+    let result = file.query_info::<FileBasicInformation>().await;
+    assert!(matches!(result, Err(smb::Error::InvalidState(_))));
+    let result = file.close().await;
+    assert!(matches!(result, Err(smb::Error::InvalidState(_))));
+    Ok(())
+}

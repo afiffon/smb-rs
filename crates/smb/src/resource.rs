@@ -36,11 +36,10 @@ type Upstream = HandlerReference<TreeMessageHandler>;
 /// or `with_*` methods.
 ///
 /// ```
-/// use smb::{FileCreateArgs, PosixMode};
-/// let mode = PosixMode::new().with_owner_read(true).with_owner_write(true);
+/// use smb::{FileCreateArgs, ShareAccessFlags};
 /// let args = FileCreateArgs::make_create_new(Default::default(), Default::default())
-///     .with_posix_mode(Some(mode));
-/// assert_eq!(args.posix_mode(), Some(mode));
+///     .with_share_access(ShareAccessFlags::new().with_read(true));
+/// assert!(args.share_access().read());
 /// ```
 #[derive(Clone, getset::CopyGetters, getset::Setters, getset::WithSetters)]
 #[getset(get_copy = "pub", set = "pub", set_with = "pub")]
@@ -58,6 +57,7 @@ pub struct FileCreateArgs {
     pub(crate) share_access: ShareAccessFlags,
     /// Request POSIX semantics with this creation mode. Use `Some(PosixMode::new())` to open
     /// an existing file. Requires negotiated POSIX extension support.
+    #[cfg(feature = "posix")]
     pub(crate) posix_mode: Option<PosixMode>,
 }
 
@@ -72,6 +72,7 @@ impl Default for FileCreateArgs {
                 .with_read(true)
                 .with_write(true)
                 .with_delete(true),
+            #[cfg(feature = "posix")]
             posix_mode: None,
         }
     }
@@ -122,13 +123,12 @@ impl Resource {
         name: &str,
         upstream: &Upstream,
         create_args: &FileCreateArgs,
-        share_access: ShareAccessFlags,
         conn_info: &Arc<ConnectionInfo>,
         share_type: ShareType,
         is_dfs: bool,
     ) -> crate::Result<Resource> {
         let share_access = if share_type == ShareType::Disk {
-            share_access
+            create_args.share_access
         } else {
             ShareAccessFlags::new()
         };
@@ -145,32 +145,37 @@ impl Resource {
             ));
         }
 
-        let mut contexts = vec![
+        let contexts = vec![
             QueryMaximalAccessRequest::default().into(),
             QueryOnDiskIdReq.into(),
         ];
-        if let Some(mode) = create_args.posix_mode {
-            if conn_info.negotiation.posix_version == PosixVersion::Unsupported {
-                return Err(Error::UnsupportedOperation(
-                    "POSIX extensions were not negotiated with the server".into(),
-                ));
-            }
-            if share_type != ShareType::Disk {
-                return Err(Error::InvalidArgument(
-                    "POSIX opens require a disk share".into(),
-                ));
-            }
-            contexts.push(
-                PosixCreateRequest {
-                    posix_perms: if create_args.disposition == CreateDisposition::Open {
-                        PosixMode::new()
-                    } else {
-                        mode
-                    },
+        #[cfg(feature = "posix")]
+        let contexts = {
+            let mut contexts = contexts;
+            if let Some(mode) = create_args.posix_mode {
+                if conn_info.negotiation.posix_version == PosixVersion::Unsupported {
+                    return Err(Error::UnsupportedOperation(
+                        "POSIX extensions were not negotiated with the server".into(),
+                    ));
                 }
-                .into(),
-            );
-        }
+                if share_type != ShareType::Disk {
+                    return Err(Error::InvalidArgument(
+                        "POSIX opens require a disk share".into(),
+                    ));
+                }
+                contexts.push(
+                    PosixCreateRequest {
+                        posix_perms: if create_args.disposition == CreateDisposition::Open {
+                            PosixMode::new()
+                        } else {
+                            mode
+                        },
+                    }
+                    .into(),
+                );
+            }
+            contexts
+        };
 
         let mut msg = OutgoingMessage::new(
             CreateRequest {
@@ -220,15 +225,18 @@ impl Resource {
             access,
             share_type,
             conn_info: conn_info.clone(),
+            #[cfg(feature = "posix")]
             posix_info: CreateContextResponseData::first_posix(&response.create_contexts).cloned(),
         };
 
+        #[cfg(feature = "posix")]
         if create_args.posix_mode.is_some() && handle.posix_info.is_none() {
             // A successful CREATE still owns a server handle even if POSIX was ignored.
             if let Err(error) = handle.close().await {
-                log::warn!("Failed to close unacknowledged POSIX open; retrying: {error}");
-                // Sync Drop cannot send CLOSE, so retry before returning in every build.
-                handle.close().await?;
+                // CLOSE may have reached the server. Disconnect the tree to release
+                // its remaining opens without resending an uncertain FileId.
+                upstream.disconnect().await?;
+                return Err(error);
             }
             return Err(Error::UnsupportedOperation(
                 "Server did not acknowledge the POSIX create context".into(),
@@ -328,37 +336,8 @@ pub struct ResourceHandle {
     access: FileAccessMask,
 
     conn_info: Arc<ConnectionInfo>,
+    #[cfg(feature = "posix")]
     posix_info: Option<PosixCreateResponse>,
-}
-
-/// Keep a failed or cancelled CLOSE recoverable while excluding concurrent closes.
-struct CloseAttempt<'a> {
-    open: &'a AtomicBool,
-    completed: bool,
-}
-
-impl<'a> CloseAttempt<'a> {
-    fn begin(open: &'a AtomicBool) -> crate::Result<Self> {
-        if !open.swap(false, Ordering::Relaxed) {
-            return Err(Error::InvalidState("Resource is already closed".into()));
-        }
-        Ok(Self {
-            open,
-            completed: false,
-        })
-    }
-
-    fn complete(mut self) {
-        self.completed = true;
-    }
-}
-
-impl Drop for CloseAttempt<'_> {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.open.store(true, Ordering::Relaxed);
-        }
-    }
 }
 
 #[maybe_async(AFIT)]
@@ -369,6 +348,7 @@ impl ResourceHandle {
     }
 
     /// POSIX metadata returned when this resource was opened.
+    #[cfg(feature = "posix")]
     pub fn posix_info(&self) -> Option<&PosixCreateResponse> {
         self.posix_info.as_ref()
     }
@@ -895,16 +875,18 @@ impl ResourceHandle {
     }
 
     /// Closes the resource.
-    /// The resource may not be used after a successful close. A failed close can be retried.
+    /// The resource may not be used after calling this method, even if CLOSE fails.
+    /// A missing response cannot tell us whether the server already closed the file.
     ///
     /// # Returns
     /// A `Result` indicating success or failure.
     pub async fn close(&self) -> crate::Result<()> {
-        let attempt = CloseAttempt::begin(&self.open)?;
+        if !self.open.swap(false, Ordering::Relaxed) {
+            return Err(Error::InvalidState("Resource is already closed".into()));
+        }
 
         log::debug!("Closing handle for {} ({:?})", self.name, self._file_id);
         Self::send_close(self._file_id, &self.handler).await?;
-        attempt.complete();
 
         log::debug!("Closed file {}.", self.name);
 
@@ -1035,33 +1017,5 @@ impl Drop for ResourceHandle {
                 log::error!("Error closing file: {e}");
             }
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{CloseAttempt, Error};
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    #[test]
-    fn unfinished_close_remains_retryable() {
-        let open = AtomicBool::new(true);
-        let attempt = CloseAttempt::begin(&open).unwrap();
-        assert!(!open.load(Ordering::Relaxed));
-        assert!(matches!(
-            CloseAttempt::begin(&open),
-            Err(Error::InvalidState(_))
-        ));
-
-        // An error or cancellation drops the in-flight attempt without completing it.
-        drop(attempt);
-        assert!(open.load(Ordering::Relaxed));
-
-        CloseAttempt::begin(&open).unwrap().complete();
-        assert!(!open.load(Ordering::Relaxed));
-        assert!(matches!(
-            CloseAttempt::begin(&open),
-            Err(Error::InvalidState(_))
-        ));
     }
 }

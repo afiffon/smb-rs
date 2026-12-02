@@ -1,5 +1,5 @@
 //! Requires Samba 4.22+ with SMB3 UNIX extensions enabled.
-#![cfg(feature = "test-unix")]
+#![cfg(feature = "posix")]
 
 mod common;
 

@@ -28,19 +28,15 @@ jobs:
 
     services:
       samba:
-        image: ghcr.io/servercontainers/samba:smbd-only-latest
+        image: ghcr.io/afiffon/smb-tests:latest
         env:
-          NETBIOS_DISABLE: 1
-          AVAHI_DISABLE: 1
-          WSDD2_DISABLE: 1
           ACCOUNT_LocalAdmin: 123456
           SAMBA_CONF_LOG_LEVEL: 1
           SAMBA_VOLUME_CONFIG_MyShare: "[MyShare]; path=/shares/MyShare; read only = no; browseable = yes; create mask = 0777; directory mask = 0777; smb encrypt = desired"
           SAMBA_VOLUME_CONFIG_PublicShare: "[PublicShare]; path=/shares/PublicShare; read only = no; browseable = yes; guest ok = yes; smb encrypt = disabled"
           SAMBA_GLOBAL_CONFIG_smb_SPACE_ports: "139 445"
           SAMBA_GLOBAL_CONFIG_smb_SPACE_encrypt: "auto"
-          SAMBA_GLOBAL_CONFIG_smb3_SPACE_unix_SPACE_extensions: "yes"
-        options: --name samba --privileged --cap-add NET_ADMIN --tmpfs /shares/MyShare:mode=0777 --tmpfs /shares/PublicShare:mode=0777
+        options: --name samba --privileged --cap-add NET_ADMIN
 
     env:
       SMB_RUST_TESTS_SERVER: samba
@@ -72,7 +68,7 @@ jobs:
           cargo test -p smb-msg --features both --no-default-features -- --nocapture
 
           # Full client tests with all features
-          cargo test --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES},test-unix" -- --nocapture
+          cargo test --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES},posix" -- --nocapture
       - name: Doc/${{ matrix.compile_features }}
         run: |
           cargo doc --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" --no-deps
