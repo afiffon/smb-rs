@@ -24,6 +24,7 @@ use crate::{
 use futures_core::future::BoxFuture;
 use futures_util::FutureExt;
 use quinn::{Endpoint, crypto::rustls::QuicClientConfig};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use rustls_platform_verifier::ConfigVerifierExt;
 use tokio::select;
@@ -45,10 +46,11 @@ static CRYPTO_PROVIDER_INSTALLED: AtomicBool = AtomicBool::new(false);
 impl QuicTransport {
     pub fn new(quic_config: &QuicConfig, timeout: Duration) -> crate::error::Result<Self> {
         Self::_init_crypto_provider();
+        let client_config = Self::make_client_config(quic_config)?;
 
         let client_addr = quic_config.local_address.unwrap_or(LOCALHOST_V4);
         let mut endpoint = Endpoint::client(client_addr)?;
-        endpoint.set_default_client_config(Self::make_client_config(quic_config)?);
+        endpoint.set_default_client_config(client_config);
         Ok(Self {
             recv_stream: None,
             send_stream: None,
@@ -71,6 +73,25 @@ impl QuicTransport {
         let mut quic_client_config = match &quic_config.cert_validation {
             super::config::QuicCertValidationOptions::PlatformVerifier => {
                 rustls::ClientConfig::with_platform_verifier()?
+            }
+            super::config::QuicCertValidationOptions::PinnedFingerprints(fingerprints) => {
+                if fingerprints.is_empty() {
+                    return Err(QuicError::InvalidFingerprint(
+                        "no fingerprints were given to pin".to_string(),
+                    ));
+                }
+                let provider = CryptoProvider::get_default()
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+                let verifier = super::fingerprint::PinnedFingerprintVerifier::new(
+                    fingerprints.clone(),
+                    provider.clone(),
+                );
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()?
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(verifier))
+                    .with_no_client_auth()
             }
             super::config::QuicCertValidationOptions::CustomRootCerts(items) => {
                 let mut roots = rustls::RootCertStore::empty();
