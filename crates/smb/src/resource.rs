@@ -155,7 +155,7 @@ impl Resource {
             if let Some(mode) = create_args.posix_mode {
                 if conn_info.negotiation.posix_version == PosixVersion::Unsupported {
                     return Err(Error::UnsupportedOperation(
-                        "POSIX extensions were not negotiated with the server".into(),
+                        "POSIX extensions were not negotiated with the server, but POSIX mode was specified in the create args".into(),
                     ));
                 }
                 if share_type != ShareType::Disk {
@@ -163,16 +163,12 @@ impl Resource {
                         "POSIX opens require a disk share".into(),
                     ));
                 }
-                contexts.push(
-                    PosixCreateRequest {
-                        posix_perms: if create_args.disposition == CreateDisposition::Open {
-                            PosixMode::new()
-                        } else {
-                            mode
-                        },
-                    }
-                    .into(),
-                );
+                if create_args.disposition == CreateDisposition::Open && mode.mode() != 0 {
+                    return Err(Error::InvalidArgument(
+                        "POSIX creation permissions cannot be specified with CreateDisposition::Open".into(),
+                    ));
+                }
+                contexts.push(PosixCreateRequest { posix_perms: mode }.into());
             }
             contexts
         };
@@ -231,16 +227,27 @@ impl Resource {
 
         #[cfg(feature = "posix")]
         if create_args.posix_mode.is_some() && handle.posix_info.is_none() {
-            // A successful CREATE still owns a server handle even if POSIX was ignored.
-            if let Err(error) = handle.close().await {
-                // CLOSE may have reached the server. Disconnect the tree to release
-                // its remaining opens without resending an uncertain FileId.
-                upstream.disconnect().await?;
-                return Err(error);
-            }
-            return Err(Error::UnsupportedOperation(
-                "Server did not acknowledge the POSIX create context".into(),
-            ));
+            let upstream = upstream.clone();
+            let cleanup = async move {
+                if let Err(error) = handle.close().await {
+                    // CLOSE may have reached the server. Release remaining opens
+                    // without resending an uncertain FileId.
+                    if let Err(disconnect_error) = upstream.disconnect().await {
+                        log::warn!(
+                            "Failed to disconnect tree after POSIX cleanup: {disconnect_error}"
+                        );
+                    }
+                    return Err(error);
+                }
+                Err(Error::UnsupportedOperation(
+                    "Server did not acknowledge the POSIX create context".into(),
+                ))
+            };
+            // Dropping create must not cancel cleanup of a successful server open.
+            #[cfg(feature = "async")]
+            return tokio::spawn(cleanup).await?;
+            #[cfg(not(feature = "async"))]
+            return cleanup;
         }
 
         // Construct specific resource and return it.

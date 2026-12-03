@@ -120,6 +120,10 @@ pub struct ConnectionConfig {
     /// would not be available. *The compression feature is enabled by default.*
     pub compression_enabled: bool,
 
+    /// Request POSIX extensions on SMB 3.1.1 connections. Disabled by default.
+    /// Requires the `posix` feature; individual opens still opt in through their arguments.
+    pub enable_posix_extension: bool,
+
     /// Multi-channel configuration
     pub multichannel: MultiChannelConfig,
 

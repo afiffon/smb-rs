@@ -24,6 +24,8 @@ Then, you can run the tests as usual, using `cargo test`.
 ## POSIX extensions
 
 The `posix` feature enables the client's POSIX opens and their integration tests.
+Connections also opt in with `ConnectionConfig::enable_posix_extension = true`;
+the setting defaults to false. POSIX extensions require SMB 3.1.1.
 The message structures remain available in `smb-msg` regardless of this feature.
 The server needs Samba 4.22+ with `smb3 unix extensions = yes`, which is enabled
 in the test Dockerfile.

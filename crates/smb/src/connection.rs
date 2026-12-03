@@ -397,12 +397,14 @@ impl Connection {
                 SigningCapabilities { signing_algorithms }.into(),
             ];
             #[cfg(feature = "posix")]
-            ctx_list.push(
-                PosixExtensionsAvailable {
-                    posix_tag: PosixExtensionsAvailable::VERSION_1,
-                }
-                .into(),
-            );
+            if self.config.enable_posix_extension {
+                ctx_list.push(
+                    PosixExtensionsAvailable {
+                        posix_tag: PosixExtensionsAvailable::VERSION_1,
+                    }
+                    .into(),
+                );
+            }
             // QUIC
             #[cfg(feature = "quic")]
             if matches!(self.config.transport, TransportConfig::Quic(_)) {
@@ -889,5 +891,37 @@ impl Drop for ConnectionMessageHandler {
         tokio::task::spawn(async move {
             worker.stop().await.ok();
         });
+    }
+}
+
+#[cfg(all(test, feature = "posix"))]
+mod tests {
+    use super::{Connection, ConnectionConfig};
+    use smb_dtyp::Guid;
+    use smb_msg::Dialect;
+
+    #[test]
+    fn posix_advertisement_requires_opt_in_and_smb311() {
+        for (enabled, dialect, expected) in [
+            (false, Dialect::Smb0311, false),
+            (true, Dialect::Smb0311, true),
+            (true, Dialect::Smb0302, false),
+        ] {
+            let connection = Connection::build(
+                "test",
+                "127.0.0.1:445".parse().unwrap(),
+                Guid::ZERO,
+                ConnectionConfig {
+                    enable_posix_extension: enabled,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let request = connection._make_smb2_neg_request(vec![dialect], vec![], vec![], vec![]);
+            assert_eq!(
+                request.get_ctx_posix_extensions_available().is_some(),
+                expected
+            );
+        }
     }
 }

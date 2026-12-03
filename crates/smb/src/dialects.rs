@@ -225,7 +225,7 @@ impl DialectMethods for Smb311 {
         let compression = response.get_ctx_compression_capabilities().cloned();
 
         #[cfg(feature = "posix")]
-        {
+        if config.enable_posix_extension {
             let posix_contexts = response
                 .negotiate_context_list
                 .as_ref()
@@ -313,7 +313,7 @@ mod tests {
     use smb_dtyp::{Guid, binrw_util::prelude::FileTime};
     use smb_msg::{NegotiateDialect, NegotiateSecurityMode, PosixVersion};
 
-    fn negotiate_posix(tags: &[[u8; 16]]) -> crate::Result<PosixVersion> {
+    fn negotiate_posix(tags: &[[u8; 16]], enabled: bool) -> crate::Result<PosixVersion> {
         let response = NegotiateResponse {
             security_mode: NegotiateSecurityMode::new(),
             dialect_revision: NegotiateDialect::Smb0311,
@@ -344,21 +344,37 @@ mod tests {
             posix_version: PosixVersion::Unsupported,
             dialect_rev: Dialect::Smb0311,
         };
-        Smb311.process_negotiate_request(&response, &mut state, &ConnectionConfig::default())?;
+        Smb311.process_negotiate_request(
+            &response,
+            &mut state,
+            &ConnectionConfig {
+                enable_posix_extension: enabled,
+                ..Default::default()
+            },
+        )?;
         Ok(state.posix_version)
     }
 
     #[test]
     fn posix_negotiation_checks_version_and_availability() {
-        assert_eq!(negotiate_posix(&[]).unwrap(), PosixVersion::Unsupported);
+        assert!(!ConnectionConfig::default().enable_posix_extension);
         assert_eq!(
-            negotiate_posix(&[PosixExtensionsAvailable::VERSION_1]).unwrap(),
+            negotiate_posix(&[], true).unwrap(),
+            PosixVersion::Unsupported
+        );
+        assert_eq!(
+            negotiate_posix(&[PosixExtensionsAvailable::VERSION_1], true).unwrap(),
             PosixVersion::Version1
         );
         assert!(matches!(
-            negotiate_posix(&[[0; 16]]),
+            negotiate_posix(&[[0; 16]], true),
             Err(Error::NegotiationError(_))
         ));
-        assert!(negotiate_posix(&[PosixExtensionsAvailable::VERSION_1; 2]).is_err());
+        assert!(negotiate_posix(&[PosixExtensionsAvailable::VERSION_1; 2], true).is_err());
+        // Unrequested contexts must be ignored, including unrecognized versions.
+        assert_eq!(
+            negotiate_posix(&[[0; 16]], false).unwrap(),
+            PosixVersion::Unsupported
+        );
     }
 }
