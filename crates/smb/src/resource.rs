@@ -222,7 +222,15 @@ impl Resource {
             share_type,
             conn_info: conn_info.clone(),
             #[cfg(feature = "posix")]
-            posix_info: CreateContextResponseData::first_posix(&response.create_contexts).cloned(),
+            posix_info: create_args.posix_mode.and_then(|_| {
+                CreateContextResponseData::first_posix(&response.create_contexts).cloned()
+            }),
+            #[cfg(feature = "posix")]
+            posix_append: create_args.posix_mode.is_some()
+                && create_args.desired_access.file_append_data()
+                && !create_args.desired_access.file_write_data()
+                && !create_args.desired_access.generic_write()
+                && !create_args.desired_access.generic_all(),
         };
 
         #[cfg(feature = "posix")]
@@ -345,10 +353,22 @@ pub struct ResourceHandle {
     conn_info: Arc<ConnectionInfo>,
     #[cfg(feature = "posix")]
     posix_info: Option<PosixCreateResponse>,
+    #[cfg(feature = "posix")]
+    posix_append: bool,
 }
 
 #[maybe_async(AFIT)]
 impl ResourceHandle {
+    fn require_posix(&self) -> crate::Result<()> {
+        #[cfg(feature = "posix")]
+        if self.posix_info.is_some() {
+            return Ok(());
+        }
+        Err(Error::UnsupportedOperation(
+            "POSIX information requires the posix feature and a POSIX open".into(),
+        ))
+    }
+
     /// Returns the name of the resource.
     pub fn name(&self) -> &str {
         &self.name
@@ -590,6 +610,9 @@ impl ResourceHandle {
         flags: QueryInfoFlags,
         output_buffer_length: Option<usize>,
     ) -> crate::Result<T> {
+        if T::CLASS_ID == QueryFileInfoClass::PosixInformation {
+            self.require_posix()?;
+        }
         let result: T = self
             .query_common(
                 QueryInfoRequest {
@@ -779,6 +802,9 @@ impl ResourceHandle {
             return Err(crate::Error::InvalidState(
                 "File system information is only available for disk files".into(),
             ));
+        }
+        if T::CLASS_ID == QueryFileSystemInfoClass::FsPosixInformation {
+            self.require_posix()?;
         }
         let query_result: T = self
             .query_common(

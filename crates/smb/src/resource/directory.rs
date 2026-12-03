@@ -48,6 +48,9 @@ impl Directory {
     where
         T: QueryDirectoryInfoValue + for<'a> binrw::prelude::BinWrite<Args<'a> = ()>,
     {
+        if T::CLASS_ID == QueryDirectoryInfoClass::PosixDirectoryInformation {
+            self.handle.require_posix()?;
+        }
         if !self.access.list_directory() {
             return Err(Error::MissingPermissions("file_list_directory".to_string()));
         }

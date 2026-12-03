@@ -10,7 +10,7 @@ use binrw::prelude::*;
 use crate::info_classes::file_info_classes;
 use smb_dtyp::binrw_util::{fixed_string::FixedWideString, prelude::*};
 
-use super::{FileAttributes, ReparseTag};
+use super::{FileAttributes, FilePosixDirectoryInformation, ReparseTag};
 
 // Note: here, the information types should be wrapped around [`ChainedItemList<T>`][crate::ChainedItemList]`.
 
@@ -29,6 +29,7 @@ file_info_classes! {
         pub Id64ExtdBothDirectory = 0x4f,
         pub IdAllExtdDirectory = 0x50,
         pub IdAllExtdBothDirectory = 0x51,
+        pub PosixDirectory = 0x64,
     }
 }
 

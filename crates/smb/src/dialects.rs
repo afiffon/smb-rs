@@ -243,7 +243,11 @@ impl DialectMethods for Smb311 {
                 .map(PosixExtensionsAvailable::version)
                 .transpose()
                 .map_err(|error| Error::NegotiationError(error.to_string()))?
-                .unwrap_or_default();
+                .ok_or_else(|| {
+                    Error::NegotiationError(
+                        "Server did not acknowledge the requested POSIX extensions".into(),
+                    )
+                })?;
 
             state.posix_version = posix_version;
         }
@@ -358,10 +362,10 @@ mod tests {
     #[test]
     fn posix_negotiation_checks_version_and_availability() {
         assert!(!ConnectionConfig::default().enable_posix_extension);
-        assert_eq!(
-            negotiate_posix(&[], true).unwrap(),
-            PosixVersion::Unsupported
-        );
+        assert!(matches!(
+            negotiate_posix(&[], true),
+            Err(Error::NegotiationError(_))
+        ));
         assert_eq!(
             negotiate_posix(&[PosixExtensionsAvailable::VERSION_1], true).unwrap(),
             PosixVersion::Version1

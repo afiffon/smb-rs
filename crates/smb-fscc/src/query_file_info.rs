@@ -11,6 +11,7 @@ use binrw::{NullString, io::TakeSeekExt, prelude::*};
 use super::{
     ChainedItemList, FileAccessMask, FileAttributes, FileBasicInformation, FileFullEaInformation,
     FileModeInformation, FileNameInformation, FilePipeInformation, FilePositionInformation,
+    FilePosixInformation,
 };
 use crate::{ReparseTag, file_info_classes};
 use smb_dtyp::binrw_util::prelude::*;
@@ -36,6 +37,7 @@ file_info_classes! {
         pub PipeLocal = 24,
         pub PipeRemote  = 25,
         pub Position = 14,
+        pub Posix = 0x64,
         pub Standard = 5,
         pub Stream = 22,
     }

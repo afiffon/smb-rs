@@ -531,45 +531,15 @@ make_create_context!(
     posix: b"\x93\xAD\x25\x50\x9C\xB4\x11\xE7\xB4\x23\x83\xDE\x96\x8B\xCD\x7C", PosixCreateRequest, PosixCreateResponse;
 );
 
-/// UNIX permission and file-type bits carried by POSIX create contexts.
-#[smb_dtyp::mbitfield]
-pub struct PosixMode {
-    pub other_execute: bool,
-    pub other_write: bool,
-    pub other_read: bool,
-    pub group_execute: bool,
-    pub group_write: bool,
-    pub group_read: bool,
-    pub owner_execute: bool,
-    pub owner_write: bool,
-    pub owner_read: bool,
-    pub sticky: bool,
-    pub set_gid: bool,
-    pub set_uid: bool,
-    /// UNIX file-type bits from the server's metadata.
-    pub file_type: B4,
-    #[skip]
-    __: B16,
-}
-
-impl PosixMode {
-    /// Construct a mode from its UNIX octal representation, such as `0o644`.
-    pub fn from_mode(mode: u32) -> Self {
-        Self::from_bytes(mode.to_le_bytes())
-    }
-
-    /// Return the UNIX mode bits, suitable for octal formatting.
-    pub fn mode(self) -> u32 {
-        u32::from_le_bytes(self.into_bytes())
-    }
-}
+// Keep the original message-module path available for POSIX create callers.
+pub use smb_fscc::PosixMode;
 
 /// POSIX permissions requested for a new file or directory.
 ///
 /// Reference: POSIX-SMB2 2.2.13.2.16
 #[smb_request_binrw]
 pub struct PosixCreateRequest {
-    /// Creation mode. Must be zero when opening an existing file.
+    /// Creation permissions. Must be zero for the open disposition.
     pub posix_perms: PosixMode,
 }
 

@@ -65,8 +65,11 @@ impl File {
             return Ok(0);
         }
 
-        // EOF
-        if pos >= self.end_of_file {
+        let cached_eof = pos >= self.end_of_file;
+        // POSIX opens must observe growth after CREATE, including writes by other opens.
+        #[cfg(feature = "posix")]
+        let cached_eof = cached_eof && self.handle.posix_info.is_none();
+        if cached_eof {
             return Ok(0);
         }
 
@@ -103,8 +106,13 @@ impl File {
         let response = self
             .handle
             .sendo_recvo(request, ReceiveOptions::new().with_allow_async(true))
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(Error::UnexpectedMessageStatus(Status::U32_END_OF_FILE))
+            | Err(Error::ReceivedErrorMessage(Status::U32_END_OF_FILE, _)) => return Ok(0),
+            Err(error) => return Err(std::io::Error::other(error.to_string())),
+        };
         let content = response
             .message
             .content
@@ -125,7 +133,7 @@ impl File {
     /// Write a block of data to an opened file.
     /// # Arguments
     /// * `buf` - The data to write.
-    /// * `pos` - The offset in the file to write to.
+    /// * `pos` - The offset in the file to write to. POSIX append-only opens always write at EOF.
     /// # Returns
     /// The number of bytes written.
     /// # Note
@@ -146,7 +154,7 @@ impl File {
     /// Write a block of data to an opened file, without copying the data.
     /// # Arguments
     /// * `buf` - The data to write.
-    /// * `pos` - The offset in the file to write to.
+    /// * `pos` - The offset in the file to write to. POSIX append-only opens always write at EOF.
     /// # Returns
     /// The number of bytes written.
     pub async fn write_block_zc(
@@ -159,7 +167,18 @@ impl File {
             return Ok(0);
         }
 
-        if !self.access.file_write_data() {
+        #[cfg(feature = "posix")]
+        let pos = if self.handle.posix_append {
+            u64::MAX
+        } else {
+            pos
+        };
+        #[cfg(feature = "posix")]
+        let posix_append = self.handle.posix_append;
+        #[cfg(not(feature = "posix"))]
+        let posix_append = false;
+
+        if !self.access.file_write_data() && !posix_append {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "No write permission",

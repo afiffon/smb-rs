@@ -52,10 +52,12 @@ pub struct QueryDirectoryRequest {
     pub output_buffer_length: u32,
     /// Unicode search pattern for the request with wildcards and other conventions.
     /// Format is specified in MS-CIFS section 2.2.1.1.3.
+    #[br(if(file_name_length > 0))]
     #[br(seek_before = SeekFrom::Start(file_name_offset.value as u64))]
     // map stream take until eof:
     #[br(args {size: SizedStringSize::bytes16(file_name_length)})]
     #[bw(write_with = PosMarker::write_aoff, args(&file_name_offset))]
+    #[bw(if(!file_name.is_empty()))]
     pub file_name: SizedWideString,
 }
 
@@ -131,6 +133,29 @@ mod tests {
     use time::macros::datetime;
 
     use super::*;
+    #[cfg(feature = "client")]
+    #[test]
+    fn empty_pattern_has_zero_offset_and_length() {
+        let request = QueryDirectoryRequest {
+            file_information_class: QueryDirectoryInfoClass::DirectoryInformation,
+            flags: QueryDirectoryFlags::new(),
+            file_index: 0,
+            file_id: FileId::from([0; 16]),
+            output_buffer_length: 4096,
+            file_name: "".into(),
+        };
+        let mut cursor = std::io::Cursor::new(vec![0; 64]);
+        cursor.set_position(64);
+        request.write_le(&mut cursor).unwrap();
+        assert_eq!(&cursor.get_ref()[88..92], &[0; 4]);
+        #[cfg(feature = "server")]
+        {
+            cursor.set_position(64);
+            let parsed = QueryDirectoryRequest::read_le(&mut cursor).unwrap();
+            assert!(parsed.file_name.is_empty());
+            assert_eq!(cursor.position(), 96);
+        }
+    }
     #[test]
     pub fn test_both_directory_information_attribute_parse() {
         let data = [

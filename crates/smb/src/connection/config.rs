@@ -122,6 +122,7 @@ pub struct ConnectionConfig {
 
     /// Request POSIX extensions on SMB 3.1.1 connections. Disabled by default.
     /// Requires the `posix` feature; individual opens still opt in through their arguments.
+    /// An SMB 3.1.1 server must acknowledge the request or negotiation fails.
     pub enable_posix_extension: bool,
 
     /// Multi-channel configuration
