@@ -12,11 +12,9 @@ compile_error!(
 
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
-
-use rustls::crypto::CryptoProvider;
 
 use super::error::*;
 use crate::{
@@ -26,8 +24,9 @@ use crate::{
 use futures_core::future::BoxFuture;
 use futures_util::FutureExt;
 use quinn::{Endpoint, crypto::rustls::QuicClientConfig};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
-use rustls_platform_verifier::BuilderVerifierExt;
+use rustls_platform_verifier::ConfigVerifierExt;
 use tokio::select;
 
 pub struct QuicTransport {
@@ -42,13 +41,15 @@ pub struct QuicTransport {
 
 const LOCALHOST_V4: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(0, 0, 0, 0), 0));
 
+static CRYPTO_PROVIDER_INSTALLED: AtomicBool = AtomicBool::new(false);
+
 impl QuicTransport {
     pub fn new(quic_config: &QuicConfig, timeout: Duration) -> crate::error::Result<Self> {
-        let client_config = Self::make_client_config(quic_config)?;
+        Self::_init_crypto_provider();
 
         let client_addr = quic_config.local_address.unwrap_or(LOCALHOST_V4);
         let mut endpoint = Endpoint::client(client_addr)?;
-        endpoint.set_default_client_config(client_config);
+        endpoint.set_default_client_config(Self::make_client_config(quic_config)?);
         Ok(Self {
             recv_stream: None,
             send_stream: None,
@@ -58,17 +59,19 @@ impl QuicTransport {
         })
     }
 
+    fn _init_crypto_provider() {
+        if CRYPTO_PROVIDER_INSTALLED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .expect("Failed to install rustls crypto provider");
+    }
+
     fn make_client_config(quic_config: &QuicConfig) -> Result<quinn::ClientConfig> {
-        // Respect an application's provider, or use ring locally without
-        // installing or racing to initialize a process-wide default.
-        let provider = CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-        let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()?;
         let mut quic_client_config = match &quic_config.cert_validation {
             super::config::QuicCertValidationOptions::PlatformVerifier => {
-                builder.with_platform_verifier()?
+                rustls::ClientConfig::with_platform_verifier()?
             }
             super::config::QuicCertValidationOptions::PinnedFingerprints(fingerprints) => {
                 if fingerprints.is_empty() {
@@ -76,13 +79,17 @@ impl QuicTransport {
                         "no fingerprints were given to pin".to_string(),
                     ));
                 }
+                let provider = CryptoProvider::get_default()
+                    .cloned()
+                    .expect("crypto provider installed before QUIC client config creation");
                 let verifier = super::fingerprint::PinnedFingerprintVerifier::new(
                     fingerprints.clone(),
                     provider,
                 );
-                builder
+                rustls::ClientConfig::builder()
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(verifier))
+                    .with_no_client_auth()
             }
             super::config::QuicCertValidationOptions::CustomRootCerts(items) => {
                 let mut roots = rustls::RootCertStore::empty();
@@ -99,10 +106,11 @@ impl QuicTransport {
                         }
                     }
                 }
-                builder.with_root_certificates(roots)
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth()
             }
-        }
-        .with_no_client_auth();
+        };
         quic_client_config.alpn_protocols = vec![b"smb".to_vec()];
         Ok(quinn::ClientConfig::new(Arc::new(
             QuicClientConfig::try_from(quic_client_config)?,
