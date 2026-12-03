@@ -46,10 +46,11 @@ static CRYPTO_PROVIDER_INSTALLED: AtomicBool = AtomicBool::new(false);
 impl QuicTransport {
     pub fn new(quic_config: &QuicConfig, timeout: Duration) -> crate::error::Result<Self> {
         Self::_init_crypto_provider();
+        let client_config = Self::make_client_config(quic_config)?;
 
         let client_addr = quic_config.local_address.unwrap_or(LOCALHOST_V4);
         let mut endpoint = Endpoint::client(client_addr)?;
-        endpoint.set_default_client_config(Self::make_client_config(quic_config)?);
+        endpoint.set_default_client_config(client_config);
         Ok(Self {
             recv_stream: None,
             send_stream: None,
@@ -81,12 +82,13 @@ impl QuicTransport {
                 }
                 let provider = CryptoProvider::get_default()
                     .cloned()
-                    .expect("crypto provider installed before QUIC client config creation");
+                    .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
                 let verifier = super::fingerprint::PinnedFingerprintVerifier::new(
                     fingerprints.clone(),
-                    provider,
+                    provider.clone(),
                 );
-                rustls::ClientConfig::builder()
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()?
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(verifier))
                     .with_no_client_auth()

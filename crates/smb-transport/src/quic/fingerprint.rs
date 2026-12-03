@@ -18,9 +18,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
-use sha2::{Digest, Sha256};
-
-const FINGERPRINT_LEN: usize = 32;
+use sha2::{Digest, Sha256, digest::Output};
 
 /// A SHA-256 fingerprint of a certificate's DER encoding.
 ///
@@ -28,12 +26,12 @@ const FINGERPRINT_LEN: usize = 32;
 /// Parsing accepts an optional case-insensitive `sha256:` prefix, hexadecimal
 /// digits in either case, and colon, hyphen, space, or tab separators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Fingerprint([u8; FINGERPRINT_LEN]);
+pub struct Fingerprint(Output<Sha256>);
 
 impl Fingerprint {
     /// Hash the certificate's DER encoding, as `openssl x509 -fingerprint -sha256` does.
     pub fn from_certificate(certificate: &CertificateDer<'_>) -> Self {
-        Self(Sha256::digest(certificate.as_ref()).into())
+        Self(Sha256::digest(certificate.as_ref()))
     }
 }
 
@@ -50,10 +48,11 @@ impl FromStr for Fingerprint {
             .chars()
             .filter(|c| !matches!(c, ':' | '-' | ' ' | '\t'))
             .collect();
-        if hex.len() != FINGERPRINT_LEN * 2 {
+        let expected_hex_len = Sha256::output_size() * 2;
+        if hex.len() != expected_hex_len {
             return Err(QuicError::InvalidFingerprint(format!(
                 "a SHA-256 fingerprint is {} hex characters, got {} in {fingerprint:?}",
-                FINGERPRINT_LEN * 2,
+                expected_hex_len,
                 hex.len()
             )));
         }
@@ -62,7 +61,7 @@ impl FromStr for Fingerprint {
                 "{fingerprint:?} is not hexadecimal"
             )));
         }
-        let mut out = [0; FINGERPRINT_LEN];
+        let mut out = Output::<Sha256>::default();
         for (index, byte) in out.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)
                 .map_err(|e| QuicError::InvalidFingerprint(e.to_string()))?;
@@ -74,7 +73,7 @@ impl FromStr for Fingerprint {
 impl fmt::Display for Fingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("sha256:")?;
-        for byte in self.0 {
+        for byte in self.0.iter() {
             write!(f, "{byte:02x}")?;
         }
         Ok(())
@@ -161,39 +160,39 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
 mod tests {
     use super::*;
 
-    const EXPECTED: Fingerprint = Fingerprint([
-        0x8e, 0xc2, 0x7e, 0x4c, 0x0e, 0xc7, 0x83, 0xbf, 0x4f, 0xa1, 0x2f, 0xc6, 0x96, 0x38, 0x29,
-        0x4f, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
-        0xee, 0xff,
-    ]);
+    const EXPECTED_HEX: &str = "8ec27e4c0ec783bf4fa12fc69638294f00112233445566778899aabbccddeeff";
+
+    fn expected() -> Fingerprint {
+        EXPECTED_HEX.parse().unwrap()
+    }
 
     fn canonical() -> String {
-        EXPECTED.0.iter().map(|b| format!("{b:02x}")).collect()
+        EXPECTED_HEX.to_string()
     }
 
     #[test]
     fn parses_the_spellings_people_actually_paste() {
         let hex = canonical();
-        assert_eq!(Fingerprint::from_str(&hex).unwrap(), EXPECTED);
+        assert_eq!(Fingerprint::from_str(&hex).unwrap(), expected());
         assert_eq!(
             Fingerprint::from_str(&hex.to_uppercase()).unwrap(),
-            EXPECTED
+            expected()
         );
         assert_eq!(
             Fingerprint::from_str(&format!("sha256:{hex}")).unwrap(),
-            EXPECTED
+            expected()
         );
         assert_eq!(
             Fingerprint::from_str(&format!("SHA256:{hex}")).unwrap(),
-            EXPECTED
+            expected()
         );
         assert_eq!(
             Fingerprint::from_str(&format!("  {hex}  ")).unwrap(),
-            EXPECTED
+            expected()
         );
 
         // Colon-separated, the way openssl prints it.
-        let colons = EXPECTED
+        let colons = expected()
             .0
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -202,20 +201,20 @@ mod tests {
         for separator in [":", "-", " ", "\t"] {
             assert_eq!(
                 Fingerprint::from_str(&colons.replace(':', separator)).unwrap(),
-                EXPECTED
+                expected()
             );
         }
         assert_eq!(
             Fingerprint::from_str(&format!("sHa256:{hex}")).unwrap(),
-            EXPECTED
+            expected()
         );
     }
 
     #[test]
     fn round_trips_through_its_own_rendering() {
         assert_eq!(
-            Fingerprint::from_str(&EXPECTED.to_string()).unwrap(),
-            EXPECTED
+            Fingerprint::from_str(&expected().to_string()).unwrap(),
+            expected()
         );
     }
 
