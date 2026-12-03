@@ -131,3 +131,106 @@ impl<T> From<PoisonError<T>> for Error {
         Error::LockError
     }
 }
+
+/// Convert at the I/O boundary without erasing the typed SMB cause.
+impl From<Error> for std::io::Error {
+    fn from(error: Error) -> Self {
+        use std::io::ErrorKind;
+        let kind = match &error {
+            Error::IoError(e) => e.kind(),
+            Error::TransportError(TransportError::IoError(e)) => e.kind(),
+            Error::ConnectionStopped | Error::TransportError(TransportError::NotConnected) => {
+                ErrorKind::NotConnected
+            }
+            Error::OperationTimeout(..) | Error::TransportError(TransportError::Timeout(_)) => {
+                ErrorKind::TimedOut
+            }
+            Error::TranformFailed(transform) if !transform.outgoing => ErrorKind::InvalidData,
+            Error::MissingPermissions(_) => ErrorKind::PermissionDenied,
+            Error::ReceivedErrorMessage(status, _) | Error::UnexpectedMessageStatus(status)
+                if *status == Status::AccessDenied as u32 =>
+            {
+                ErrorKind::PermissionDenied
+            }
+            Error::ReceivedErrorMessage(status, _) | Error::UnexpectedMessageStatus(status)
+                if *status == Status::IoTimeout as u32 =>
+            {
+                ErrorKind::TimedOut
+            }
+            Error::InvalidMessage(_)
+            | Error::BinRWError(_)
+            | Error::SmbMessageError(_)
+            | Error::UnexpectedMessageCommand(_)
+            | Error::SignatureVerificationFailed
+            | Error::TransportError(
+                TransportError::InvalidMessage | TransportError::ParseError(_),
+            ) => ErrorKind::InvalidData,
+            _ => ErrorKind::Other,
+        };
+        Self::new(kind, error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::ErrorKind, time::Duration};
+
+    #[test]
+    fn io_adapters_preserve_categories_and_typed_causes() {
+        let cases = [
+            (Error::ConnectionStopped, ErrorKind::NotConnected),
+            (
+                Error::TransportError(TransportError::NotConnected),
+                ErrorKind::NotConnected,
+            ),
+            (
+                Error::TransportError(TransportError::IoError(std::io::Error::from(
+                    ErrorKind::ConnectionReset,
+                ))),
+                ErrorKind::ConnectionReset,
+            ),
+            (
+                Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, Duration::from_secs(1)),
+                ErrorKind::TimedOut,
+            ),
+            (
+                Error::TransportError(TransportError::Timeout(Duration::from_secs(1))),
+                ErrorKind::TimedOut,
+            ),
+            (
+                Error::UnexpectedMessageStatus(Status::AccessDenied as u32),
+                ErrorKind::PermissionDenied,
+            ),
+            (
+                Error::ReceivedErrorMessage(
+                    Status::AccessDenied as u32,
+                    ErrorResponse { error_data: vec![] },
+                ),
+                ErrorKind::PermissionDenied,
+            ),
+            (
+                Error::InvalidMessage("Malformed READ reply".into()),
+                ErrorKind::InvalidData,
+            ),
+            (
+                Error::SmbMessageError(smb_msg::SmbMsgError::UnexpectedContent {
+                    expected: "Read",
+                    actual: "Echo",
+                }),
+                ErrorKind::InvalidData,
+            ),
+            (
+                Error::MessageProcessingError("Other processing failure".into()),
+                ErrorKind::Other,
+            ),
+        ];
+        for (error, kind) in cases {
+            let original = format!("{error:?}");
+            let io = std::io::Error::from(error);
+            assert_eq!(io.kind(), kind);
+            let cause = io.get_ref().unwrap().downcast_ref::<Error>().unwrap();
+            assert_eq!(format!("{cause:?}"), original);
+        }
+    }
+}

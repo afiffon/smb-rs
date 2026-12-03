@@ -267,9 +267,10 @@ where
 
         let message = T::wrap_msg_to_send(message);
 
-        self.sender.send(message).await.map_err(|_| {
-            Error::MessageProcessingError("Failed to send message to worker!".to_string())
-        })?;
+        self.sender
+            .send(message)
+            .await
+            .map_err(|_| Error::ConnectionStopped)?;
 
         Ok(SendMessageResult::new(id, raw_message_copy))
     }
@@ -329,5 +330,41 @@ where
             .field("sender", &self.sender)
             .field("stopped", &self.stopped)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "async")]
+    use super::super::async_backend::AsyncBackend as Backend;
+    use super::super::backend_trait::MultiWorkerBackend;
+    #[cfg(not(feature = "async"))]
+    use super::super::threading_backend::ThreadingBackend as Backend;
+    use super::{ParallelWorker, WorkerAwaitState};
+    use crate::{
+        Error,
+        connection::{transformer::Transformer, worker::Worker},
+        msg_handler::OutgoingMessage,
+        sync_helpers::Mutex,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn closed_send_channel_is_a_typed_disconnect() {
+        let (sender, receiver) = Backend::make_send_channel_pair();
+        drop(receiver);
+        let worker = ParallelWorker::<Backend> {
+            state: Mutex::new(WorkerAwaitState::new()),
+            backend_impl: Default::default(),
+            transformer: Transformer::default(),
+            notify_messages_channel: Default::default(),
+            sender,
+            stopped: AtomicBool::new(false),
+            timeout: AtomicU64::new(0),
+        };
+        let result = worker
+            .send(OutgoingMessage::new(smb_msg::EchoRequest::default().into()))
+            .await;
+        assert!(matches!(result, Err(Error::ConnectionStopped)));
     }
 }

@@ -1,5 +1,5 @@
 use maybe_async::*;
-use smb_msg::{Command, PlainRequest, PlainResponse, RequestContent, Status};
+use smb_msg::{Command, PlainRequest, PlainResponse, RequestContent, ResponseContent, Status};
 use smb_transport::IoVec;
 #[cfg(not(feature = "async"))]
 use std::sync::atomic::AtomicBool;
@@ -198,6 +198,26 @@ pub struct ReceiveOptions<'a> {
 }
 
 impl<'a> ReceiveOptions<'a> {
+    /// Match status only after the caller has verified session protection.
+    pub(crate) fn check_status(&self, msg: IncomingMessage) -> crate::Result<IncomingMessage> {
+        if !self
+            .status
+            .iter()
+            .any(|s| msg.message.header.status == *s as u32)
+        {
+            if let ResponseContent::Error(error_res) = msg.message.content {
+                return Err(crate::Error::ReceivedErrorMessage(
+                    msg.message.header.status,
+                    error_res,
+                ));
+            }
+            return Err(crate::Error::UnexpectedMessageStatus(
+                msg.message.header.status,
+            ));
+        }
+        Ok(msg)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

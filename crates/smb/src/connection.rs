@@ -17,7 +17,7 @@ use maybe_async::*;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use smb_dtyp::*;
-use smb_msg::{Command, Response, negotiate::*, plain::*, smb1::SMB1NegotiateMessage};
+use smb_msg::{Command, Response, negotiate::*, smb1::SMB1NegotiateMessage};
 use smb_transport::*;
 use std::cmp::max;
 use std::collections::HashMap;
@@ -766,6 +766,34 @@ impl ConnectionMessageHandler {
     }
 }
 
+impl ConnectionMessageHandler {
+    #[maybe_async]
+    pub(crate) async fn receive_unchecked_status(
+        &self,
+        options: ReceiveOptions<'_>,
+    ) -> crate::Result<IncomingMessage> {
+        let msg = self.worker.get().unwrap().receive(&options).await?;
+
+        // Command matching (if needed).
+        if let Some(cmd) = options.cmd
+            && msg.message.header.command != cmd
+        {
+            return Err(Error::UnexpectedMessageCommand(msg.message.header.command));
+        }
+
+        // Direction matching.
+        if !msg.message.header.flags.server_to_redir() {
+            return Err(Error::InvalidMessage(
+                "Expected server-to-redir message".into(),
+            ));
+        }
+
+        self.process_sequence_incoming(&msg).await?;
+
+        Ok(msg)
+    }
+}
+
 impl MessageHandler for ConnectionMessageHandler {
     #[maybe_async]
     async fn sendo(&self, mut msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
@@ -796,40 +824,8 @@ impl MessageHandler for ConnectionMessageHandler {
 
     #[maybe_async]
     async fn recvo(&self, options: ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
-        let msg = self.worker.get().unwrap().receive(&options).await?;
-
-        // Command matching (if needed).
-        if let Some(cmd) = options.cmd
-            && msg.message.header.command != cmd
-        {
-            return Err(Error::UnexpectedMessageCommand(msg.message.header.command));
-        }
-
-        // Direction matching.
-        if !msg.message.header.flags.server_to_redir() {
-            return Err(Error::InvalidMessage(
-                "Expected server-to-redir message".into(),
-            ));
-        }
-
-        self.process_sequence_incoming(&msg).await?;
-
-        // Expected status matching. Error if no match.
-        if !options
-            .status
-            .iter()
-            .any(|s| msg.message.header.status == *s as u32)
-        {
-            if let ResponseContent::Error(error_res) = msg.message.content {
-                return Err(Error::ReceivedErrorMessage(
-                    msg.message.header.status,
-                    error_res,
-                ));
-            }
-            return Err(Error::UnexpectedMessageStatus(msg.message.header.status));
-        }
-
-        Ok(msg)
+        let msg = self.receive_unchecked_status(options.clone()).await?;
+        options.check_status(msg)
     }
 
     #[maybe_async]
@@ -891,5 +887,186 @@ impl Drop for ConnectionMessageHandler {
         tokio::task::spawn(async move {
             worker.stop().await.ok();
         });
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::{
+        ConnectionConfig, ConnectionInfo, ConnectionMessageHandler, DialectImpl, EncryptionMode,
+        NegotiatedProperties, PreauthHashState,
+    };
+    use crate::session::{ChannelMessageHandler, SessionAndChannel, SessionInfo};
+    use crate::{
+        Error,
+        msg_handler::{HandlerReference, IncomingMessage, MessageForm, ReceiveOptions},
+        sync_helpers::RwLock,
+    };
+    use maybe_async::maybe_async;
+    use smb_dtyp::Guid;
+    use smb_msg::Command;
+    use smb_msg::{ErrorResponse, ResponseContent, Status};
+    use smb_transport::IoVec;
+    use std::sync::Arc;
+
+    fn info(encrypt: bool) -> ConnectionInfo {
+        let dialect = smb_msg::Dialect::Smb0302;
+        ConnectionInfo {
+            server_name: "test".into(),
+            server_address: "127.0.0.1:445".parse().unwrap(),
+            negotiation: NegotiatedProperties {
+                server_guid: Guid::default(),
+                caps: smb_msg::GlobalCapabilities::new(),
+                max_transact_size: 65536,
+                max_read_size: 65536,
+                max_write_size: 65536,
+                auth_buffer: vec![],
+                signing_algo: None,
+                encryption_cipher: None,
+                compression: None,
+                dialect_rev: dialect,
+            },
+            dialect: DialectImpl::new(dialect),
+            config: ConnectionConfig {
+                encryption_mode: if encrypt {
+                    EncryptionMode::Required
+                } else {
+                    EncryptionMode::Allowed
+                },
+                ..Default::default()
+            },
+            preauth_hash: PreauthHashState::unsupported(),
+            client_guid: Guid::default(),
+        }
+    }
+
+    #[maybe_async]
+    async fn channel(encrypt: bool, initial: bool) -> ChannelMessageHandler {
+        let mut session = SessionInfo::new(42);
+        if !initial {
+            let info = info(encrypt);
+            session.setup(&[0; 16], &None, &info).unwrap();
+            session.ready(smb_msg::SessionFlags::new(), &info).unwrap();
+        }
+        let state = Arc::new(RwLock::new(SessionAndChannel::new(
+            42,
+            Arc::new(RwLock::new(session)),
+        )));
+        let upstream = HandlerReference::new(ConnectionMessageHandler::new(Guid::default(), None));
+        ChannelMessageHandler::make_for_setup(&state, &upstream)
+            .await
+            .unwrap()
+    }
+
+    fn response(status: Status, form: MessageForm) -> IncomingMessage {
+        let mut message = smb_msg::PlainResponse::new_with_command(
+            ResponseContent::Error(ErrorResponse { error_data: vec![] }),
+            Command::Create,
+        );
+        message.header.status = status as u32;
+        message.header.session_id = 42;
+        IncomingMessage::new(message, IoVec::default(), form)
+    }
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn error_status_requires_protection_before_status_matching() {
+        let channel = channel(false, false).await;
+        for status in [
+            Status::AccessDenied,
+            Status::ObjectNameNotFound,
+            Status::NoMoreFiles,
+        ] {
+            for expected in [false, true] {
+                let statuses = [status];
+                let options = if expected {
+                    ReceiveOptions::new().with_status(&statuses)
+                } else {
+                    ReceiveOptions::new()
+                };
+                let result = channel
+                    .validate_response(response(status, MessageForm::default()), options, false)
+                    .await;
+                assert!(
+                    matches!(result, Err(Error::InvalidMessage(_))),
+                    "{result:?}"
+                );
+            }
+            let result = channel
+                .validate_response(
+                    response(
+                        status,
+                        MessageForm {
+                            signed: true,
+                            ..Default::default()
+                        },
+                    ),
+                    ReceiveOptions::new(),
+                    false,
+                )
+                .await;
+            assert!(matches!(result, Err(Error::ReceivedErrorMessage(s, _)) if s == status as u32));
+        }
+    }
+
+    #[cfg(feature = "encrypt")]
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn error_status_requires_encryption_when_configured() {
+        let channel = channel(true, false).await;
+        let result = channel
+            .validate_response(
+                response(
+                    Status::AccessDenied,
+                    MessageForm {
+                        signed: true,
+                        ..Default::default()
+                    },
+                ),
+                ReceiveOptions::new(),
+                false,
+            )
+            .await;
+        assert!(matches!(result, Err(Error::InvalidMessage(_))));
+        let result = channel
+            .validate_response(
+                response(
+                    Status::AccessDenied,
+                    MessageForm {
+                        encrypted: true,
+                        ..Default::default()
+                    },
+                ),
+                ReceiveOptions::new(),
+                false,
+            )
+            .await;
+        assert!(matches!(result, Err(Error::ReceivedErrorMessage(_, _))));
+    }
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn unsigned_lost_session_and_initial_authentication_errors_retain_status() {
+        let channel = channel(false, false).await;
+        for status in [Status::NetworkSessionExpired, Status::UserSessionDeleted] {
+            let result = channel
+                .validate_response(
+                    response(status, MessageForm::default()),
+                    ReceiveOptions::new(),
+                    false,
+                )
+                .await;
+            assert!(matches!(result, Err(Error::ReceivedErrorMessage(s, _)) if s == status as u32));
+            let mut wrong_session = response(status, MessageForm::default());
+            wrong_session.message.header.session_id = 99;
+            let result = channel
+                .validate_response(wrong_session, ReceiveOptions::new(), false)
+                .await;
+            assert!(matches!(result, Err(Error::InvalidMessage(_))));
+        }
+        let initial = self::channel(false, true).await;
+        let mut denied = response(Status::AccessDenied, MessageForm::default());
+        denied.message.header.command = Command::SessionSetup;
+        let result = initial
+            .validate_response(denied, ReceiveOptions::new(), true)
+            .await;
+        assert!(matches!(result, Err(Error::ReceivedErrorMessage(_, _))));
     }
 }

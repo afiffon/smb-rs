@@ -59,6 +59,9 @@ impl File {
     /// * `unbuffered` - Whether to try using unbuffered I/O (if supported by the server).
     /// # Returns
     /// The number of bytes read, up to `buf.len()`.
+    /// # Errors
+    /// The I/O error retains the original [`crate::Error`] in [`std::io::Error::get_ref`].
+    /// Use [`ReadAt::read_at`] to receive the SMB error directly.
     pub async fn read_block(
         &self,
         buf: &mut [u8],
@@ -66,6 +69,19 @@ impl File {
         channel: Option<u32>,
         unbuffered: bool,
     ) -> std::io::Result<usize> {
+        self.read_block_inner(buf, pos, channel, unbuffered)
+            .await
+            .map_err(Into::into)
+    }
+
+    // Keep SMB errors intact until the std::io adapter boundary.
+    async fn read_block_inner(
+        &self,
+        buf: &mut [u8],
+        pos: u64,
+        channel: Option<u32>,
+        unbuffered: bool,
+    ) -> crate::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -93,7 +109,7 @@ impl File {
                 flags,
                 length: buf.len() as u32,
                 offset: pos,
-                file_id: self.handle.file_id().map_err(std::io::Error::other)?,
+                file_id: self.handle.file_id()?,
                 minimum_count: 1,
             }
             .into(),
@@ -108,13 +124,9 @@ impl File {
             Ok(response) => response,
             Err(Error::UnexpectedMessageStatus(Status::U32_END_OF_FILE))
             | Err(Error::ReceivedErrorMessage(Status::U32_END_OF_FILE, _)) => return Ok(0),
-            Err(error) => return Err(std::io::Error::other(error.to_string())),
+            Err(error) => return Err(error),
         };
-        let content = response
-            .message
-            .content
-            .to_read()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let content = response.message.content.to_read()?;
         let actual_read_length = content.buffer.len();
         log::debug!(
             "Read {} bytes from {}.",
@@ -122,6 +134,11 @@ impl File {
             self.handle.name()
         );
 
+        if actual_read_length > buf.len() {
+            return Err(Error::InvalidMessage(
+                "READ response exceeds the requested buffer length".into(),
+            ));
+        }
         buf[..actual_read_length].copy_from_slice(&content.buffer);
 
         Ok(actual_read_length)
@@ -360,8 +377,7 @@ impl Seek for File {
 #[cfg(not(feature = "async"))]
 impl Read for File {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let read_length = File::read_block(self, buf, self.pos, None, false)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let read_length = File::read_block(self, buf, self.pos, None, false)?;
         self.pos += read_length as u64;
         Ok(read_length)
     }
@@ -404,9 +420,7 @@ impl ReadAtChannel for File {
         offset: u64,
         channel: Option<u32>,
     ) -> crate::Result<usize> {
-        self.read_block(buf, offset, channel, false)
-            .await
-            .map_err(crate::Error::IoError)
+        self.read_block_inner(buf, offset, channel, false).await
     }
 }
 

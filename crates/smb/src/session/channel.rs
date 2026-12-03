@@ -121,6 +121,13 @@ impl ChannelMessageHandler {
                 "Message not for this session!".to_string(),
             ));
         }
+        // Servers may report a lost session without its former protection keys.
+        // Only these statuses are exempt; they cannot authorize file operations.
+        if incoming.message.header.status == Status::NetworkSessionExpired as u32
+            || incoming.message.header.status == Status::UserSessionDeleted as u32
+        {
+            return Ok(());
+        }
         // Make sure encryption is used when required.
         if !incoming.form.encrypted && encryption_required {
             return Err(Error::InvalidMessage(
@@ -153,8 +160,22 @@ impl ChannelMessageHandler {
         options: ReceiveOptions<'_>,
         skip_security_validation: bool,
     ) -> crate::Result<IncomingMessage> {
-        let incoming = self.upstream.recvo(options).await?;
+        let incoming = self
+            .upstream
+            .receive_unchecked_status(options.clone())
+            .await?;
 
+        self.validate_response(incoming, options, skip_security_validation)
+            .await
+    }
+
+    /// Apply protection checks before exposing the response's status to callers.
+    pub(crate) async fn validate_response(
+        &self,
+        incoming: IncomingMessage,
+        options: ReceiveOptions<'_>,
+        skip_security_validation: bool,
+    ) -> crate::Result<IncomingMessage> {
         if !skip_security_validation {
             self._verify_incoming(&incoming).await?;
         } else {
@@ -164,12 +185,13 @@ impl ChannelMessageHandler {
             let session = self.session_state.read().await?;
             let session = session.session.read().await?;
             assert!(
-                session.is_initial(),
+                session.is_initial()
+                    && incoming.message.header.command == smb_msg::Command::SessionSetup,
                 "Incorrect internal state: security checks are never skipped, unless the session is still being set up!"
             );
         }
 
-        Ok(incoming)
+        options.check_status(incoming)
     }
 
     /// (Internal)
@@ -232,11 +254,7 @@ impl MessageHandler for ChannelMessageHandler {
     }
 
     async fn recvo(&self, options: ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
-        let incoming = self.upstream.recvo(options).await?;
-
-        self._verify_incoming(&incoming).await?;
-
-        Ok(incoming)
+        self.recvo_internal(options, false).await
     }
 
     async fn notify(&self, msg: IncomingMessage) -> crate::Result<()> {
