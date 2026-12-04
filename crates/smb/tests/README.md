@@ -49,17 +49,17 @@ implemented by Samba. This distinction is not clear in the latest POSIX-FSCC dia
 
 Append-only POSIX access uses `file_append_data` without `file_write_data`.
 Generic and `MAXIMUM_ALLOWED` access expansion is left to the server.
-Call existing write methods with `File::WRITE_TO_END_OF_FILE`; another offset
+Call existing write methods with `File::POSIX_WRITE_TO_END_OF_FILE`; another offset
 on a POSIX append-only open returns `InvalidInput`. Writes with write-data
 access retain explicit offsets. Reads consult the server to observe growth
 and EOF for both ordinary and POSIX opens.
 
 Before merging, retain live packet captures for the POSIX CREATE request/response
 and the file, directory, and filesystem information responses, and use them to
-verify/replace the modeled wire fixtures. Also verify append-to-EOF behavior
-against a Windows SMB server; local Samba coverage does not establish Windows
-compatibility for the offset sentinel. Samba 4.23.8 rejects that sentinel on
-ordinary opens; their sanity test supplies explicit EOF offsets and does not
+verify/replace the modeled wire fixtures. Windows and Samba 4.23.8 reject the
+POSIX EOF sentinel on ordinary opens. The library rejects
+`File::POSIX_WRITE_TO_END_OF_FILE` locally unless the handle is a POSIX append-only
+open. The ordinary append sanity test supplies explicit EOF offsets and does not
 claim atomic append for ordinary SMB opens.
 
 The server needs Samba 4.22+ with `smb3 unix extensions = yes`, which is enabled

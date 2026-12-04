@@ -118,6 +118,11 @@ async fn check_append(posix: bool) -> Result<(), Box<dyn std::error::Error>> {
     let args = FileCreateArgs::make_create_new(Default::default(), Default::default())
         .with_posix_mode(posix.then_some(PosixMode::from_mode(0o600)));
     let file = client.create_file(&path, &args).await?.unwrap_file();
+    let invalid = file
+        .write_block(b"x", smb::File::POSIX_WRITE_TO_END_OF_FILE, None)
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.kind(), std::io::ErrorKind::InvalidInput);
     let count = file.write_block(b"start", 0, None).await?;
     assert_eq!(count, 5);
     file.close().await?;
@@ -137,19 +142,24 @@ async fn check_append(posix: bool) -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_posix_mode(posix.then_some(PosixMode::new()));
     let file = client.create_file(&path, &args).await?.unwrap_file();
-    if posix {
-        let invalid = file.write_block(b"x", 0, None).await.unwrap_err();
-        assert_eq!(invalid.kind(), std::io::ErrorKind::InvalidInput);
-    }
-    // Ordinary SMB writes supply the known EOF; Samba rejects the POSIX sentinel
-    // on ordinary opens. Only POSIX append provides server-side atomic append here.
+    let invalid_offset = if posix {
+        0
+    } else {
+        smb::File::POSIX_WRITE_TO_END_OF_FILE
+    };
+    let invalid = file
+        .write_block(b"x", invalid_offset, None)
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.kind(), std::io::ErrorKind::InvalidInput);
+    // Ordinary SMB writes supply the known EOF. Only POSIX append uses the sentinel.
     let first_offset = if posix {
-        smb::File::WRITE_TO_END_OF_FILE
+        smb::File::POSIX_WRITE_TO_END_OF_FILE
     } else {
         5
     };
     let second_offset = if posix {
-        smb::File::WRITE_TO_END_OF_FILE
+        smb::File::POSIX_WRITE_TO_END_OF_FILE
     } else {
         6
     };

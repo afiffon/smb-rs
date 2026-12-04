@@ -30,9 +30,9 @@ pub struct File {
 
 #[maybe_async(AFIT)]
 impl File {
-    /// SMB3 POSIX write offset for appending at EOF. Required for POSIX append-only opens.
-    // TODO: Verify this sentinel against a Windows SMB server before merging.
-    pub const WRITE_TO_END_OF_FILE: u64 = u64::MAX;
+    /// SMB3 POSIX append-to-EOF offset. Valid only for POSIX append-only opens.
+    /// Other opens reject this offset with [`std::io::ErrorKind::InvalidInput`].
+    pub const POSIX_WRITE_TO_END_OF_FILE: u64 = u64::MAX;
 
     pub fn new(handle: ResourceHandle, end_of_file: u64) -> Self {
         File {
@@ -129,7 +129,7 @@ impl File {
     /// Write a block of data to an opened file.
     /// # Arguments
     /// * `buf` - The data to write.
-    /// * `pos` - The offset in the file to write to. POSIX append-only opens require [`Self::WRITE_TO_END_OF_FILE`].
+    /// * `pos` - The offset in the file to write to. POSIX append-only opens require [`Self::POSIX_WRITE_TO_END_OF_FILE`].
     /// # Returns
     /// The number of bytes written.
     /// # Note
@@ -150,7 +150,7 @@ impl File {
     /// Write a block of data to an opened file, without copying the data.
     /// # Arguments
     /// * `buf` - The data to write.
-    /// * `pos` - The offset in the file to write to. POSIX append-only opens require [`Self::WRITE_TO_END_OF_FILE`].
+    /// * `pos` - The offset in the file to write to. POSIX append-only opens require [`Self::POSIX_WRITE_TO_END_OF_FILE`].
     /// # Returns
     /// The number of bytes written.
     pub async fn write_block_zc(
@@ -167,12 +167,18 @@ impl File {
             .is_some_and(|info| info.append);
         #[cfg(not(feature = "posix"))]
         let posix_append = false;
-        if posix_append && pos != Self::WRITE_TO_END_OF_FILE {
+        if pos == Self::POSIX_WRITE_TO_END_OF_FILE && !posix_append {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "File::POSIX_WRITE_TO_END_OF_FILE requires a POSIX append-only open",
+            ));
+        }
+        if posix_append && pos != Self::POSIX_WRITE_TO_END_OF_FILE {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
-                    "This is a POSIX append-only open; offset {pos} is invalid. Writes require File::WRITE_TO_END_OF_FILE ({})",
-                    Self::WRITE_TO_END_OF_FILE
+                    "This is a POSIX append-only open; offset {pos} is invalid. Writes require File::POSIX_WRITE_TO_END_OF_FILE ({})",
+                    Self::POSIX_WRITE_TO_END_OF_FILE
                 ),
             ));
         }
@@ -370,7 +376,7 @@ impl Write for File {
             .as_ref()
             .is_some_and(|info| info.append)
         {
-            Self::WRITE_TO_END_OF_FILE
+            Self::POSIX_WRITE_TO_END_OF_FILE
         } else {
             pos
         };

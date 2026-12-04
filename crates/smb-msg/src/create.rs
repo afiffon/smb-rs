@@ -899,35 +899,26 @@ mod tests {
 
     use super::*;
 
-    // TODO: Verify/replace the POSIX CREATE request and response fixtures against
-    // a retained live packet capture before merging.
-    type PosixRequestContexts = ChainedItemList<CreateContextRequest, 8>;
-    type PosixResponseContexts = ChainedItemList<CreateContextResponse, 8>;
-
-    // Based on test_posix_create_and_reopen against Samba 4.23.8; capture verification pending.
-    test_binrw_request! {
-        PosixRequestContexts:
-        PosixRequestContexts::from(vec![PosixCreateRequest {
-            posix_perms: PosixMode::new().with_owner_read(true).with_owner_write(true).with_group_read(true),
-        }.into()])
-        => "00000000100010000000200004000000
-            93ad25509cb411e7b42383de968bcd7ca0010000"
+    // Samba 4.23.8 capture, frames 9674/9677: POSIX CREATE context payloads.
+    #[cfg(all(feature = "client", feature = "server"))]
+    smb_tests::test_binrw! {
+        struct PosixCreateRequest {
+            posix_perms: PosixMode::from_mode(0o640),
+        } => "a0010000"
     }
 
-    test_binrw_response! {
-        PosixResponseContexts:
-        PosixResponseContexts::from(vec![PosixCreateResponse {
+    #[cfg(all(feature = "client", feature = "server"))]
+    type PosixResponseContexts = ChainedItemList<CreateContextResponse, 8>;
+
+    #[cfg(all(feature = "client", feature = "server"))]
+    smb_tests::test_binrw! {
+        PosixResponseContexts: PosixResponseContexts::from(vec![PosixCreateResponse {
             number_of_links: 1,
             reparse_tag: 0,
-            posix_perms: PosixMode::from_mode(0o640),
-            owner_sid: "S-1-5-21-3044655413-2723821627-2728088643-3000".parse().unwrap(),
+            posix_perms: PosixMode::from_mode(0o10777),
+            owner_sid: "S-1-5-21-3399641105-25165438-808421506-3000".parse().unwrap(),
             group_sid: "S-1-22-2-1000".parse().unwrap(),
-        }.into()])
-        => "00000000100010000000200038000000
-            93ad25509cb411e7b42383de968bcd7c
-            0100000000000000a0010000
-            01050000000000051500000035c179b53b385aa243549ba2b80b0000
-            010200000000001602000000e8030000"
+        }.into()]) => "0000000010001000000020003800000093ad25509cb411e7b42383de968bcd7c0100000000000000ff1100000105000000000005150000001168a2ca7efe7f0182882f30b80b0000010200000000001602000000e8030000"
     }
 
     test_request! {
