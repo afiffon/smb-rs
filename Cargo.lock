@@ -2720,7 +2720,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smb"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "aead",
  "aes",
@@ -2762,7 +2762,7 @@ dependencies = [
 
 [[package]]
 name = "smb-cli"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "clap",
  "ctrlc",
@@ -2778,7 +2778,7 @@ dependencies = [
 
 [[package]]
 name = "smb-dtyp"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "binrw",
  "modular-bitfield",
@@ -2791,7 +2791,7 @@ dependencies = [
 
 [[package]]
 name = "smb-dtyp-derive"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2800,7 +2800,7 @@ dependencies = [
 
 [[package]]
 name = "smb-fscc"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "binrw",
  "const_format",
@@ -2814,7 +2814,7 @@ dependencies = [
 
 [[package]]
 name = "smb-msg"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "binrw",
  "const_format",
@@ -2830,7 +2830,7 @@ dependencies = [
 
 [[package]]
 name = "smb-msg-derive"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2839,7 +2839,7 @@ dependencies = [
 
 [[package]]
 name = "smb-rpc"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "binrw",
  "maybe-async",
@@ -2853,7 +2853,7 @@ dependencies = [
 
 [[package]]
 name = "smb-tests"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "hex",
  "pastey",
@@ -2861,7 +2861,7 @@ dependencies = [
 
 [[package]]
 name = "smb-transport"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "binrw",
  "futures-core",
