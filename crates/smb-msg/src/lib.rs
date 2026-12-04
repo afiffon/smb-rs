@@ -74,6 +74,9 @@ pub enum SmbMsgError {
     #[error("Invalid negotiate dialect cast to dialect: {0:?}")]
     InvalidDialect(NegotiateDialect),
 
+    #[error("Unsupported POSIX extension version received: {0:02x?}")]
+    UnsupportedPosixVersion([u8; 16]),
+
     #[error("Binary read/write error: {0}")]
     BinRWError(#[from] binrw::Error),
 }

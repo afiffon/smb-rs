@@ -5,7 +5,7 @@
 //!
 //! [MS-FSCC 2.5](<https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/ee12042a-9352-46e3-9f67-c094b75fe6c3>)
 
-use crate::file_info_classes;
+use crate::{FileFsPosixInformation, file_info_classes};
 use binrw::prelude::*;
 use modular_bitfield::prelude::*;
 use smb_dtyp::{Guid, binrw_util::prelude::*};
@@ -21,6 +21,14 @@ file_info_classes! {
         pub FsSectorSize = 11,
         pub FsSize = 3,
         pub FsVolume = 1,
+        pub FsPosix = 0x64,
+    }
+}
+
+impl QueryFileSystemInfoClass {
+    /// Whether this class requests POSIX extension information.
+    pub const fn is_posix(self) -> bool {
+        matches!(self, Self::FsPosixInformation)
     }
 }
 

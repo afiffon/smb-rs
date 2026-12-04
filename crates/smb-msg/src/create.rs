@@ -13,8 +13,8 @@ use super::*;
 use binrw::io::TakeSeekExt;
 use binrw::prelude::*;
 use modular_bitfield::prelude::*;
-use smb_dtyp::SecurityDescriptor;
 use smb_dtyp::{Guid, binrw_util::prelude::*};
+use smb_dtyp::{SID, SecurityDescriptor};
 use smb_fscc::*;
 use smb_msg_derive::*;
 
@@ -527,7 +527,34 @@ make_create_context!(
     /// Provided by an application while opening a shared virtual disk file.
     /// This Create Context value is not valid for the SMB 2.002, SMB 2.1, and SMB 3.0 dialects
     svhdxopendev: b"\x9C\xCB\xCF\x9E\x04\xC1\xE6\x43\x98\x0E\x15\x8D\xA1\xF6\xEC\x83", SvhdxOpenDeviceContext, SvhdxOpenDeviceContext;
+    /// Requests POSIX semantics and returns POSIX metadata for the open.
+    posix: b"\x93\xAD\x25\x50\x9C\xB4\x11\xE7\xB4\x23\x83\xDE\x96\x8B\xCD\x7C", PosixCreateRequest, PosixCreateResponse;
 );
+
+// Keep the original message-module path available for POSIX create callers.
+pub use smb_fscc::PosixMode;
+
+/// POSIX permissions requested for a new file or directory.
+///
+/// Reference: POSIX-SMB2 2.2.13.2.16
+#[smb_request_binrw]
+pub struct PosixCreateRequest {
+    /// Creation permissions. Must be zero for the open disposition.
+    pub posix_perms: PosixMode,
+}
+
+/// POSIX metadata returned for an open.
+///
+/// Reference: POSIX-SMB2 2.2.14.2.16
+#[smb_response_binrw]
+#[derive(Clone)]
+pub struct PosixCreateResponse {
+    pub number_of_links: u32,
+    pub reparse_tag: u32,
+    pub posix_perms: PosixMode,
+    pub owner_sid: SID,
+    pub group_sid: SID,
+}
 
 /// Request for a durable handle that can survive brief network disconnections.
 ///
@@ -871,6 +898,28 @@ mod tests {
     use crate::*;
 
     use super::*;
+
+    // POSIX CREATE request payload from Samba 4.23.8 capture frame 9674.
+    #[cfg(all(feature = "client", feature = "server"))]
+    smb_tests::test_binrw! {
+        struct PosixCreateRequest {
+            posix_perms: PosixMode::from_mode(0o640),
+        } => "a0010000"
+    }
+
+    #[cfg(all(feature = "client", feature = "server"))]
+    type PosixResponseContexts = ChainedItemList<CreateContextResponse, 8>;
+
+    #[cfg(all(feature = "client", feature = "server"))]
+    smb_tests::test_binrw! {
+        PosixResponseContexts: PosixResponseContexts::from(vec![PosixCreateResponse {
+            number_of_links: 1,
+            reparse_tag: 0,
+            posix_perms: PosixMode::from_mode(0o10777),
+            owner_sid: "S-1-5-21-3399641105-25165438-808421506-3000".parse().unwrap(),
+            group_sid: "S-1-22-2-1000".parse().unwrap(),
+        }.into()]) => "0000000010001000000020003800000093ad25509cb411e7b42383de968bcd7c0100000000000000ff1100000105000000000005150000001168a2ca7efe7f0182882f30b80b0000010200000000001602000000e8030000"
+    }
 
     test_request! {
         Create {

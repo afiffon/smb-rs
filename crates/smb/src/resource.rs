@@ -31,57 +31,100 @@ pub use pipe::*;
 
 type Upstream = HandlerReference<TreeMessageHandler>;
 
-#[derive(Default)]
+/// Arguments for creating or opening a resource (MS-SMB2 2.2.13).
+/// Start with a `make_*` constructor or [`Default`], then customize with setters
+/// or `with_*` methods.
+///
+/// ```
+/// use smb::{FileCreateArgs, ShareAccessFlags};
+/// let args = FileCreateArgs::make_create_new(Default::default(), Default::default())
+///     .with_share_access(ShareAccessFlags::new().with_read(true));
+/// assert!(args.share_access().read());
+/// ```
+#[derive(Clone, getset::CopyGetters, getset::Setters, getset::WithSetters)]
+#[getset(get_copy = "pub", set = "pub", set_with = "pub")]
 pub struct FileCreateArgs {
-    pub disposition: CreateDisposition,
-    pub attributes: FileAttributes,
-    pub options: CreateOptions,
-    pub desired_access: FileAccessMask,
+    /// How to handle an existing resource or a missing resource.
+    pub(crate) disposition: CreateDisposition,
+    /// Attributes to apply when creating the resource.
+    pub(crate) attributes: FileAttributes,
+    /// Options controlling how the resource is opened, such as directory access.
+    pub(crate) options: CreateOptions,
+    /// Access requested for this handle, independently of access allowed to other opens.
+    pub(crate) desired_access: FileAccessMask,
+    /// Access allowed to other opens. By default, writes from other handles are
+    /// allowed unless a constructor was used to request write or append access.
+    /// Empty flags request exclusive access. Ignored for pipe and printer shares.
+    pub(crate) share_access: ShareAccessFlags,
+    /// Request POSIX semantics with this creation mode. Use `Some(PosixMode::new())` to open
+    /// an existing file. Requires negotiated POSIX extension support.
+    #[cfg(feature = "posix")]
+    pub(crate) posix_mode: Option<PosixMode>,
+}
+
+impl Default for FileCreateArgs {
+    fn default() -> Self {
+        Self {
+            disposition: CreateDisposition::default(),
+            attributes: FileAttributes::new(),
+            options: CreateOptions::new(),
+            desired_access: FileAccessMask::new(),
+            share_access: ShareAccessFlags::new()
+                .with_read(true)
+                .with_write(true)
+                .with_delete(true),
+            #[cfg(feature = "posix")]
+            posix_mode: None,
+        }
+    }
 }
 
 impl FileCreateArgs {
+    /// Opens an existing resource. Access masks requesting writes deny concurrent writers.
     pub fn make_open_existing(access: FileAccessMask) -> FileCreateArgs {
-        FileCreateArgs {
-            disposition: CreateDisposition::Open,
-            attributes: FileAttributes::new(),
-            options: CreateOptions::new(),
-            desired_access: access,
-        }
+        let writes = access.file_write_data()
+            || access.file_append_data()
+            || access.generic_write()
+            || access.generic_all();
+        let args = Self::default().with_desired_access(access);
+        let share_access = args.share_access.with_write(!writes);
+        args.with_share_access(share_access)
+    }
+
+    /// Opens an existing directory for listing.
+    pub fn make_list_dir() -> FileCreateArgs {
+        Self::make_open_existing(
+            DirAccessMask::new()
+                .with_list_directory(true)
+                .with_synchronize(true)
+                .into(),
+        )
+        .with_options(CreateOptions::new().with_directory_file(true))
     }
 
     /// Returns arguments for creating a new file,
     /// with the default access set to Generic All.
     pub fn make_create_new(attributes: FileAttributes, options: CreateOptions) -> FileCreateArgs {
-        FileCreateArgs {
-            disposition: CreateDisposition::Create,
-            attributes,
-            options,
-            desired_access: FileAccessMask::new().with_generic_all(true),
-        }
+        Self::make_open_existing(FileAccessMask::new().with_generic_all(true))
+            .with_disposition(CreateDisposition::Create)
+            .with_attributes(attributes)
+            .with_options(options)
     }
 
     /// Returns arguments for creating a new file,
     /// with the default access set to Generic All.
     /// overwrites existing file, if it exists.
     pub fn make_overwrite(attributes: FileAttributes, options: CreateOptions) -> FileCreateArgs {
-        FileCreateArgs {
-            disposition: CreateDisposition::OverwriteIf,
-            attributes,
-            options,
-            desired_access: FileAccessMask::new().with_generic_all(true),
-        }
+        Self::make_create_new(attributes, options).with_disposition(CreateDisposition::OverwriteIf)
     }
 
     /// Returns arguments for opening a duplex pipe (rw).
     pub fn make_pipe() -> FileCreateArgs {
-        FileCreateArgs {
-            disposition: CreateDisposition::Open,
-            attributes: Default::default(),
-            options: Default::default(),
-            desired_access: FileAccessMask::new()
+        Self::make_open_existing(
+            FileAccessMask::new()
                 .with_generic_read(true)
                 .with_generic_write(true),
-        }
+        )
     }
 }
 
@@ -103,10 +146,7 @@ impl Resource {
         is_dfs: bool,
     ) -> crate::Result<Resource> {
         let share_access = if share_type == ShareType::Disk {
-            ShareAccessFlags::new()
-                .with_read(true)
-                .with_write(true)
-                .with_delete(true)
+            create_args.share_access
         } else {
             ShareAccessFlags::new()
         };
@@ -123,6 +163,34 @@ impl Resource {
             ));
         }
 
+        let contexts = vec![
+            QueryMaximalAccessRequest::default().into(),
+            QueryOnDiskIdReq.into(),
+        ];
+        #[cfg(feature = "posix")]
+        let contexts = {
+            let mut contexts = contexts;
+            if let Some(mode) = create_args.posix_mode {
+                if conn_info.negotiation.posix_version == PosixVersion::Unsupported {
+                    return Err(Error::UnsupportedOperation(
+                        "POSIX extensions were not negotiated with the server, but POSIX mode was specified in the create args".into(),
+                    ));
+                }
+                if share_type != ShareType::Disk {
+                    return Err(Error::InvalidArgument(
+                        "POSIX opens require a disk share".into(),
+                    ));
+                }
+                if create_args.disposition == CreateDisposition::Open && mode.mode() != 0 {
+                    return Err(Error::InvalidArgument(
+                        "POSIX creation permissions cannot be specified with CreateDisposition::Open".into(),
+                    ));
+                }
+                contexts.push(PosixCreateRequest { posix_perms: mode }.into());
+            }
+            contexts
+        };
+
         let mut msg = OutgoingMessage::new(
             CreateRequest {
                 requested_oplock_level: OplockLevel::None,
@@ -133,11 +201,7 @@ impl Resource {
                 create_disposition: create_args.disposition,
                 create_options: create_args.options,
                 name: name.into(),
-                contexts: vec![
-                    QueryMaximalAccessRequest::default().into(),
-                    QueryOnDiskIdReq.into(),
-                ]
-                .into(),
+                contexts: contexts.into(),
             }
             .into(),
         );
@@ -175,7 +239,44 @@ impl Resource {
             access,
             share_type,
             conn_info: conn_info.clone(),
+            #[cfg(feature = "posix")]
+            posix_info: create_args.posix_mode.and_then(|_| {
+                CreateContextResponseData::first_posix(&response.create_contexts)
+                    .cloned()
+                    .map(|create_context| ResourcePosixInfo {
+                        create_context,
+                        // Follow the POSIX append rule using explicit append/write bits.
+                        // Generic and MAXIMUM_ALLOWED access expansion is left to the server.
+                        append: create_args.desired_access.file_append_data()
+                            && !create_args.desired_access.file_write_data(),
+                    })
+            }),
         };
+
+        #[cfg(feature = "posix")]
+        if create_args.posix_mode.is_some() && handle.posix_info.is_none() {
+            let upstream = upstream.clone();
+            let cleanup = async move {
+                if let Err(error) = handle.close().await {
+                    // CLOSE may have reached the server. Release remaining opens
+                    // without resending an uncertain FileId.
+                    if let Err(disconnect_error) = upstream.disconnect().await {
+                        log::warn!(
+                            "Failed to disconnect tree after POSIX cleanup: {disconnect_error}"
+                        );
+                    }
+                    return Err(error);
+                }
+                Err(Error::UnsupportedOperation(
+                    "Server did not acknowledge the POSIX create context".into(),
+                ))
+            };
+            // Dropping create must not cancel cleanup of a successful server open.
+            #[cfg(feature = "async")]
+            return tokio::spawn(cleanup).await?;
+            #[cfg(not(feature = "async"))]
+            return cleanup;
+        }
 
         // Construct specific resource and return it.
 
@@ -251,6 +352,12 @@ impl TryInto<$t> for Resource {
 
 make_resource_try_into!(File, Directory, Pipe,);
 
+#[cfg(feature = "posix")]
+struct ResourcePosixInfo {
+    create_context: PosixCreateResponse,
+    append: bool,
+}
+
 /// Holds the common information for an opened SMB resource.
 pub struct ResourceHandle {
     name: String,
@@ -270,13 +377,31 @@ pub struct ResourceHandle {
     access: FileAccessMask,
 
     conn_info: Arc<ConnectionInfo>,
+    #[cfg(feature = "posix")]
+    posix_info: Option<ResourcePosixInfo>,
 }
 
 #[maybe_async(AFIT)]
 impl ResourceHandle {
+    fn require_posix(&self) -> crate::Result<()> {
+        #[cfg(feature = "posix")]
+        if self.posix_info.is_some() {
+            return Ok(());
+        }
+        Err(Error::UnsupportedOperation(
+            "POSIX information requires the posix feature and a POSIX open".into(),
+        ))
+    }
+
     /// Returns the name of the resource.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// POSIX metadata returned when this resource was opened.
+    #[cfg(feature = "posix")]
+    pub fn posix_info(&self) -> Option<&PosixCreateResponse> {
+        self.posix_info.as_ref().map(|info| &info.create_context)
     }
 
     /// Returns the creation time of the resource.
@@ -509,6 +634,9 @@ impl ResourceHandle {
         flags: QueryInfoFlags,
         output_buffer_length: Option<usize>,
     ) -> crate::Result<T> {
+        if T::CLASS_ID.is_posix() {
+            self.require_posix()?;
+        }
         let result: T = self
             .query_common(
                 QueryInfoRequest {
@@ -699,6 +827,9 @@ impl ResourceHandle {
                 "File system information is only available for disk files".into(),
             ));
         }
+        if T::CLASS_ID.is_posix() {
+            self.require_posix()?;
+        }
         let query_result: T = self
             .query_common(
                 QueryInfoRequest {
@@ -720,6 +851,15 @@ impl ResourceHandle {
             .parse(T::CLASS_ID)?
             .try_into()?;
         Ok(query_result)
+    }
+
+    /// Mark this resource for deletion when its last open handle is closed.
+    /// The handle must have delete access.
+    pub async fn mark_for_deletion(&self) -> crate::Result<()> {
+        self.set_info(FileDispositionInformation {
+            delete_pending: true.into(),
+        })
+        .await
     }
 
     /// Sets the file information for the current file.
@@ -792,12 +932,13 @@ impl ResourceHandle {
     }
 
     /// Closes the resource.
-    /// The resource may not be used after calling this method.
+    /// The resource may not be used after calling this method, even if CLOSE fails.
+    /// A missing response cannot tell us whether the server already closed the file.
     ///
     /// # Returns
     /// A `Result` indicating success or failure.
     pub async fn close(&self) -> crate::Result<()> {
-        if !self.open.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        if !self.open.swap(false, Ordering::Relaxed) {
             return Err(Error::InvalidState("Resource is already closed".into()));
         }
 

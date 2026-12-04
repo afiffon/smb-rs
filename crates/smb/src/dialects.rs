@@ -12,6 +12,12 @@ use smb_msg::{
     TreeCapabilities,
 };
 
+#[cfg(feature = "posix")]
+use crate::connection::PosixExtensionMode;
+
+#[cfg(feature = "posix")]
+use smb_msg::{NegotiateContextType, PosixExtensionsAvailable};
+
 /// This is a utility struct that returns constants and functions for the given dialect.
 #[derive(Debug)]
 pub struct DialectImpl {
@@ -96,6 +102,14 @@ impl DialectImpl {
         state: &mut NegotiatedProperties,
         config: &ConnectionConfig,
     ) -> crate::Result<()> {
+        #[cfg(feature = "posix")]
+        if config.posix_extension_mode == PosixExtensionMode::Required
+            && self.dialect != Dialect::Smb0311
+        {
+            return Err(Error::NegotiationError(
+                "POSIX extensions are required but unavailable for this dialect".into(),
+            ));
+        }
         match self.dialect {
             Dialect::Smb0311 => Smb311.process_negotiate_request(response, state, config),
             Dialect::Smb0302 | Dialect::Smb030 => {
@@ -221,6 +235,35 @@ impl DialectMethods for Smb311 {
 
         let compression = response.get_ctx_compression_capabilities().cloned();
 
+        #[cfg(feature = "posix")]
+        if config.posix_extension_mode != PosixExtensionMode::Disabled {
+            let posix_contexts = response
+                .negotiate_context_list
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|ctx| ctx.context_type == NegotiateContextType::PosixExtensionsAvailable)
+                .count();
+            if posix_contexts > 1 {
+                return Err(Error::NegotiationError(
+                    "Server returned duplicate POSIX negotiate contexts".into(),
+                ));
+            }
+            let posix_version = response
+                .get_ctx_posix_extensions_available()
+                .map(PosixExtensionsAvailable::version)
+                .transpose()
+                .map_err(|error| Error::NegotiationError(error.to_string()))?;
+            if posix_version.is_none()
+                && config.posix_extension_mode == PosixExtensionMode::Required
+            {
+                return Err(Error::NegotiationError(
+                    "Server did not acknowledge the required POSIX extensions".into(),
+                ));
+            }
+            state.posix_version = posix_version.unwrap_or_default();
+        }
+
         state.signing_algo = signing_algo.copied();
         state.encryption_cipher = first_cipher.copied();
         state.compression = compression;
@@ -277,5 +320,102 @@ impl DialectMethods for Smb201 {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "posix"))]
+mod tests {
+    use super::*;
+    use smb_dtyp::{Guid, binrw_util::prelude::FileTime};
+    use smb_msg::{NegotiateDialect, NegotiateSecurityMode, PosixVersion};
+
+    fn negotiate_posix(tags: &[[u8; 16]], mode: PosixExtensionMode) -> crate::Result<PosixVersion> {
+        let response = NegotiateResponse {
+            security_mode: NegotiateSecurityMode::new(),
+            dialect_revision: NegotiateDialect::Smb0311,
+            server_guid: Guid::ZERO,
+            capabilities: GlobalCapabilities::new(),
+            max_transact_size: 0,
+            max_read_size: 0,
+            max_write_size: 0,
+            system_time: FileTime::default(),
+            server_start_time: FileTime::default(),
+            buffer: vec![],
+            negotiate_context_list: Some(
+                tags.iter()
+                    .map(|tag| PosixExtensionsAvailable { posix_tag: *tag }.into())
+                    .collect(),
+            ),
+        };
+        let mut state = NegotiatedProperties {
+            server_guid: response.server_guid,
+            caps: response.capabilities,
+            max_transact_size: 0,
+            max_read_size: 0,
+            max_write_size: 0,
+            auth_buffer: vec![],
+            signing_algo: None,
+            encryption_cipher: None,
+            compression: None,
+            posix_version: PosixVersion::Unsupported,
+            dialect_rev: Dialect::Smb0311,
+        };
+        Smb311.process_negotiate_request(
+            &response,
+            &mut state,
+            &ConnectionConfig {
+                posix_extension_mode: mode,
+                ..Default::default()
+            },
+        )?;
+        Ok(state.posix_version)
+    }
+
+    #[test]
+    fn posix_negotiation_checks_version_and_availability() {
+        assert_eq!(
+            ConnectionConfig::default().posix_extension_mode,
+            PosixExtensionMode::Disabled
+        );
+        assert!(matches!(
+            negotiate_posix(&[], PosixExtensionMode::Required),
+            Err(Error::NegotiationError(_))
+        ));
+        assert_eq!(
+            negotiate_posix(
+                &[PosixExtensionsAvailable::VERSION_1],
+                PosixExtensionMode::Enabled
+            )
+            .unwrap(),
+            PosixVersion::Version1
+        );
+        assert!(matches!(
+            negotiate_posix(&[[0; 16]], PosixExtensionMode::Enabled),
+            Err(Error::NegotiationError(_))
+        ));
+        assert!(
+            negotiate_posix(
+                &[PosixExtensionsAvailable::VERSION_1; 2],
+                PosixExtensionMode::Enabled
+            )
+            .is_err()
+        );
+        assert_eq!(
+            negotiate_posix(&[], PosixExtensionMode::Enabled).unwrap(),
+            PosixVersion::Unsupported
+        );
+        assert_eq!(
+            negotiate_posix(
+                &[PosixExtensionsAvailable::VERSION_1],
+                PosixExtensionMode::Required
+            )
+            .unwrap(),
+            PosixVersion::Version1
+        );
+        // Unrequested contexts must be ignored, including unrecognized versions.
+        assert_eq!(
+            negotiate_posix(&[[0; 16]], PosixExtensionMode::Disabled).unwrap(),
+            PosixVersion::Unsupported
+        );
     }
 }

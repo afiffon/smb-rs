@@ -68,7 +68,7 @@ jobs:
           cargo test -p smb-msg --features both --no-default-features -- --nocapture
 
           # Full client tests with all features
-          cargo test --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" -- --nocapture
+          cargo test --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES},posix" -- --nocapture
       - name: Doc/${{ matrix.compile_features }}
         run: |
           cargo doc --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" --no-deps

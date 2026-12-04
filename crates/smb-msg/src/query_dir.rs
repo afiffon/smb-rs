@@ -49,13 +49,17 @@ pub struct QueryDirectoryRequest {
     #[bw(try_calc = file_name.size().try_into())]
     file_name_length: u16, // in bytes.
     /// The maximum number of bytes the server is allowed to return in the response.
+    #[br(assert((file_name_offset.value == 0) == (file_name_length == 0)))]
+    // The writer backfills the offset only when it writes a search pattern.
+    #[bw(assert(file_name.is_empty() == (file_name_length == 0)))]
     pub output_buffer_length: u32,
     /// Unicode search pattern for the request with wildcards and other conventions.
     /// Format is specified in MS-CIFS section 2.2.1.1.3.
-    #[br(seek_before = SeekFrom::Start(file_name_offset.value as u64))]
-    // map stream take until eof:
+    #[br(if(file_name_length > 0))]
+    #[br(seek_before = SeekFrom::Start(file_name_offset.value.into()))]
     #[br(args {size: SizedStringSize::bytes16(file_name_length)})]
     #[bw(write_with = PosMarker::write_aoff, args(&file_name_offset))]
+    #[bw(if(!file_name.is_empty()))]
     pub file_name: SizedWideString,
 }
 
@@ -131,6 +135,50 @@ mod tests {
     use time::macros::datetime;
 
     use super::*;
+    #[cfg(feature = "client")]
+    #[test]
+    fn search_pattern_offset_and_length_agree() {
+        let mut request = QueryDirectoryRequest {
+            file_information_class: QueryDirectoryInfoClass::DirectoryInformation,
+            flags: QueryDirectoryFlags::new(),
+            file_index: 0,
+            file_id: FileId::from([0; 16]),
+            output_buffer_length: 4096,
+            file_name: "".into(),
+        };
+        let mut cursor = std::io::Cursor::new(vec![0; 64]);
+        cursor.set_position(64);
+        request.write_le(&mut cursor).unwrap();
+        assert_eq!(&cursor.get_ref()[88..92], &[0; 4]);
+        #[cfg(feature = "server")]
+        {
+            cursor.set_position(64);
+            let parsed = QueryDirectoryRequest::read_le(&mut cursor).unwrap();
+            assert!(parsed.file_name.is_empty());
+            assert_eq!(cursor.position(), 96);
+        }
+
+        request.file_name = "*".into();
+        cursor.set_position(64);
+        request.write_le(&mut cursor).unwrap();
+        assert_eq!(&cursor.get_ref()[88..92], &[96, 0, 2, 0]);
+        #[cfg(feature = "server")]
+        {
+            cursor.set_position(64);
+            assert_eq!(
+                QueryDirectoryRequest::read_le(&mut cursor).unwrap(),
+                request
+            );
+            for (offset, length) in [(0, 2), (96, 0)] {
+                cursor.get_mut()[88..92].copy_from_slice(&[offset, 0, length, 0]);
+                cursor.set_position(64);
+                assert!(matches!(
+                    QueryDirectoryRequest::read_le(&mut cursor),
+                    Err(binrw::Error::AssertFail { .. })
+                ));
+            }
+        }
+    }
     #[test]
     pub fn test_both_directory_information_attribute_parse() {
         let data = [

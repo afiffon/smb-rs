@@ -41,6 +41,10 @@ pub struct NegotiatedProperties {
     /// using negotiation context.
     pub compression: Option<CompressionCapabilities>,
 
+    /// The negotiated POSIX extension version, or unsupported if absent.
+    #[cfg(feature = "posix")]
+    pub posix_version: PosixVersion,
+
     /// The selected dialect revision for the connection.
     /// Use [ConnectionInfo::dialect] to get the implementation of the selected dialect.
     pub dialect_rev: Dialect,

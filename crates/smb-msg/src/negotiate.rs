@@ -235,11 +235,13 @@ macro_rules! negotiate_context_type {
 ///
 /// Reference: MS-SMB2 2.2.3.1
 #[derive(BinRead, BinWrite, Debug, PartialEq, Eq)]
-#[brw(repr(u16))]
 pub enum NegotiateContextType {
     $(
-        $name = $id,
+        #[brw(magic = $id)]
+        $name,
     )+
+    /// An unrecognized context type, retaining its wire identifier.
+    Unknown(u16),
 }
 
 /// Negotiate context values.
@@ -252,6 +254,18 @@ pub enum NegotiateContextValue {
         #[br(pre_assert(context_type == &NegotiateContextType::$name))]
         $name($name),
     )+
+    /// An unrecognized context, retaining its identifier and raw payload.
+    #[br(pre_assert(matches!(context_type, NegotiateContextType::Unknown(_))))]
+    Unknown {
+        #[br(calc = match context_type {
+            NegotiateContextType::Unknown(id) => *id,
+            _ => unreachable!(),
+        })]
+        #[bw(ignore)]
+        context_type: u16,
+        #[br(parse_with = binrw::helpers::until_eof)]
+        data: Vec<u8>,
+    },
 }
 
 impl NegotiateContextValue {
@@ -263,6 +277,9 @@ impl NegotiateContextValue {
                     NegotiateContextType::$name
                 }
             )+
+            NegotiateContextValue::Unknown { context_type, .. } => {
+                NegotiateContextType::Unknown(*context_type)
+            }
         }
     }
 }
@@ -313,14 +330,44 @@ gen_impl_for_neg_msg_type!(NegotiateResponse);
 }
 
 negotiate_context_type!(
-    PreauthIntegrityCapabilities = 0x0001,
-    EncryptionCapabilities = 0x0002,
-    CompressionCapabilities = 0x0003,
-    NetnameNegotiateContextId = 0x0005,
-    TransportCapabilities = 0x0006,
-    RdmaTransformCapabilities = 0x0007,
-    SigningCapabilities = 0x0008,
+    PreauthIntegrityCapabilities = 0x0001u16,
+    EncryptionCapabilities = 0x0002u16,
+    CompressionCapabilities = 0x0003u16,
+    NetnameNegotiateContextId = 0x0005u16,
+    TransportCapabilities = 0x0006u16,
+    RdmaTransformCapabilities = 0x0007u16,
+    SigningCapabilities = 0x0008u16,
+    PosixExtensionsAvailable = 0x0100u16,
 );
+
+/// POSIX extension version offered during SMB negotiation.
+///
+/// Reference: POSIX-SMB2 2.2.3.1.8 and 2.2.4.1.8
+#[smb_message_binrw]
+pub struct PosixExtensionsAvailable {
+    /// Opaque version tag, in wire byte order.
+    pub posix_tag: [u8; 16],
+}
+
+impl PosixExtensionsAvailable {
+    pub const VERSION_1: [u8; 16] = hex_literal::hex!("93ad25509cb411e7b42383de968bcd7c");
+
+    /// Decode the offered POSIX extension version.
+    pub fn version(&self) -> crate::Result<PosixVersion> {
+        match self.posix_tag {
+            Self::VERSION_1 => Ok(PosixVersion::Version1),
+            tag => Err(crate::SmbMsgError::UnsupportedPosixVersion(tag)),
+        }
+    }
+}
+
+/// POSIX extension version negotiated for a connection.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PosixVersion {
+    #[default]
+    Unsupported = 0,
+    Version1 = 1,
+}
 
 /// Hash algorithms for pre-authentication integrity.
 ///
@@ -531,12 +578,57 @@ pub enum SigningAlgorithmId {
 
 #[cfg(test)]
 mod tests {
+    use binrw::io::Cursor;
     use smb_dtyp::make_guid;
     use smb_tests::hex_to_u8_array;
     use time::macros::datetime;
 
     use super::*;
     use crate::*;
+
+    #[test]
+    fn posix_negotiate_context() {
+        let bytes = hex_to_u8_array! {
+            "000110000000000093ad25509cb411e7b42383de968bcd7c"
+        };
+        let context = NegotiateContext::read_le(&mut Cursor::new(&bytes)).unwrap();
+        let posix = PosixExtensionsAvailable {
+            posix_tag: PosixExtensionsAvailable::VERSION_1,
+        };
+        assert_eq!(posix.version().unwrap(), PosixVersion::Version1);
+        assert_eq!(context, posix.into());
+        let error = PosixExtensionsAvailable {
+            posix_tag: [0xab; 16],
+        }
+        .version()
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Unsupported POSIX extension version received: [ab, ab, ab, ab, ab, ab, ab, ab, ab, ab, ab, ab, ab, ab, ab, ab]"
+        );
+    }
+
+    #[test]
+    fn unknown_context_does_not_overread() {
+        let bytes = hex_to_u8_array! {
+            "9999030000000000aabbcc0000000000
+            000110000000000093ad25509cb411e7b42383de968bcd7c"
+        };
+        let mut reader = Cursor::new(bytes);
+        let unknown = NegotiateContext::read_le(&mut reader).unwrap();
+        assert_eq!(
+            unknown.data,
+            NegotiateContextValue::Unknown {
+                context_type: 0x9999,
+                data: vec![0xaa, 0xbb, 0xcc],
+            }
+        );
+        let posix = NegotiateContext::read_le(&mut reader).unwrap();
+        assert_eq!(
+            posix.context_type,
+            NegotiateContextType::PosixExtensionsAvailable
+        );
+    }
 
     test_request! {
         Negotiate {

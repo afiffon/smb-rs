@@ -118,6 +118,10 @@ impl Tree {
     /// * `file_name` - The name of the resource to create. This should NOT contain the share name, or begin with a backslash.
     /// * `args` - The arguments for the create operation. This includes the desired access, file attributes, and create options.
     ///     See [`FileCreateArgs`] for more information.
+    ///
+    /// On disk shares, sharing is controlled by [`FileCreateArgs::share_access`],
+    /// which defaults to concurrent read, write, and delete/rename access.
+    /// Named pipes and printer files use no share access flags (MS-SMB2 2.2.13).
     /// # Returns
     /// * A [Resource] object representing the created resource. This can be a file, directory, pipe, or printer.
     /// # Notes
@@ -152,6 +156,7 @@ impl Tree {
                 options: CreateOptions::new(),
                 desired_access,
                 attributes: FileAttributes::new(),
+                ..Default::default()
             },
         )
         .await
@@ -172,6 +177,7 @@ impl Tree {
                 options: CreateOptions::new().with_directory_file(true),
                 desired_access,
                 attributes: FileAttributes::new().with_directory(true),
+                ..Default::default()
             },
         )
         .await
@@ -296,7 +302,7 @@ impl TreeMessageHandler {
     }
 
     #[maybe_async]
-    async fn disconnect(&self) -> crate::Result<()> {
+    pub(crate) async fn disconnect(&self) -> crate::Result<()> {
         let tree_id = self.tree_id.swap(Self::INVALID_TREE_ID, Ordering::SeqCst);
         if tree_id == Self::INVALID_TREE_ID {
             // Already disconnected
@@ -321,6 +327,7 @@ impl MessageHandler for TreeMessageHandler {
         &self,
         mut msg: crate::msg_handler::OutgoingMessage,
     ) -> crate::Result<crate::msg_handler::SendMessageResult> {
+        self.info()?;
         if !msg.message.header.flags.async_command() {
             msg.message.header.tree_id = self.tree_id.load(Ordering::SeqCst).into();
             if self.info.share_flags.encrypt_data() {

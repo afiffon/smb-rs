@@ -10,6 +10,13 @@ mod common;
 use common::TestConstants;
 use common::make_server_connection;
 use smb::FileCreateArgs;
+#[cfg(feature = "posix")]
+use smb::connection::PosixExtensionMode;
+
+#[cfg(not(feature = "posix"))]
+type DirectoryEntry = FileFullDirectoryInformation;
+#[cfg(feature = "posix")]
+type DirectoryEntry = FilePosixDirectoryInformation;
 
 const LONG_DIR: &str = "longdir";
 const FILE_PREFIX: &'static str = "test_file_with_a_long_name_to_take_up_some_space_when_dir_query_performed_and_consume_buffer_size_";
@@ -27,6 +34,8 @@ async fn test_smb_iterating_long_directory() -> Result<(), Box<dyn std::error::E
         TestConstants::DEFAULT_SHARE,
         ConnectionConfig {
             encryption_mode: EncryptionMode::Disabled,
+            #[cfg(feature = "posix")]
+            posix_extension_mode: PosixExtensionMode::Required,
             ..Default::default()
         }
         .into(),
@@ -66,24 +75,19 @@ async fn test_smb_iterating_long_directory() -> Result<(), Box<dyn std::error::E
     }
 
     // Query directory and make sure our files exist there, delete each file found.
+    let args = FileCreateArgs::make_list_dir();
+    #[cfg(feature = "posix")]
+    let args = args.with_posix_mode(Some(PosixMode::new()));
     let directory = client
         .lock()
         .await
         .unwrap()
-        .create_file(
-            &long_dir_path,
-            &FileCreateArgs::make_open_existing(
-                DirAccessMask::new()
-                    .with_list_directory(true)
-                    .with_synchronize(true)
-                    .into(),
-            ),
-        )
+        .create_file(&long_dir_path, &args)
         .await?
         .unwrap_dir();
     let directory = Arc::new(directory);
     const SMALL_BUFFER_SIZE_FOR_MANY_ITERATIONS: u32 = 0x300;
-    let found = Directory::query_with_options::<FileFullDirectoryInformation>(
+    let found = Directory::query_with_options::<DirectoryEntry>(
         &directory,
         &format!("{}*", FILE_PREFIX),
         SMALL_BUFFER_SIZE_FOR_MANY_ITERATIONS,

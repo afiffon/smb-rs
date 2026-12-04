@@ -22,7 +22,7 @@ use crate::binrw_util::prelude::*;
 /// assert_eq!(sid_string, SID_STRING);
 /// ```
 #[binrw::binrw]
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Default)]
 #[brw(little)]
 pub struct SID {
     #[bw(calc = 1)]
@@ -52,6 +52,10 @@ impl SID {
     pub const S_LOCAL_SYSTEM: &'static str = "S-1-5-18";
     /// Everyone group SID
     pub const S_EVERYONE: &'static str = "S-1-1-0";
+
+    /// SID prefix Samba uses for UNIX groups without an Active Directory mapping.
+    /// The group's UNIX GID is appended as the final subauthority: `S-1-22-2-<gid>`.
+    pub const S_SAMBA_UNAMPPED_GROUP_PREFIX: &'static str = "S-1-22-2";
 }
 
 impl FromStr for SID {

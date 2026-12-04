@@ -30,6 +30,11 @@ pub struct File {
 
 #[maybe_async(AFIT)]
 impl File {
+    /// SMB3 POSIX append-to-EOF offset. Valid only for POSIX append-only opens.
+    /// Other opens reject this offset with [`std::io::ErrorKind::InvalidInput`].
+    #[cfg(feature = "posix")]
+    pub const POSIX_WRITE_TO_END_OF_FILE: u64 = u64::MAX;
+
     pub fn new(handle: ResourceHandle, end_of_file: u64) -> Self {
         File {
             handle,
@@ -62,11 +67,6 @@ impl File {
         unbuffered: bool,
     ) -> std::io::Result<usize> {
         if buf.is_empty() {
-            return Ok(0);
-        }
-
-        // EOF
-        if pos >= self.end_of_file {
             return Ok(0);
         }
 
@@ -103,8 +103,13 @@ impl File {
         let response = self
             .handle
             .sendo_recvo(request, ReceiveOptions::new().with_allow_async(true))
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(Error::UnexpectedMessageStatus(Status::U32_END_OF_FILE))
+            | Err(Error::ReceivedErrorMessage(Status::U32_END_OF_FILE, _)) => return Ok(0),
+            Err(error) => return Err(std::io::Error::other(error.to_string())),
+        };
         let content = response
             .message
             .content
@@ -125,7 +130,7 @@ impl File {
     /// Write a block of data to an opened file.
     /// # Arguments
     /// * `buf` - The data to write.
-    /// * `pos` - The offset in the file to write to.
+    /// * `pos` - The offset in the file to write to. POSIX append-only opens require `File::POSIX_WRITE_TO_END_OF_FILE`.
     /// # Returns
     /// The number of bytes written.
     /// # Note
@@ -146,7 +151,7 @@ impl File {
     /// Write a block of data to an opened file, without copying the data.
     /// # Arguments
     /// * `buf` - The data to write.
-    /// * `pos` - The offset in the file to write to.
+    /// * `pos` - The offset in the file to write to. POSIX append-only opens require `File::POSIX_WRITE_TO_END_OF_FILE`.
     /// # Returns
     /// The number of bytes written.
     pub async fn write_block_zc(
@@ -155,11 +160,36 @@ impl File {
         pos: u64,
         channel: Option<u32>,
     ) -> std::io::Result<usize> {
+        #[cfg(feature = "posix")]
+        let posix_append = self
+            .handle
+            .posix_info
+            .as_ref()
+            .is_some_and(|info| info.append);
+        #[cfg(not(feature = "posix"))]
+        let posix_append = false;
+        if pos == u64::MAX && !posix_append {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "File::POSIX_WRITE_TO_END_OF_FILE requires a POSIX append-only open",
+            ));
+        }
+        #[cfg(feature = "posix")]
+        if posix_append && pos != Self::POSIX_WRITE_TO_END_OF_FILE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "This is a POSIX append-only open; offset {pos} is invalid. Writes require File::POSIX_WRITE_TO_END_OF_FILE ({})",
+                    Self::POSIX_WRITE_TO_END_OF_FILE
+                ),
+            ));
+        }
+
         if buf.is_empty() {
             return Ok(0);
         }
 
-        if !self.access.file_write_data() {
+        if !self.access.file_write_data() && !posix_append {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "No write permission",
@@ -340,7 +370,19 @@ impl Read for File {
 #[cfg(not(feature = "async"))]
 impl Write for File {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let written_length = File::write_block(self, buf, self.pos, None)?;
+        let pos = self.pos;
+        #[cfg(feature = "posix")]
+        let pos = if self
+            .handle
+            .posix_info
+            .as_ref()
+            .is_some_and(|info| info.append)
+        {
+            Self::POSIX_WRITE_TO_END_OF_FILE
+        } else {
+            pos
+        };
+        let written_length = File::write_block(self, buf, pos, None)?;
         self.pos += written_length as u64;
         self.dirty = true;
         Ok(written_length)
