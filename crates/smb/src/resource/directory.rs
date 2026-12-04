@@ -34,7 +34,7 @@ impl Directory {
 
     /// An internal method that performs a query on the directory.
     /// # Arguments
-    /// * `pattern` - The pattern to match against the file names in the directory. Use wildcards like `*` and `?` to match multiple files.
+    /// * `pattern` - The pattern to match against the file names in the directory. Use wildcards like `*` and `?` to match multiple files. An empty pattern matches all names.
     /// * `restart` - Whether to restart the scan or not. This is used to indicate whether this is the first query or not.
     /// # Returns
     /// * A vector of [`QueryDirectoryInfoValue`] objects, containing the results of the query.
@@ -65,6 +65,7 @@ impl Directory {
 
         log::debug!("Querying directory {}", self.handle.name());
 
+        let pattern = if pattern.is_empty() { "*" } else { pattern };
         let response = self
             .handle
             .send_receive(
@@ -108,7 +109,7 @@ impl Directory {
 
     /// Asynchronously iterates over the directory contents, using the provided pattern and information type.
     /// # Arguments
-    /// * `pattern` - The pattern to match against the file names in the directory. Use wildcards like `*` and `?` to match multiple files.
+    /// * `pattern` - The pattern to match against the file names in the directory. Use wildcards like `*` and `?` to match multiple files. An empty pattern matches all names.
     /// * `info` - The information type to query. This is a trait object that implements the [`QueryDirectoryInfoValue`] trait.
     /// # Returns
     /// * An iterator over the directory contents, yielding [`QueryDirectoryInfoValue`] objects.
@@ -134,7 +135,7 @@ impl Directory {
 
     /// Asynchronously iterates over the directory contents, using the provided pattern and information type.
     /// # Arguments
-    /// * `pattern` - The pattern to match against the file names in the directory. Use wildcards like `*` and `?` to match multiple files.
+    /// * `pattern` - The pattern to match against the file names in the directory. Use wildcards like `*` and `?` to match multiple files. An empty pattern matches all names.
     /// * `info` - The information type to query. This is a trait object that implements the [`QueryDirectoryInfoValue`] trait.
     /// * `buffer_size` - The size of the query buffer, in bytes.
     /// # Returns
@@ -174,7 +175,7 @@ impl Directory {
 
     /// Synchronously iterates over the directory contents, using the provided pattern and information type.
     /// # Arguments
-    /// * `pattern` - The pattern to match against the file names in the directory. Use wildcards like `*` and `?` to match multiple files.
+    /// * `pattern` - The pattern to match against the file names in the directory. Use wildcards like `*` and `?` to match multiple files. An empty pattern matches all names.
     /// # Returns
     /// * An iterator over the directory contents, yielding [`QueryDirectoryInfoValue`] objects.
     /// # Notes
@@ -194,7 +195,7 @@ impl Directory {
 
     /// Synchronously iterates over the directory contents, using the provided pattern and information type.
     /// # Arguments
-    /// * `pattern` - The pattern to match against the file names in the directory. Use wildcards like `*` and `?` to match multiple files.
+    /// * `pattern` - The pattern to match against the file names in the directory. Use wildcards like `*` and `?` to match multiple files. An empty pattern matches all names.
     /// # Returns
     /// * An iterator over the directory contents, yielding [`QueryDirectoryInfoValue`] objects.
     /// # Notes

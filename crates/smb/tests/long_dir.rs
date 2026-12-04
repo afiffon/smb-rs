@@ -156,6 +156,58 @@ async fn test_smb_iterating_long_directory() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+#[test_log::test(maybe_async::test(
+    not(feature = "async"),
+    async(feature = "async", tokio::test(flavor = "multi_thread"))
+))]
+async fn test_query_directory_empty_pattern() -> smb::Result<()> {
+    let (client, share) = make_server_connection(TestConstants::DEFAULT_SHARE, None).await?;
+    let name = format!("empty-pattern-{}", smb::Guid::generate());
+    let directory = client
+        .create_file(
+            &share.clone().with_path(&name),
+            &FileCreateArgs::make_create_new(
+                FileAttributes::new().with_directory(true),
+                CreateOptions::new().with_directory_file(true),
+            ),
+        )
+        .await?
+        .unwrap_dir();
+    let directory = Arc::new(directory);
+
+    let expected = ["alpha.txt", "beta.bin"];
+    let args = FileCreateArgs::make_create_new(Default::default(), Default::default());
+    let mut files = Vec::new();
+    for file_name in expected {
+        let path = share.clone().with_path(&format!("{name}\\{file_name}"));
+        files.push(client.create_file(&path, &args).await?.unwrap_file());
+    }
+
+    let mut found = Vec::new();
+    Directory::query::<FileDirectoryInformation>(&directory, "")
+        .await?
+        .for_each(|entry| {
+            let name = entry.unwrap().file_name.to_string();
+            if name != "." && name != ".." {
+                found.push(name);
+            }
+            async {}
+        })
+        .await;
+
+    for file in files {
+        file.mark_for_deletion().await?;
+        file.close().await?;
+    }
+    directory.mark_for_deletion().await?;
+    directory.close().await?;
+    client.close().await?;
+
+    found.sort();
+    assert_eq!(found, expected);
+    Ok(())
+}
+
 #[maybe_async::maybe_async]
 pub async fn remove_file_by_name(tree: &Tree, file_name: &str) -> smb::Result<()> {
     let file = tree
