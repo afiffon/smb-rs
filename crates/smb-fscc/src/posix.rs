@@ -82,8 +82,29 @@ pub struct FilePosixDirectoryInformation {
     pub information: FilePosixInformation,
     #[bw(try_calc = file_name.size().try_into())]
     file_name_length: u32,
-    #[br(args { size: SizedStringSize::bytes(file_name_length) })]
+    #[br(parse_with = read_directory_name, args(file_name_length))]
     pub file_name: SizedWideString,
+}
+
+#[binrw::parser(reader, endian)]
+fn read_directory_name(length: u32) -> BinResult<SizedWideString> {
+    use binrw::io::SeekFrom;
+    let position = reader.stream_position()?;
+    let end = reader.seek(SeekFrom::End(0))?;
+    reader.seek(SeekFrom::Start(position))?;
+    if u64::from(length) > end.saturating_sub(position) {
+        return Err(binrw::Error::AssertFail {
+            pos: position,
+            message: "POSIX filename length exceeds the available bytes".into(),
+        });
+    }
+    SizedWideString::read_options(
+        reader,
+        endian,
+        binrw::args! {
+            size: SizedStringSize::bytes(length),
+        },
+    )
 }
 
 /// POSIX allocation and inode statistics for a file system.
@@ -118,6 +139,8 @@ mod tests {
     };
     use smb_tests::*;
 
+    // TODO: Replace modeled fixtures for file, directory, and filesystem information
+    // with bytes from a live packet capture before merging.
     // Metadata ends at the group SID; only directory enumeration appends a filename.
     const FILE_INFO: &str = "
         0100000000000000 0200000000000000 0300000000000000 0400000000000000
@@ -195,6 +218,13 @@ mod tests {
         let mut encoded = Cursor::new(Vec::new());
         expected.write_le(&mut encoded).unwrap();
         assert_eq!(encoded.into_inner(), bytes);
+        let mut invalid = bytes.clone();
+        let name_length_offset = 8 + hex_to_u8_array!(FILE_INFO).len();
+        invalid[name_length_offset..name_length_offset + 4].copy_from_slice(&100u32.to_le_bytes());
+        // Enough bytes remain in the response, but not within the first entry.
+        assert!(ChainedItemList::<FilePosixDirectoryInformation, 8>::read_le(
+            &mut Cursor::new(invalid),
+        ).is_err());
 
         let mut cursor = Cursor::new(&bytes[4..]);
         let info = QueryDirectoryInfo::read_le_args(
@@ -237,6 +267,25 @@ mod tests {
             <FileFsPosixInformation as QueryFileSystemInfoValue>::CLASS_ID as u8,
             0x64
         );
+    }
+
+    #[test]
+    fn filename_length_is_checked_before_allocation() {
+        let entry = FilePosixDirectoryInformation {
+            file_index: 0,
+            information: file_info(),
+            file_name: "".into(),
+        };
+        let mut encoded = Cursor::new(Vec::new());
+        entry.write_le(&mut encoded).unwrap();
+        let mut bytes = encoded.into_inner();
+        assert_eq!(
+            FilePosixDirectoryInformation::read_le(&mut Cursor::new(&bytes)).unwrap(),
+            entry
+        );
+        let length_offset = bytes.len() - 4;
+        bytes[length_offset..].copy_from_slice(&0xffff_fffeu32.to_le_bytes());
+        assert!(FilePosixDirectoryInformation::read_le(&mut Cursor::new(bytes)).is_err());
     }
 
     #[test]

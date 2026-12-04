@@ -48,7 +48,7 @@ impl Directory {
     where
         T: QueryDirectoryInfoValue + for<'a> binrw::prelude::BinWrite<Args<'a> = ()>,
     {
-        if T::CLASS_ID == QueryDirectoryInfoClass::PosixDirectoryInformation {
+        if T::CLASS_ID.is_posix() {
             self.handle.require_posix()?;
         }
         if !self.access.list_directory() {

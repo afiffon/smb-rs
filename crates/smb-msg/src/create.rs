@@ -899,10 +899,12 @@ mod tests {
 
     use super::*;
 
+    // TODO: Verify/replace the POSIX CREATE request and response fixtures against
+    // a retained live packet capture before merging.
     type PosixRequestContexts = ChainedItemList<CreateContextRequest, 8>;
     type PosixResponseContexts = ChainedItemList<CreateContextResponse, 8>;
 
-    // Captured from test_posix_create_and_reopen against Samba 4.23.8.
+    // Based on test_posix_create_and_reopen against Samba 4.23.8; capture verification pending.
     test_binrw_request! {
         PosixRequestContexts:
         PosixRequestContexts::from(vec![PosixCreateRequest {

@@ -223,14 +223,16 @@ impl Resource {
             conn_info: conn_info.clone(),
             #[cfg(feature = "posix")]
             posix_info: create_args.posix_mode.and_then(|_| {
-                CreateContextResponseData::first_posix(&response.create_contexts).cloned()
+                CreateContextResponseData::first_posix(&response.create_contexts)
+                    .cloned()
+                    .map(|create_context| ResourcePosixInfo {
+                        create_context,
+                        // Follow the POSIX append rule using explicit append/write bits.
+                        // Generic and MAXIMUM_ALLOWED access expansion is left to the server.
+                        append: create_args.desired_access.file_append_data()
+                            && !create_args.desired_access.file_write_data(),
+                    })
             }),
-            #[cfg(feature = "posix")]
-            posix_append: create_args.posix_mode.is_some()
-                && create_args.desired_access.file_append_data()
-                && !create_args.desired_access.file_write_data()
-                && !create_args.desired_access.generic_write()
-                && !create_args.desired_access.generic_all(),
         };
 
         #[cfg(feature = "posix")]
@@ -332,6 +334,12 @@ impl TryInto<$t> for Resource {
 
 make_resource_try_into!(File, Directory, Pipe,);
 
+#[cfg(feature = "posix")]
+struct ResourcePosixInfo {
+    create_context: PosixCreateResponse,
+    append: bool,
+}
+
 /// Holds the common information for an opened SMB resource.
 pub struct ResourceHandle {
     name: String,
@@ -352,9 +360,7 @@ pub struct ResourceHandle {
 
     conn_info: Arc<ConnectionInfo>,
     #[cfg(feature = "posix")]
-    posix_info: Option<PosixCreateResponse>,
-    #[cfg(feature = "posix")]
-    posix_append: bool,
+    posix_info: Option<ResourcePosixInfo>,
 }
 
 #[maybe_async(AFIT)]
@@ -377,7 +383,7 @@ impl ResourceHandle {
     /// POSIX metadata returned when this resource was opened.
     #[cfg(feature = "posix")]
     pub fn posix_info(&self) -> Option<&PosixCreateResponse> {
-        self.posix_info.as_ref()
+        self.posix_info.as_ref().map(|info| &info.create_context)
     }
 
     /// Returns the creation time of the resource.
@@ -610,7 +616,7 @@ impl ResourceHandle {
         flags: QueryInfoFlags,
         output_buffer_length: Option<usize>,
     ) -> crate::Result<T> {
-        if T::CLASS_ID == QueryFileInfoClass::PosixInformation {
+        if T::CLASS_ID.is_posix() {
             self.require_posix()?;
         }
         let result: T = self
@@ -803,7 +809,7 @@ impl ResourceHandle {
                 "File system information is only available for disk files".into(),
             ));
         }
-        if T::CLASS_ID == QueryFileSystemInfoClass::FsPosixInformation {
+        if T::CLASS_ID.is_posix() {
             self.require_posix()?;
         }
         let query_result: T = self

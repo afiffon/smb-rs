@@ -18,6 +18,18 @@ pub enum EncryptionMode {
     Disabled,
 }
 
+/// Controls POSIX extension negotiation. Individual opens still opt in through their arguments.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PosixExtensionMode {
+    /// Do not advertise POSIX extensions.
+    #[default]
+    Disabled,
+    /// Advertise POSIX extensions when available, allowing servers without support.
+    Enabled,
+    /// Require the `posix` feature, SMB 3.1.1, and a POSIX negotiation acknowledgement.
+    Required,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum MultiChannelConfig {
     /// Multi-channel is disabled.
@@ -120,10 +132,8 @@ pub struct ConnectionConfig {
     /// would not be available. *The compression feature is enabled by default.*
     pub compression_enabled: bool,
 
-    /// Request POSIX extensions on SMB 3.1.1 connections. Disabled by default.
-    /// Requires the `posix` feature; individual opens still opt in through their arguments.
-    /// An SMB 3.1.1 server must acknowledge the request or negotiation fails.
-    pub enable_posix_extension: bool,
+    /// Controls POSIX negotiation; disabled by default. Requires the `posix` feature.
+    pub posix_extension_mode: PosixExtensionMode,
 
     /// Multi-channel configuration
     pub multichannel: MultiChannelConfig,
@@ -170,6 +180,14 @@ impl ConnectionConfig {
 
     /// Validates common configuration settings.
     pub fn validate(&self) -> crate::Result<()> {
+        if self.posix_extension_mode == PosixExtensionMode::Required
+            && (!cfg!(feature = "posix")
+                || self.max_dialect.is_some_and(|max| max < Dialect::Smb0311))
+        {
+            return Err(crate::Error::InvalidConfiguration(
+                "Required POSIX extensions need the posix feature and SMB 3.1.1".into(),
+            ));
+        }
         // Make sure dialects min <= max.
         if let (Some(min), Some(max)) = (self.min_dialect, self.max_dialect)
             && min > max
@@ -210,5 +228,21 @@ impl ConnectionConfig {
     pub fn default_transaction_size(&self) -> u32 {
         self.default_transaction_size
             .unwrap_or(Self::DEFAULT_TRANSACTION_SIZE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn required_posix_checks_feature_and_dialect() {
+        let mut config = ConnectionConfig {
+            posix_extension_mode: PosixExtensionMode::Required,
+            ..Default::default()
+        };
+        assert_eq!(config.validate().is_ok(), cfg!(feature = "posix"));
+        config.max_dialect = Some(Dialect::Smb0302);
+        assert!(config.validate().is_err());
     }
 }

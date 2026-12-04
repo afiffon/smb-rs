@@ -24,10 +24,10 @@ Then, you can run the tests as usual, using `cargo test`.
 ## POSIX extensions
 
 The `posix` feature enables the client's POSIX opens and their integration tests.
-Connections also opt in with `ConnectionConfig::enable_posix_extension = true`;
-the setting defaults to false. POSIX extensions require SMB 3.1.1.
-On SMB 3.1.1, a requested extension must be acknowledged or negotiation fails.
-Older dialects can still connect, but POSIX opens fail with `UnsupportedOperation`.
+Connections choose `ConnectionConfig::posix_extension_mode`:
+`Disabled` (the default), `Enabled` (negotiate when available), or `Required`
+(fail unless the feature, SMB 3.1.1, and server acknowledgement are available).
+Individual POSIX opens still fail if support was not negotiated.
 The message structures remain available in `smb-msg` and `smb-fscc` regardless of this feature.
 
 POSIX opens use `FileCreateArgs::with_posix_mode(Some(mode))`. For `FILE_OPEN`,
@@ -47,10 +47,21 @@ These queries require a POSIX open and the `posix` feature. File queries end at
 the group SID; directory records also carry the resume index and filename, as
 implemented by Samba. This distinction is not clear in the latest POSIX-FSCC diagram.
 
-Append-only POSIX access uses `file_append_data` without `file_write_data`,
-`generic_write`, or `generic_all`. Existing write methods then append at the
-server's EOF regardless of the supplied offset. Including write-data access
-retains writes at explicit offsets. POSIX reads observe growth after CREATE.
+Append-only POSIX access uses `file_append_data` without `file_write_data`.
+Generic and `MAXIMUM_ALLOWED` access expansion is left to the server.
+Call existing write methods with `File::WRITE_TO_END_OF_FILE`; another offset
+on a POSIX append-only open returns `InvalidInput`. Writes with write-data
+access retain explicit offsets. Reads consult the server to observe growth
+and EOF for both ordinary and POSIX opens.
+
+Before merging, retain live packet captures for the POSIX CREATE request/response
+and the file, directory, and filesystem information responses, and use them to
+verify/replace the modeled wire fixtures. Also verify append-to-EOF behavior
+against a Windows SMB server; local Samba coverage does not establish Windows
+compatibility for the offset sentinel. Samba 4.23.8 rejects that sentinel on
+ordinary opens; their sanity test supplies explicit EOF offsets and does not
+claim atomic append for ordinary SMB opens.
+
 The server needs Samba 4.22+ with `smb3 unix extensions = yes`, which is enabled
 in the test Dockerfile.
 
@@ -61,8 +72,9 @@ cargo test -p smb --features posix --test posix
 ```
 
 The tests check negotiation, create/reopen/delete with POSIX permissions,
-file and filesystem metadata, paginated directory iteration, append writes,
-reads after growth, and rejection of POSIX queries on ordinary opens. They also
+file and filesystem metadata, append writes with and without POSIX, and reads
+after growth. The existing long-directory iteration test runs with both ordinary
+and POSIX information structures. They also
 support the synchronous threading models through `maybe_async`.
 
 CI enables `posix` in the existing Samba-backed test matrix and continues to use

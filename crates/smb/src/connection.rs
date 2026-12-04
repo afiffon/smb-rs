@@ -397,7 +397,7 @@ impl Connection {
                 SigningCapabilities { signing_algorithms }.into(),
             ];
             #[cfg(feature = "posix")]
-            if self.config.enable_posix_extension {
+            if self.config.posix_extension_mode != PosixExtensionMode::Disabled {
                 ctx_list.push(
                     PosixExtensionsAvailable {
                         posix_tag: PosixExtensionsAvailable::VERSION_1,
@@ -896,23 +896,23 @@ impl Drop for ConnectionMessageHandler {
 
 #[cfg(all(test, feature = "posix"))]
 mod tests {
-    use super::{Connection, ConnectionConfig};
+    use super::{Connection, ConnectionConfig, PosixExtensionMode};
     use smb_dtyp::Guid;
     use smb_msg::Dialect;
 
     #[test]
     fn posix_advertisement_requires_opt_in_and_smb311() {
         for (enabled, dialect, expected) in [
-            (false, Dialect::Smb0311, false),
-            (true, Dialect::Smb0311, true),
-            (true, Dialect::Smb0302, false),
+            (PosixExtensionMode::Disabled, Dialect::Smb0311, false),
+            (PosixExtensionMode::Enabled, Dialect::Smb0311, true),
+            (PosixExtensionMode::Enabled, Dialect::Smb0302, false),
         ] {
             let connection = Connection::build(
                 "test",
                 "127.0.0.1:445".parse().unwrap(),
                 Guid::ZERO,
                 ConnectionConfig {
-                    enable_posix_extension: enabled,
+                    posix_extension_mode: enabled,
                     ..Default::default()
                 },
             )

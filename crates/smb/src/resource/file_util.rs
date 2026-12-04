@@ -586,6 +586,13 @@ mod copy {
             };
             let bytes_read =
                 from.read_at_channel(&mut curr_chunk[..chunk_size], offset, channel)?;
+            if bytes_read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Source reached EOF before the planned copy length",
+                )
+                .into());
+            }
             if bytes_read < chunk_size {
                 log::warn!(
                     "Read less bytes than expected. File might be corrupt. Expected: {chunk_size}: {bytes_read}"
@@ -602,3 +609,65 @@ mod copy {
 }
 
 pub use copy::*;
+
+#[cfg(all(test, feature = "single_threaded"))]
+mod copy_tests {
+    use super::{GetLen, ReadAtChannel, SetLen, WriteAtChannel, block_copy};
+
+    struct Source {
+        planned_length: u64,
+        data: &'static [u8],
+    }
+    impl GetLen for Source {
+        fn get_len(&self) -> crate::Result<u64> {
+            Ok(self.planned_length)
+        }
+    }
+    impl ReadAtChannel for Source {
+        fn read_at_channel(
+            &self,
+            buf: &mut [u8],
+            offset: u64,
+            _: Option<u32>,
+        ) -> crate::Result<usize> {
+            let data = self.data.get(offset as usize..).unwrap_or_default();
+            let length = data.len().min(buf.len());
+            buf[..length].copy_from_slice(&data[..length]);
+            Ok(length)
+        }
+    }
+    struct Discard;
+    impl SetLen for Discard {
+        fn set_len(&self, _: u64) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+    impl WriteAtChannel for Discard {
+        fn write_at_channel(&self, buf: &[u8], _: u64, _: Option<u32>) -> crate::Result<usize> {
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn copy_stops_on_premature_eof() {
+        let result = block_copy(
+            Source {
+                planned_length: 2,
+                data: b"a",
+            },
+            Discard,
+        );
+        assert!(matches!(result, Err(crate::Error::IoError(error))
+            if error.kind() == std::io::ErrorKind::UnexpectedEof));
+        for data in [b"".as_slice(), b"ab".as_slice()] {
+            block_copy(
+                Source {
+                    planned_length: data.len() as u64,
+                    data,
+                },
+                Discard,
+            )
+            .unwrap();
+        }
+    }
+}

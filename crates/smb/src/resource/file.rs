@@ -30,6 +30,10 @@ pub struct File {
 
 #[maybe_async(AFIT)]
 impl File {
+    /// SMB3 POSIX write offset for appending at EOF. Required for POSIX append-only opens.
+    // TODO: Verify this sentinel against a Windows SMB server before merging.
+    pub const WRITE_TO_END_OF_FILE: u64 = u64::MAX;
+
     pub fn new(handle: ResourceHandle, end_of_file: u64) -> Self {
         File {
             handle,
@@ -62,14 +66,6 @@ impl File {
         unbuffered: bool,
     ) -> std::io::Result<usize> {
         if buf.is_empty() {
-            return Ok(0);
-        }
-
-        let cached_eof = pos >= self.end_of_file;
-        // POSIX opens must observe growth after CREATE, including writes by other opens.
-        #[cfg(feature = "posix")]
-        let cached_eof = cached_eof && self.handle.posix_info.is_none();
-        if cached_eof {
             return Ok(0);
         }
 
@@ -133,7 +129,7 @@ impl File {
     /// Write a block of data to an opened file.
     /// # Arguments
     /// * `buf` - The data to write.
-    /// * `pos` - The offset in the file to write to. POSIX append-only opens always write at EOF.
+    /// * `pos` - The offset in the file to write to. POSIX append-only opens require [`Self::WRITE_TO_END_OF_FILE`].
     /// # Returns
     /// The number of bytes written.
     /// # Note
@@ -154,7 +150,7 @@ impl File {
     /// Write a block of data to an opened file, without copying the data.
     /// # Arguments
     /// * `buf` - The data to write.
-    /// * `pos` - The offset in the file to write to. POSIX append-only opens always write at EOF.
+    /// * `pos` - The offset in the file to write to. POSIX append-only opens require [`Self::WRITE_TO_END_OF_FILE`].
     /// # Returns
     /// The number of bytes written.
     pub async fn write_block_zc(
@@ -163,20 +159,27 @@ impl File {
         pos: u64,
         channel: Option<u32>,
     ) -> std::io::Result<usize> {
+        #[cfg(feature = "posix")]
+        let posix_append = self
+            .handle
+            .posix_info
+            .as_ref()
+            .is_some_and(|info| info.append);
+        #[cfg(not(feature = "posix"))]
+        let posix_append = false;
+        if posix_append && pos != Self::WRITE_TO_END_OF_FILE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "This is a POSIX append-only open; offset {pos} is invalid. Writes require File::WRITE_TO_END_OF_FILE ({})",
+                    Self::WRITE_TO_END_OF_FILE
+                ),
+            ));
+        }
+
         if buf.is_empty() {
             return Ok(0);
         }
-
-        #[cfg(feature = "posix")]
-        let pos = if self.handle.posix_append {
-            u64::MAX
-        } else {
-            pos
-        };
-        #[cfg(feature = "posix")]
-        let posix_append = self.handle.posix_append;
-        #[cfg(not(feature = "posix"))]
-        let posix_append = false;
 
         if !self.access.file_write_data() && !posix_append {
             return Err(std::io::Error::new(
@@ -359,7 +362,19 @@ impl Read for File {
 #[cfg(not(feature = "async"))]
 impl Write for File {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let written_length = File::write_block(self, buf, self.pos, None)?;
+        let pos = self.pos;
+        #[cfg(feature = "posix")]
+        let pos = if self
+            .handle
+            .posix_info
+            .as_ref()
+            .is_some_and(|info| info.append)
+        {
+            Self::WRITE_TO_END_OF_FILE
+        } else {
+            pos
+        };
+        let written_length = File::write_block(self, buf, pos, None)?;
         self.pos += written_length as u64;
         self.dirty = true;
         Ok(written_length)
