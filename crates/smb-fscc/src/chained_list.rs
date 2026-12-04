@@ -6,7 +6,7 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 
-use binrw::{Endian, io::TakeSeekExt, prelude::*};
+use binrw::{Endian, prelude::*};
 
 const CHAINED_ITEM_DEFAULT_OFFSET_PAD: u32 = 4;
 
@@ -154,23 +154,7 @@ where
 
             let next_item_offset = NextEntryOffsetType::read_options(reader, endian, ())?;
 
-            let item_start = reader.stream_position()?;
-            let item_end = if next_item_offset == 0 {
-                stream_end
-            } else {
-                position_before + u64::from(next_item_offset)
-            };
-            if item_end < item_start || item_end > stream_end {
-                return Err(binrw::Error::AssertFail {
-                    pos: position_before,
-                    message: "Chained entry offset exceeds the available bytes".into(),
-                });
-            }
-            let item: T = T::read_options(
-                &mut (&mut *reader).take_seek(item_end - item_start),
-                endian,
-                Default::default(),
-            )?;
+            let item: T = T::read_options(reader, endian, Default::default())?;
 
             values.push(item);
 

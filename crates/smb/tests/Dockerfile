@@ -4,7 +4,6 @@ ENV NETBIOS_DISABLE=1
 ENV AVAHI_DISABLE=1
 ENV WSDD2_DISABLE=1
 
-# Requires Samba 4.22+; rebuild with --pull to refresh the published test image.
 ENV SAMBA_GLOBAL_CONFIG_smb3_SPACE_unix_SPACE_extensions=yes
 
 # Enable only 2.0.2 - 3.1.1 dialects.

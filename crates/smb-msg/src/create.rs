@@ -899,7 +899,7 @@ mod tests {
 
     use super::*;
 
-    // Samba 4.23.8 capture, frames 9674/9677: POSIX CREATE context payloads.
+    // POSIX CREATE request payload from Samba 4.23.8 capture frame 9674.
     #[cfg(all(feature = "client", feature = "server"))]
     smb_tests::test_binrw! {
         struct PosixCreateRequest {

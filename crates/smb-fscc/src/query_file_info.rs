@@ -43,6 +43,13 @@ file_info_classes! {
     }
 }
 
+impl QueryFileInfoClass {
+    /// Whether this class requests POSIX extension information.
+    pub const fn is_posix(self) -> bool {
+        matches!(self, Self::PosixInformation)
+    }
+}
+
 pub type QueryFileFullEaInformation = FileFullEaInformation;
 
 pub type FileStreamInformation = ChainedItemList<FileStreamInformationInner, 8>;

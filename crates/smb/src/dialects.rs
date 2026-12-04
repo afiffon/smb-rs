@@ -4,13 +4,16 @@ use std::sync::Arc;
 
 use crate::{
     ConnectionConfig, Error,
-    connection::{PosixExtensionMode, connection_info::NegotiatedProperties, preauth_hash},
+    connection::{connection_info::NegotiatedProperties, preauth_hash},
     crypto,
 };
 use smb_msg::{
     Dialect, GlobalCapabilities, NegotiateResponse, ShareCacheMode, ShareFlags, SigningAlgorithmId,
     TreeCapabilities,
 };
+
+#[cfg(feature = "posix")]
+use crate::connection::PosixExtensionMode;
 
 #[cfg(feature = "posix")]
 use smb_msg::{NegotiateContextType, PosixExtensionsAvailable};
@@ -99,11 +102,12 @@ impl DialectImpl {
         state: &mut NegotiatedProperties,
         config: &ConnectionConfig,
     ) -> crate::Result<()> {
+        #[cfg(feature = "posix")]
         if config.posix_extension_mode == PosixExtensionMode::Required
-            && (!cfg!(feature = "posix") || self.dialect != Dialect::Smb0311)
+            && self.dialect != Dialect::Smb0311
         {
             return Err(Error::NegotiationError(
-                "POSIX extensions are required but unavailable for this build or dialect".into(),
+                "POSIX extensions are required but unavailable for this dialect".into(),
             ));
         }
         match self.dialect {

@@ -68,13 +68,6 @@ macro_rules! file_info_classes {
                 )*
             }
 
-            impl [<$name Class>] {
-                /// Whether this class requests POSIX extension information.
-                pub const fn is_posix(self) -> bool {
-                    self as u8 == 0x64
-                }
-            }
-
             $(#[doc = $docstring])*
             ///
             /// See:

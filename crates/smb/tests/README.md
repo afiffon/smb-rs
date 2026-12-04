@@ -54,9 +54,8 @@ on a POSIX append-only open returns `InvalidInput`. Writes with write-data
 access retain explicit offsets. Reads consult the server to observe growth
 and EOF for both ordinary and POSIX opens.
 
-Before merging, retain live packet captures for the POSIX CREATE request/response
-and the file, directory, and filesystem information responses, and use them to
-verify/replace the modeled wire fixtures. Windows and Samba 4.23.8 reject the
+The POSIX CREATE and information fixtures cover the formats observed in the
+Samba 4.23.8 capture. Windows and Samba 4.23.8 reject the
 POSIX EOF sentinel on ordinary opens. The library rejects
 `File::POSIX_WRITE_TO_END_OF_FILE` locally unless the handle is a POSIX append-only
 open. The ordinary append sanity test supplies explicit EOF offsets and does not

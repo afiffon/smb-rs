@@ -25,6 +25,13 @@ file_info_classes! {
     }
 }
 
+impl QueryFileSystemInfoClass {
+    /// Whether this class requests POSIX extension information.
+    pub const fn is_posix(self) -> bool {
+        matches!(self, Self::FsPosixInformation)
+    }
+}
+
 file_info_classes! {
     /// Set file system information classes.
     pub SetFileSystemInfo {

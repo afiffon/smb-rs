@@ -20,13 +20,14 @@ pub enum EncryptionMode {
 
 /// Controls POSIX extension negotiation. Individual opens still opt in through their arguments.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "posix")]
 pub enum PosixExtensionMode {
     /// Do not advertise POSIX extensions.
     #[default]
     Disabled,
     /// Advertise POSIX extensions when available, allowing servers without support.
     Enabled,
-    /// Require the `posix` feature, SMB 3.1.1, and a POSIX negotiation acknowledgement.
+    /// Require SMB 3.1.1 and a POSIX negotiation acknowledgement.
     Required,
 }
 
@@ -133,6 +134,7 @@ pub struct ConnectionConfig {
     pub compression_enabled: bool,
 
     /// Controls POSIX negotiation; disabled by default. Requires the `posix` feature.
+    #[cfg(feature = "posix")]
     pub posix_extension_mode: PosixExtensionMode,
 
     /// Multi-channel configuration
@@ -180,12 +182,12 @@ impl ConnectionConfig {
 
     /// Validates common configuration settings.
     pub fn validate(&self) -> crate::Result<()> {
+        #[cfg(feature = "posix")]
         if self.posix_extension_mode == PosixExtensionMode::Required
-            && (!cfg!(feature = "posix")
-                || self.max_dialect.is_some_and(|max| max < Dialect::Smb0311))
+            && self.max_dialect.is_some_and(|max| max < Dialect::Smb0311)
         {
             return Err(crate::Error::InvalidConfiguration(
-                "Required POSIX extensions need the posix feature and SMB 3.1.1".into(),
+                "Required POSIX extensions need SMB 3.1.1".into(),
             ));
         }
         // Make sure dialects min <= max.
@@ -231,17 +233,17 @@ impl ConnectionConfig {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "posix"))]
 mod tests {
     use super::*;
 
     #[test]
-    fn required_posix_checks_feature_and_dialect() {
+    fn required_posix_checks_dialect() {
         let mut config = ConnectionConfig {
             posix_extension_mode: PosixExtensionMode::Required,
             ..Default::default()
         };
-        assert_eq!(config.validate().is_ok(), cfg!(feature = "posix"));
+        assert!(config.validate().is_ok());
         config.max_dialect = Some(Dialect::Smb0302);
         assert!(config.validate().is_err());
     }

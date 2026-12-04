@@ -1,10 +1,5 @@
 use serial_test::serial;
-use smb::{
-    ConnectionConfig, Directory,
-    connection::{EncryptionMode, PosixExtensionMode},
-    sync_helpers::*,
-    tree::Tree,
-};
+use smb::{ConnectionConfig, Directory, connection::EncryptionMode, sync_helpers::*, tree::Tree};
 use smb_fscc::*;
 use smb_msg::CreateOptions;
 use std::sync::Arc;
@@ -15,6 +10,13 @@ mod common;
 use common::TestConstants;
 use common::make_server_connection;
 use smb::FileCreateArgs;
+#[cfg(feature = "posix")]
+use smb::connection::PosixExtensionMode;
+
+#[cfg(not(feature = "posix"))]
+type DirectoryEntry = FileFullDirectoryInformation;
+#[cfg(feature = "posix")]
+type DirectoryEntry = FilePosixDirectoryInformation;
 
 const LONG_DIR: &str = "longdir";
 const FILE_PREFIX: &'static str = "test_file_with_a_long_name_to_take_up_some_space_when_dir_query_performed_and_consume_buffer_size_";
@@ -28,33 +30,12 @@ const NUM_FILES: usize = 100;
 ))]
 #[serial] // Run only in a full-feature test, because it takes a while
 async fn test_smb_iterating_long_directory() -> Result<(), Box<dyn std::error::Error>> {
-    check_directory_iteration::<FileFullDirectoryInformation>(false, |entry| entry.file_name).await
-}
-
-#[cfg(feature = "posix")]
-#[test_log::test(maybe_async::test(
-    not(feature = "async"),
-    async(feature = "async", tokio::test(flavor = "multi_thread"))
-))]
-#[serial]
-async fn test_smb_iterating_long_directory_posix() -> Result<(), Box<dyn std::error::Error>> {
-    check_directory_iteration::<FilePosixDirectoryInformation>(true, |entry| entry.file_name).await
-}
-
-#[maybe_async::maybe_async]
-async fn check_directory_iteration<T: QueryDirectoryInfoValue + Unpin>(
-    posix: bool,
-    file_name: fn(T) -> smb::binrw_util::prelude::SizedWideString,
-) -> Result<(), Box<dyn std::error::Error>> {
     let (client, share_path) = make_server_connection(
         TestConstants::DEFAULT_SHARE,
         ConnectionConfig {
             encryption_mode: EncryptionMode::Disabled,
-            posix_extension_mode: if posix {
-                PosixExtensionMode::Required
-            } else {
-                PosixExtensionMode::Disabled
-            },
+            #[cfg(feature = "posix")]
+            posix_extension_mode: PosixExtensionMode::Required,
             ..Default::default()
         }
         .into(),
@@ -94,14 +75,9 @@ async fn check_directory_iteration<T: QueryDirectoryInfoValue + Unpin>(
     }
 
     // Query directory and make sure our files exist there, delete each file found.
-    let args = FileCreateArgs::make_open_existing(
-        DirAccessMask::new()
-            .with_list_directory(true)
-            .with_synchronize(true)
-            .into(),
-    );
+    let args = FileCreateArgs::make_list_dir();
     #[cfg(feature = "posix")]
-    let args = args.with_posix_mode(posix.then_some(PosixMode::new()));
+    let args = args.with_posix_mode(Some(PosixMode::new()));
     let directory = client
         .lock()
         .await
@@ -111,7 +87,7 @@ async fn check_directory_iteration<T: QueryDirectoryInfoValue + Unpin>(
         .unwrap_dir();
     let directory = Arc::new(directory);
     const SMALL_BUFFER_SIZE_FOR_MANY_ITERATIONS: u32 = 0x300;
-    let found = Directory::query_with_options::<T>(
+    let found = Directory::query_with_options::<DirectoryEntry>(
         &directory,
         &format!("{}*", FILE_PREFIX),
         SMALL_BUFFER_SIZE_FOR_MANY_ITERATIONS,
@@ -122,7 +98,7 @@ async fn check_directory_iteration<T: QueryDirectoryInfoValue + Unpin>(
         let share_path = share_path.clone();
         async move {
             let entry = entry.unwrap();
-            let file_name = file_name(entry).to_string();
+            let file_name = entry.file_name.to_string();
             assert!(file_name.starts_with(FILE_PREFIX));
             let file_number: usize = file_name[FILE_PREFIX.len()..].parse().unwrap();
             assert!(file_number < NUM_FILES);

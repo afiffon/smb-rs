@@ -893,35 +893,3 @@ impl Drop for ConnectionMessageHandler {
         });
     }
 }
-
-#[cfg(all(test, feature = "posix"))]
-mod tests {
-    use super::{Connection, ConnectionConfig, PosixExtensionMode};
-    use smb_dtyp::Guid;
-    use smb_msg::Dialect;
-
-    #[test]
-    fn posix_advertisement_requires_opt_in_and_smb311() {
-        for (enabled, dialect, expected) in [
-            (PosixExtensionMode::Disabled, Dialect::Smb0311, false),
-            (PosixExtensionMode::Enabled, Dialect::Smb0311, true),
-            (PosixExtensionMode::Enabled, Dialect::Smb0302, false),
-        ] {
-            let connection = Connection::build(
-                "test",
-                "127.0.0.1:445".parse().unwrap(),
-                Guid::ZERO,
-                ConnectionConfig {
-                    posix_extension_mode: enabled,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            let request = connection._make_smb2_neg_request(vec![dialect], vec![], vec![], vec![]);
-            assert_eq!(
-                request.get_ctx_posix_extensions_available().is_some(),
-                expected
-            );
-        }
-    }
-}

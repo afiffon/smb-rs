@@ -52,7 +52,8 @@ pub struct FileCreateArgs {
     pub(crate) options: CreateOptions,
     /// Access requested for this handle, independently of access allowed to other opens.
     pub(crate) desired_access: FileAccessMask,
-    /// Access allowed to other opens. Defaults to shared read/write/delete access.
+    /// Access allowed to other opens. By default, writes from other handles are
+    /// allowed unless a constructor was used to request write or append access.
     /// Empty flags request exclusive access. Ignored for pipe and printer shares.
     pub(crate) share_access: ShareAccessFlags,
     /// Request POSIX semantics with this creation mode. Use `Some(PosixMode::new())` to open
@@ -79,18 +80,35 @@ impl Default for FileCreateArgs {
 }
 
 impl FileCreateArgs {
+    /// Opens an existing resource. Access masks requesting writes deny concurrent writers.
     pub fn make_open_existing(access: FileAccessMask) -> FileCreateArgs {
-        Self::default().with_desired_access(access)
+        let writes = access.file_write_data()
+            || access.file_append_data()
+            || access.generic_write()
+            || access.generic_all();
+        let args = Self::default().with_desired_access(access);
+        let share_access = args.share_access.with_write(!writes);
+        args.with_share_access(share_access)
+    }
+
+    /// Opens an existing directory for listing.
+    pub fn make_list_dir() -> FileCreateArgs {
+        Self::make_open_existing(
+            DirAccessMask::new()
+                .with_list_directory(true)
+                .with_synchronize(true)
+                .into(),
+        )
+        .with_options(CreateOptions::new().with_directory_file(true))
     }
 
     /// Returns arguments for creating a new file,
     /// with the default access set to Generic All.
     pub fn make_create_new(attributes: FileAttributes, options: CreateOptions) -> FileCreateArgs {
-        Self::default()
+        Self::make_open_existing(FileAccessMask::new().with_generic_all(true))
             .with_disposition(CreateDisposition::Create)
             .with_attributes(attributes)
             .with_options(options)
-            .with_desired_access(FileAccessMask::new().with_generic_all(true))
     }
 
     /// Returns arguments for creating a new file,

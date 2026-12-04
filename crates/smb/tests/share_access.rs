@@ -19,19 +19,26 @@ async fn test_share_access() -> smb::Result<()> {
     let write_args =
         FileCreateArgs::make_open_existing(FileAccessMask::new().with_generic_write(true));
 
-    // Legacy create permits concurrent reads and writes.
+    // Create permits concurrent readers and excludes other writers.
     let file = tree.create(&name, &create_args).await?.unwrap_file();
     tree.create(&name, &read_args)
         .await?
         .unwrap_file()
         .close()
         .await?;
+    let result = tree.create(&name, &write_args).await.map(|_| ());
+    assert!(matches!(result, Err(Error::ReceivedErrorMessage(status, _))
+        if status == Status::SharingViolation as u32));
+    file.close().await?;
+
+    // A default reader shares access with a writer.
+    let reader = tree.create(&name, &read_args).await?.unwrap_file();
     tree.create(&name, &write_args)
         .await?
         .unwrap_file()
         .close()
         .await?;
-    file.close().await?;
+    reader.close().await?;
 
     // An explicit read-only sharing mode permits readers and rejects writers.
     let read_only_sharing = read_args

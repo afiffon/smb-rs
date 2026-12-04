@@ -35,6 +35,13 @@ file_info_classes! {
     }
 }
 
+impl QueryDirectoryInfoClass {
+    /// Whether this class requests POSIX extension information.
+    pub const fn is_posix(self) -> bool {
+        matches!(self, Self::PosixDirectoryInformation)
+    }
+}
+
 impl QueryDirectoryInfo {
     /// All directory information structures must be aligned to 8-byte boundaries.
     pub const CHAINED_ALIGNMENT: u32 = 8;
