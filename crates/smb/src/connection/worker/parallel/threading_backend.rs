@@ -178,16 +178,14 @@ impl MultiWorkerBackend for ThreadingBackend {
         timeout: Duration,
     ) -> crate::Result<IncomingMessage> {
         if timeout == Duration::ZERO {
-            return waiter.recv().map_err(|_| {
-                Error::MessageProcessingError("Failed to receive message.".to_string())
-            })?;
+            return waiter.recv().map_err(|_| Error::ConnectionStopped)?;
         }
 
         waiter.recv_timeout(timeout).map_err(|e| match e {
             std::sync::mpsc::RecvTimeoutError::Timeout => {
                 Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, timeout)
             }
-            _ => Error::MessageProcessingError("Failed to receive message.".to_string()),
+            _ => Error::ConnectionStopped,
         })?
     }
 
@@ -205,5 +203,27 @@ impl MultiWorkerBackend for ThreadingBackend {
         mpsc::Receiver<Self::SendMessage>,
     ) {
         mpsc::channel()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_response_channel_is_a_typed_disconnect() {
+        for timeout in [Duration::ZERO, Duration::from_secs(1)] {
+            let (tx, rx) = ThreadingBackend::make_notifier_awaiter_pair();
+            drop(tx);
+            let result = ThreadingBackend::wait_on_waiter(rx, timeout);
+            assert!(matches!(result, Err(Error::ConnectionStopped)));
+        }
+    }
+
+    #[test]
+    fn response_timeout_is_distinct_from_disconnect() {
+        let (_tx, rx) = ThreadingBackend::make_notifier_awaiter_pair();
+        let result = ThreadingBackend::wait_on_waiter(rx, Duration::from_millis(1));
+        assert!(matches!(result, Err(Error::OperationTimeout(..))));
     }
 }

@@ -123,6 +123,41 @@ async fn test_smb_integration_dialect_encrpytion_mode(
         directory.close().await?;
     }
 
+    // An attributes-only handle can report the length but cannot READ file data.
+    // Both positioned reads and the I/O adapter must retain the server's status.
+    {
+        #[allow(unused_mut)] // std::io::Read requires &mut File in synchronous builds.
+        let mut file = client
+            .create_file(
+                &test_file_path,
+                &FileCreateArgs::make_open_existing(
+                    FileAccessMask::new().with_file_read_attributes(true),
+                ),
+            )
+            .await?
+            .unwrap_file();
+        let mut buf = [0; 1];
+        let error = file.read_at(&mut buf, 0).await.unwrap_err();
+        assert!(
+            matches!(error, smb::Error::ReceivedErrorMessage(status, _) if status == smb_msg::Status::AccessDenied as u32)
+        );
+
+        let error = file.read_block(&mut buf, 0, None, false).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            matches!(error.get_ref().and_then(|cause| cause.downcast_ref::<smb::Error>()),
+            Some(smb::Error::ReceivedErrorMessage(status, _)) if *status == smb_msg::Status::AccessDenied as u32)
+        );
+
+        #[cfg(not(feature = "async"))]
+        {
+            let error = std::io::Read::read(&mut file, &mut buf).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(error.get_ref().unwrap().is::<smb::Error>());
+        }
+        file.close().await?;
+    }
+
     let file = client
         .create_file(
             &test_file_path,

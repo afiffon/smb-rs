@@ -41,7 +41,7 @@ impl<'a> DfsRootTreeRef<'a> {
                     }),
                 }
                 .into(),
-                ReceiveOptions::new().with_allow_async(true),
+                ReceiveOptions::default().with_allow_async(true),
             )
             .await?;
         let res = res

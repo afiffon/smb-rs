@@ -189,13 +189,11 @@ impl MultiWorkerBackend for AsyncBackend {
         timeout: Duration,
     ) -> crate::Result<IncomingMessage> {
         if timeout == Duration::ZERO {
-            waiter.await.map_err(|_| {
-                Error::MessageProcessingError("Failed to receive message.".to_string())
-            })?
+            waiter.await.map_err(|_| Error::ConnectionStopped)?
         } else {
             tokio::select! {
                 msg = waiter => {
-                    msg.map_err(|_| Error::MessageProcessingError("Failed to receive message.".to_string()))?
+                    msg.map_err(|_| Error::ConnectionStopped)?
                 },
                 _ = tokio::time::sleep(timeout) => {
                     Err(Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, timeout))
@@ -218,5 +216,27 @@ impl MultiWorkerBackend for AsyncBackend {
         mpsc::Receiver<Self::SendMessage>,
     ) {
         mpsc::channel(100)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn closed_response_channel_is_a_typed_disconnect() {
+        for timeout in [Duration::ZERO, Duration::from_secs(1)] {
+            let (tx, rx) = AsyncBackend::make_notifier_awaiter_pair();
+            drop(tx);
+            let result = AsyncBackend::wait_on_waiter(rx, timeout).await;
+            assert!(matches!(result, Err(Error::ConnectionStopped)));
+        }
+    }
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn response_timeout_is_distinct_from_disconnect() {
+        let (_tx, rx) = AsyncBackend::make_notifier_awaiter_pair();
+        let result = AsyncBackend::wait_on_waiter(rx, Duration::from_millis(1)).await;
+        assert!(matches!(result, Err(Error::OperationTimeout(..))));
     }
 }

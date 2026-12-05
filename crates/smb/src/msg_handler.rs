@@ -1,5 +1,5 @@
 use maybe_async::*;
-use smb_msg::{Command, PlainRequest, PlainResponse, RequestContent, Status};
+use smb_msg::{Command, PlainRequest, PlainResponse, RequestContent, ResponseContent, Status};
 use smb_transport::IoVec;
 #[cfg(not(feature = "async"))]
 use std::sync::atomic::AtomicBool;
@@ -90,6 +90,29 @@ pub struct IncomingMessage {
 }
 
 impl IncomingMessage {
+    /// Check the response status using the caller's receive policy.
+    pub(crate) fn check_status(self, options: &ReceiveOptions<'_>) -> crate::Result<Self> {
+        if !options.skip_status_check
+            && !options
+                .status
+                .iter()
+                .any(|status| self.message.header.status == *status as u32)
+        {
+            return Err(self.into_status_error());
+        }
+        Ok(self)
+    }
+
+    /// Preserve the server's status and error payload, when present.
+    pub(crate) fn into_status_error(self) -> crate::Error {
+        match self.message.content {
+            ResponseContent::Error(response) => {
+                crate::Error::ReceivedErrorMessage(self.message.header.status, response)
+            }
+            _ => crate::Error::UnexpectedMessageStatus(self.message.header.status),
+        }
+    }
+
     pub fn new(message: PlainResponse, raw: IoVec, form: MessageForm) -> IncomingMessage {
         IncomingMessage {
             message,
@@ -147,15 +170,21 @@ impl Default for AsyncMessageIds {
 /// use smb_msg::*;
 /// use smb::msg_handler::ReceiveOptions;
 ///
-/// let options = ReceiveOptions::new()
+/// let options = ReceiveOptions::default()
 ///    .with_status(&[Status::Success])
 ///    .with_cmd(Some(Command::Negotiate));
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, getset::Getters, getset::Setters, getset::WithSetters)]
+#[getset(get = "pub", set = "pub", set_with = "pub")]
 pub struct ReceiveOptions<'a> {
     /// The expected status(es) of the received message.
     /// If the received message has a different status, an error will be returned.
     pub status: &'a [Status],
+
+    /// Skip matching the response status against [`Self::status`]. Defaults to false.
+    /// Channel handlers use this to defer the connection's status check until after
+    /// session protection has been verified. This does not skip authentication.
+    pub skip_status_check: bool,
 
     /// If set, this command will be checked against the received command.
     /// If not set, no check will be performed.
@@ -197,58 +226,11 @@ pub struct ReceiveOptions<'a> {
     pub timeout: Option<std::time::Duration>,
 }
 
-impl<'a> ReceiveOptions<'a> {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_status(mut self, status: &'a [Status]) -> Self {
-        self.status = status;
-        self
-    }
-
-    pub fn with_cmd(mut self, cmd: Option<Command>) -> Self {
-        self.cmd = cmd;
-        self
-    }
-
-    pub fn with_msg_id_filter(mut self, msg_id: u64) -> Self {
-        self.msg_id = msg_id;
-        self
-    }
-
-    pub fn with_allow_async(mut self, allow_async: bool) -> Self {
-        self.allow_async = allow_async;
-        self
-    }
-
-    #[cfg(feature = "async")]
-    pub fn with_cancellation_token(mut self, token: CancellationToken) -> Self {
-        self.async_cancel = Some(token);
-        self
-    }
-
-    #[cfg(not(feature = "async"))]
-    pub fn with_cancellation_flag(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.async_cancel = Some(flag);
-        self
-    }
-
-    pub fn with_async_msg_ids(mut self, async_msg_ids: Arc<AsyncMessageIds>) -> Self {
-        self.async_msg_ids = Some(async_msg_ids);
-        self
-    }
-
-    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
-        self.timeout = Some(timeout);
-        self
-    }
-}
-
 impl<'a> Default for ReceiveOptions<'a> {
     fn default() -> Self {
         ReceiveOptions {
             status: &[Status::Success],
+            skip_status_check: false,
             cmd: None,
             msg_id: 0,
             allow_async: false,
@@ -303,7 +285,8 @@ pub trait MessageHandler {
     #[maybe_async]
     #[inline]
     async fn recv(&self, cmd: Command) -> crate::Result<IncomingMessage> {
-        self.recvo(ReceiveOptions::new().with_cmd(Some(cmd))).await
+        self.recvo(ReceiveOptions::default().with_cmd(Some(cmd)))
+            .await
     }
 
     #[maybe_async]
@@ -348,7 +331,7 @@ pub trait MessageHandler {
     #[inline]
     async fn sendo_recv(&self, msg: OutgoingMessage) -> crate::Result<IncomingMessage> {
         let cmd = msg.message.content.associated_cmd();
-        let options = ReceiveOptions::new().with_cmd(Some(cmd));
+        let options = ReceiveOptions::default().with_cmd(Some(cmd));
         self.sendo_recvo(msg, options).await
     }
 
@@ -364,7 +347,7 @@ pub trait MessageHandler {
         &self,
         msg: OutgoingMessage,
     ) -> crate::Result<(SendMessageResult, IncomingMessage)> {
-        self.sendor_recvo(msg, ReceiveOptions::new()).await
+        self.sendor_recvo(msg, ReceiveOptions::default()).await
     }
 }
 
