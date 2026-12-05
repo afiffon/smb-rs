@@ -116,7 +116,7 @@ impl File {
 
         let response = self
             .handle
-            .sendo_recvo(request, ReceiveOptions::new().with_allow_async(true))
+            .sendo_recvo(request, ReceiveOptions::default().with_allow_async(true))
             .await;
         let response = match response {
             Ok(response) => response,
@@ -234,7 +234,7 @@ impl File {
 
         let response = self
             .handle
-            .sendo_recvo(outgoing, ReceiveOptions::new().with_allow_async(true))
+            .sendo_recvo(outgoing, ReceiveOptions::default().with_allow_async(true))
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
@@ -261,7 +261,7 @@ impl File {
                     file_id: self.handle.file_id().map_err(std::io::Error::other)?,
                 }
                 .into(),
-                ReceiveOptions::new().with_allow_async(true),
+                ReceiveOptions::default().with_allow_async(true),
             )
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;

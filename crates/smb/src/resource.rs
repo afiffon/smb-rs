@@ -209,7 +209,7 @@ impl Resource {
         msg.message.header.flags.set_dfs_operation(is_dfs);
 
         let response = upstream
-            .sendo_recvo(msg, ReceiveOptions::new().with_allow_async(true))
+            .sendo_recvo(msg, ReceiveOptions::default().with_allow_async(true))
             .await?;
 
         let response = response.message.content.to_create()?;
@@ -476,7 +476,7 @@ impl ResourceHandle {
         let result = self
             .send_recvo(
                 req.into(),
-                ReceiveOptions::new().with_status(&[
+                ReceiveOptions::default().with_status(&[
                     Status::Success,
                     Status::BufferOverflow,
                     Status::BufferTooSmall,
@@ -790,7 +790,7 @@ impl ResourceHandle {
                     flags,
                     buffer: req_data,
                 }),
-                ReceiveOptions::new().with_allow_async(true),
+                ReceiveOptions::default().with_allow_async(true),
             )
             .await?
             .message

@@ -145,7 +145,8 @@ impl ChannelMessageHandler {
 
     /// **Insecure! Insecure! Insecure!**
     ///
-    /// Same as [`ChannelMessageHandler::recvo`], but possible skips security validation.
+    /// Receives a SESSION_SETUP response while authentication is being established.
+    /// Security validation may only be skipped before the session has keys.
     /// # Arguments
     /// * `options` - The options for receiving the message.
     /// * `skip_security_validation` - Whether to skip security validation of the incoming message.
@@ -153,17 +154,17 @@ impl ChannelMessageHandler {
     /// # Returns
     /// An [`IncomingMessage`] if the message is valid, or an error if the message is invalid.
     #[maybe_async]
-    pub(crate) async fn recvo_internal(
+    pub(crate) async fn recvo_session_setup(
         &self,
         options: ReceiveOptions<'_>,
         skip_security_validation: bool,
     ) -> crate::Result<IncomingMessage> {
-        let incoming = self
-            .upstream
-            .recvo(options.clone().with_skip_status_check(true))
-            .await?;
-
-        let incoming = self._check_session_status(incoming)?;
+        assert_eq!(
+            options.cmd,
+            Some(smb_msg::Command::SessionSetup),
+            "Session setup receive requires a SESSION_SETUP command filter"
+        );
+        let incoming = self._recv_upstream(&options).await?;
 
         if !skip_security_validation {
             self._verify_incoming(&incoming).await?;
@@ -174,13 +175,22 @@ impl ChannelMessageHandler {
             let session = self.session_state.read().await?;
             let session = session.session.read().await?;
             assert!(
-                session.is_initial()
-                    && incoming.message.header.command == smb_msg::Command::SessionSetup,
+                session.is_initial(),
                 "Incorrect internal state: security checks are never skipped, unless the session is still being set up!"
             );
         }
 
         incoming.check_status(&options)
+    }
+
+    async fn _recv_upstream(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
+        // Defer status checks until this channel authenticates the reply. Lost-session
+        // errors are handled first because the server may no longer have its keys.
+        let incoming = self
+            .upstream
+            .recvo(options.clone().with_skip_status_check(true))
+            .await?;
+        self._check_session_status(incoming)
     }
 
     fn _check_session_status(&self, incoming: IncomingMessage) -> crate::Result<IncomingMessage> {
@@ -260,11 +270,7 @@ impl MessageHandler for ChannelMessageHandler {
     }
 
     async fn recvo(&self, options: ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
-        let incoming = self
-            .upstream
-            .recvo(options.clone().with_skip_status_check(true))
-            .await?;
-        let incoming = self._check_session_status(incoming)?;
+        let incoming = self._recv_upstream(&options).await?;
 
         self._verify_incoming(&incoming).await?;
 

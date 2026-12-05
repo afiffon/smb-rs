@@ -184,7 +184,7 @@ impl PipeRpcConnection {
                     .into(),
                 )
                 .with_additional_data(Arc::from(dcerpc_request_buffer)),
-                ReceiveOptions::new().with_allow_async(true),
+                ReceiveOptions::default().with_allow_async(true),
             )
             .await?;
         if write_result.message.content.to_write()?.count != exp_write_size {
@@ -203,7 +203,7 @@ impl PipeRpcConnection {
                     minimum_count: DceRpcCoRequestPkt::COMMON_SIZE_BYTES as u32,
                 }
                 .into(),
-                ReceiveOptions::new().with_allow_async(true),
+                ReceiveOptions::default().with_allow_async(true),
             )
             .await?;
         let content = read_result.message.content.to_read()?;

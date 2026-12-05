@@ -170,7 +170,7 @@ impl Default for AsyncMessageIds {
 /// use smb_msg::*;
 /// use smb::msg_handler::ReceiveOptions;
 ///
-/// let options = ReceiveOptions::new()
+/// let options = ReceiveOptions::default()
 ///    .with_status(&[Status::Success])
 ///    .with_cmd(Some(Command::Negotiate));
 /// ```
@@ -224,12 +224,6 @@ pub struct ReceiveOptions<'a> {
     /// A timeout for the receive operation.
     /// If not set, the default timeout of the connection is used.
     pub timeout: Option<std::time::Duration>,
-}
-
-impl<'a> ReceiveOptions<'a> {
-    pub fn new() -> Self {
-        Self::default()
-    }
 }
 
 impl<'a> Default for ReceiveOptions<'a> {
@@ -291,7 +285,8 @@ pub trait MessageHandler {
     #[maybe_async]
     #[inline]
     async fn recv(&self, cmd: Command) -> crate::Result<IncomingMessage> {
-        self.recvo(ReceiveOptions::new().with_cmd(Some(cmd))).await
+        self.recvo(ReceiveOptions::default().with_cmd(Some(cmd)))
+            .await
     }
 
     #[maybe_async]
@@ -336,7 +331,7 @@ pub trait MessageHandler {
     #[inline]
     async fn sendo_recv(&self, msg: OutgoingMessage) -> crate::Result<IncomingMessage> {
         let cmd = msg.message.content.associated_cmd();
-        let options = ReceiveOptions::new().with_cmd(Some(cmd));
+        let options = ReceiveOptions::default().with_cmd(Some(cmd));
         self.sendo_recvo(msg, options).await
     }
 
@@ -352,7 +347,7 @@ pub trait MessageHandler {
         &self,
         msg: OutgoingMessage,
     ) -> crate::Result<(SendMessageResult, IncomingMessage)> {
-        self.sendor_recvo(msg, ReceiveOptions::new()).await
+        self.sendor_recvo(msg, ReceiveOptions::default()).await
     }
 }
 

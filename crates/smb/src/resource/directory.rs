@@ -248,7 +248,7 @@ impl Directory {
         self._watch_options(
             filter,
             recursive,
-            ReceiveOptions::new().with_timeout(Some(timeout)),
+            ReceiveOptions::default().with_timeout(Some(timeout)),
         )
         .await
         .into()
@@ -958,7 +958,7 @@ mod iter_mtd {
             std::thread::spawn({
                 let canceller = canceller.clone();
                 let cancel_flag = cancel_flag.clone();
-                let receive_options = ReceiveOptions::new()
+                let receive_options = ReceiveOptions::default()
                     .with_async_msg_ids(Some(async_msg_ids.clone()))
                     .with_async_cancel(Some(cancel_flag.clone()))
                     .with_timeout(Some(Duration::MAX));
