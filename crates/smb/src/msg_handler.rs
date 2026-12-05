@@ -90,6 +90,29 @@ pub struct IncomingMessage {
 }
 
 impl IncomingMessage {
+    /// Check the response status using the caller's receive policy.
+    pub(crate) fn check_status(self, options: &ReceiveOptions<'_>) -> crate::Result<Self> {
+        if !options.skip_status_check
+            && !options
+                .status
+                .iter()
+                .any(|status| self.message.header.status == *status as u32)
+        {
+            return Err(self.into_status_error());
+        }
+        Ok(self)
+    }
+
+    /// Preserve the server's status and error payload, when present.
+    pub(crate) fn into_status_error(self) -> crate::Error {
+        match self.message.content {
+            ResponseContent::Error(response) => {
+                crate::Error::ReceivedErrorMessage(self.message.header.status, response)
+            }
+            _ => crate::Error::UnexpectedMessageStatus(self.message.header.status),
+        }
+    }
+
     pub fn new(message: PlainResponse, raw: IoVec, form: MessageForm) -> IncomingMessage {
         IncomingMessage {
             message,
@@ -151,7 +174,8 @@ impl Default for AsyncMessageIds {
 ///    .with_status(&[Status::Success])
 ///    .with_cmd(Some(Command::Negotiate));
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, getset::Getters, getset::Setters, getset::WithSetters)]
+#[getset(get = "pub", set = "pub", set_with = "pub")]
 pub struct ReceiveOptions<'a> {
     /// The expected status(es) of the received message.
     /// If the received message has a different status, an error will be returned.
@@ -203,76 +227,8 @@ pub struct ReceiveOptions<'a> {
 }
 
 impl<'a> ReceiveOptions<'a> {
-    /// Apply the common status matching policy unless explicitly deferred.
-    pub(crate) fn check_status(&self, msg: IncomingMessage) -> crate::Result<IncomingMessage> {
-        if !self.skip_status_check
-            && !self
-                .status
-                .iter()
-                .any(|s| msg.message.header.status == *s as u32)
-        {
-            if let ResponseContent::Error(error_res) = msg.message.content {
-                return Err(crate::Error::ReceivedErrorMessage(
-                    msg.message.header.status,
-                    error_res,
-                ));
-            }
-            return Err(crate::Error::UnexpectedMessageStatus(
-                msg.message.header.status,
-            ));
-        }
-        Ok(msg)
-    }
-
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn with_status(mut self, status: &'a [Status]) -> Self {
-        self.status = status;
-        self
-    }
-
-    pub fn with_skip_status_check(mut self, skip_status_check: bool) -> Self {
-        self.skip_status_check = skip_status_check;
-        self
-    }
-
-    pub fn with_cmd(mut self, cmd: Option<Command>) -> Self {
-        self.cmd = cmd;
-        self
-    }
-
-    pub fn with_msg_id_filter(mut self, msg_id: u64) -> Self {
-        self.msg_id = msg_id;
-        self
-    }
-
-    pub fn with_allow_async(mut self, allow_async: bool) -> Self {
-        self.allow_async = allow_async;
-        self
-    }
-
-    #[cfg(feature = "async")]
-    pub fn with_cancellation_token(mut self, token: CancellationToken) -> Self {
-        self.async_cancel = Some(token);
-        self
-    }
-
-    #[cfg(not(feature = "async"))]
-    pub fn with_cancellation_flag(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.async_cancel = Some(flag);
-        self
-    }
-
-    pub fn with_async_msg_ids(mut self, async_msg_ids: Arc<AsyncMessageIds>) -> Self {
-        self.async_msg_ids = Some(async_msg_ids);
-        self
-    }
-
-    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
-        self.timeout = Some(timeout);
-        self
     }
 }
 

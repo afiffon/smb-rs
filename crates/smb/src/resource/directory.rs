@@ -248,7 +248,7 @@ impl Directory {
         self._watch_options(
             filter,
             recursive,
-            ReceiveOptions::new().with_timeout(timeout),
+            ReceiveOptions::new().with_timeout(Some(timeout)),
         )
         .await
         .into()
@@ -294,8 +294,8 @@ impl Directory {
         let (watch_tx, mut watch_rx) = tokio::sync::mpsc::channel(1024);
 
         let receive_options = ReceiveOptions::default()
-            .with_timeout(Duration::MAX)
-            .with_async_msg_ids(Default::default());
+            .with_timeout(Some(Duration::MAX))
+            .with_async_msg_ids(Some(Default::default()));
 
         // Receive task is required to avoid race conditions.
         // if the receive task is aborted, we might miss a cancellation message.
@@ -959,9 +959,9 @@ mod iter_mtd {
                 let canceller = canceller.clone();
                 let cancel_flag = cancel_flag.clone();
                 let receive_options = ReceiveOptions::new()
-                    .with_async_msg_ids(async_msg_ids.clone())
-                    .with_cancellation_flag(cancel_flag.clone())
-                    .with_timeout(Duration::MAX);
+                    .with_async_msg_ids(Some(async_msg_ids.clone()))
+                    .with_async_cancel(Some(cancel_flag.clone()))
+                    .with_timeout(Some(Duration::MAX));
                 move || {
                     while !cancel_flag.load(Ordering::SeqCst) {
                         let watch_result = canceller.directory._watch_options(

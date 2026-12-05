@@ -69,9 +69,7 @@ impl File {
         channel: Option<u32>,
         unbuffered: bool,
     ) -> std::io::Result<usize> {
-        self.read_block_inner(buf, pos, channel, unbuffered)
-            .await
-            .map_err(Into::into)
+        Ok(self.read_block_inner(buf, pos, channel, unbuffered).await?)
     }
 
     // Keep SMB errors intact until the std::io adapter boundary.

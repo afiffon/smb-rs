@@ -279,7 +279,7 @@ where
         let roptions = ReceiveOptions::new()
             .with_status(&expected_statuses)
             .with_cmd(Some(smb_msg::Command::SessionSetup))
-            .with_msg_id_filter(for_msg_id);
+            .with_msg_id(for_msg_id);
 
         let channel_set_up = self.session_state.is_some()
             && self

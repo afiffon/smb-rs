@@ -110,7 +110,7 @@ impl ChannelMessageHandler {
             (session.allow_unsigned()?, encryption_required)
         };
 
-        self.verify_session_id(incoming)?;
+        self._verify_session_id(incoming)?;
         // Make sure encryption is used when required.
         if !incoming.form.encrypted && encryption_required {
             return Err(Error::InvalidMessage(
@@ -128,7 +128,7 @@ impl ChannelMessageHandler {
         Ok(())
     }
 
-    fn verify_session_id(&self, incoming: &IncomingMessage) -> crate::Result<()> {
+    fn _verify_session_id(&self, incoming: &IncomingMessage) -> crate::Result<()> {
         // Make sure that it's our session.
         if incoming.message.header.session_id == 0 {
             return Err(Error::InvalidMessage(
@@ -163,25 +163,7 @@ impl ChannelMessageHandler {
             .recvo(options.clone().with_skip_status_check(true))
             .await?;
 
-        self.validate_response(incoming, options, skip_security_validation)
-            .await
-    }
-
-    /// Apply protection checks before exposing the response's status to callers.
-    pub(crate) async fn validate_response(
-        &self,
-        incoming: IncomingMessage,
-        options: ReceiveOptions<'_>,
-        skip_security_validation: bool,
-    ) -> crate::Result<IncomingMessage> {
-        // A server may have discarded the keys for a lost session. Report these
-        // statuses before authentication, but never accept them as a valid reply.
-        if incoming.message.header.status == Status::NetworkSessionExpired as u32
-            || incoming.message.header.status == Status::UserSessionDeleted as u32
-        {
-            self.verify_session_id(&incoming)?;
-            return ReceiveOptions::default().check_status(incoming);
-        }
+        let incoming = self._check_session_status(incoming)?;
 
         if !skip_security_validation {
             self._verify_incoming(&incoming).await?;
@@ -198,7 +180,24 @@ impl ChannelMessageHandler {
             );
         }
 
-        options.check_status(incoming)
+        incoming.check_status(&options)
+    }
+
+    fn _check_session_status(&self, incoming: IncomingMessage) -> crate::Result<IncomingMessage> {
+        // Report lost sessions before requiring their former protection keys.
+        // This is a narrow error-reporting policy, not an exhaustive list of
+        // signature-verification exceptions. MS-SMB2 3.2.5.1.3 separately covers
+        // decrypted messages, STATUS_PENDING and unsolicited messages; 3.2.5.1.6
+        // specifies session-expiration handling.
+        // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/36172e53-ac81-48fb-b2e3-caa3761b9157
+        // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/717222e4-72c6-40e7-9121-a9646d874058
+        if incoming.message.header.status == Status::NetworkSessionExpired as u32
+            || incoming.message.header.status == Status::UserSessionDeleted as u32
+        {
+            self._verify_session_id(&incoming)?;
+            return Err(incoming.into_status_error());
+        }
+        Ok(incoming)
     }
 
     /// (Internal)
@@ -261,7 +260,15 @@ impl MessageHandler for ChannelMessageHandler {
     }
 
     async fn recvo(&self, options: ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
-        self.recvo_internal(options, false).await
+        let incoming = self
+            .upstream
+            .recvo(options.clone().with_skip_status_check(true))
+            .await?;
+        let incoming = self._check_session_status(incoming)?;
+
+        self._verify_incoming(&incoming).await?;
+
+        incoming.check_status(&options)
     }
 
     async fn notify(&self, msg: IncomingMessage) -> crate::Result<()> {
