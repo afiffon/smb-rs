@@ -110,24 +110,7 @@ impl ChannelMessageHandler {
             (session.allow_unsigned()?, encryption_required)
         };
 
-        // Make sure that it's our session.
-        if incoming.message.header.session_id == 0 {
-            return Err(Error::InvalidMessage(
-                "No session ID in message that got to session!".to_string(),
-            ));
-        }
-        if incoming.message.header.session_id != self.session_id {
-            return Err(Error::InvalidMessage(
-                "Message not for this session!".to_string(),
-            ));
-        }
-        // Servers may report a lost session without its former protection keys.
-        // Only these statuses are exempt; they cannot authorize file operations.
-        if incoming.message.header.status == Status::NetworkSessionExpired as u32
-            || incoming.message.header.status == Status::UserSessionDeleted as u32
-        {
-            return Ok(());
-        }
+        self.verify_session_id(incoming)?;
         // Make sure encryption is used when required.
         if !incoming.form.encrypted && encryption_required {
             return Err(Error::InvalidMessage(
@@ -142,6 +125,21 @@ impl ChannelMessageHandler {
             ));
         }
 
+        Ok(())
+    }
+
+    fn verify_session_id(&self, incoming: &IncomingMessage) -> crate::Result<()> {
+        // Make sure that it's our session.
+        if incoming.message.header.session_id == 0 {
+            return Err(Error::InvalidMessage(
+                "No session ID in message that got to session!".to_string(),
+            ));
+        }
+        if incoming.message.header.session_id != self.session_id {
+            return Err(Error::InvalidMessage(
+                "Message not for this session!".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -162,7 +160,7 @@ impl ChannelMessageHandler {
     ) -> crate::Result<IncomingMessage> {
         let incoming = self
             .upstream
-            .receive_unchecked_status(options.clone())
+            .recvo(options.clone().with_skip_status_check(true))
             .await?;
 
         self.validate_response(incoming, options, skip_security_validation)
@@ -176,6 +174,15 @@ impl ChannelMessageHandler {
         options: ReceiveOptions<'_>,
         skip_security_validation: bool,
     ) -> crate::Result<IncomingMessage> {
+        // A server may have discarded the keys for a lost session. Report these
+        // statuses before authentication, but never accept them as a valid reply.
+        if incoming.message.header.status == Status::NetworkSessionExpired as u32
+            || incoming.message.header.status == Status::UserSessionDeleted as u32
+        {
+            self.verify_session_id(&incoming)?;
+            return ReceiveOptions::default().check_status(incoming);
+        }
+
         if !skip_security_validation {
             self._verify_incoming(&incoming).await?;
         } else {

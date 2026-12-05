@@ -157,6 +157,11 @@ pub struct ReceiveOptions<'a> {
     /// If the received message has a different status, an error will be returned.
     pub status: &'a [Status],
 
+    /// Skip matching the response status against [`Self::status`]. Defaults to false.
+    /// Channel handlers use this to defer the connection's status check until after
+    /// session protection has been verified. This does not skip authentication.
+    pub skip_status_check: bool,
+
     /// If set, this command will be checked against the received command.
     /// If not set, no check will be performed.
     pub cmd: Option<Command>,
@@ -198,12 +203,13 @@ pub struct ReceiveOptions<'a> {
 }
 
 impl<'a> ReceiveOptions<'a> {
-    /// Match status only after the caller has verified session protection.
+    /// Apply the common status matching policy unless explicitly deferred.
     pub(crate) fn check_status(&self, msg: IncomingMessage) -> crate::Result<IncomingMessage> {
-        if !self
-            .status
-            .iter()
-            .any(|s| msg.message.header.status == *s as u32)
+        if !self.skip_status_check
+            && !self
+                .status
+                .iter()
+                .any(|s| msg.message.header.status == *s as u32)
         {
             if let ResponseContent::Error(error_res) = msg.message.content {
                 return Err(crate::Error::ReceivedErrorMessage(
@@ -224,6 +230,11 @@ impl<'a> ReceiveOptions<'a> {
 
     pub fn with_status(mut self, status: &'a [Status]) -> Self {
         self.status = status;
+        self
+    }
+
+    pub fn with_skip_status_check(mut self, skip_status_check: bool) -> Self {
+        self.skip_status_check = skip_status_check;
         self
     }
 
@@ -269,6 +280,7 @@ impl<'a> Default for ReceiveOptions<'a> {
     fn default() -> Self {
         ReceiveOptions {
             status: &[Status::Success],
+            skip_status_check: false,
             cmd: None,
             msg_id: 0,
             allow_async: false,

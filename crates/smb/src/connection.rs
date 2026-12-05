@@ -766,34 +766,6 @@ impl ConnectionMessageHandler {
     }
 }
 
-impl ConnectionMessageHandler {
-    #[maybe_async]
-    pub(crate) async fn receive_unchecked_status(
-        &self,
-        options: ReceiveOptions<'_>,
-    ) -> crate::Result<IncomingMessage> {
-        let msg = self.worker.get().unwrap().receive(&options).await?;
-
-        // Command matching (if needed).
-        if let Some(cmd) = options.cmd
-            && msg.message.header.command != cmd
-        {
-            return Err(Error::UnexpectedMessageCommand(msg.message.header.command));
-        }
-
-        // Direction matching.
-        if !msg.message.header.flags.server_to_redir() {
-            return Err(Error::InvalidMessage(
-                "Expected server-to-redir message".into(),
-            ));
-        }
-
-        self.process_sequence_incoming(&msg).await?;
-
-        Ok(msg)
-    }
-}
-
 impl MessageHandler for ConnectionMessageHandler {
     #[maybe_async]
     async fn sendo(&self, mut msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
@@ -824,7 +796,24 @@ impl MessageHandler for ConnectionMessageHandler {
 
     #[maybe_async]
     async fn recvo(&self, options: ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
-        let msg = self.receive_unchecked_status(options.clone()).await?;
+        let msg = self.worker.get().unwrap().receive(&options).await?;
+
+        // Command matching (if needed).
+        if let Some(cmd) = options.cmd
+            && msg.message.header.command != cmd
+        {
+            return Err(Error::UnexpectedMessageCommand(msg.message.header.command));
+        }
+
+        // Direction matching.
+        if !msg.message.header.flags.server_to_redir() {
+            return Err(Error::InvalidMessage(
+                "Expected server-to-redir message".into(),
+            ));
+        }
+
+        self.process_sequence_incoming(&msg).await?;
+
         options.check_status(msg)
     }
 
@@ -966,6 +955,101 @@ mod response_tests {
         message.header.status = status as u32;
         message.header.session_id = 42;
         IncomingMessage::new(message, IoVec::default(), form)
+    }
+
+    #[test]
+    fn status_check_is_enabled_by_default_and_can_be_deferred() {
+        let options = ReceiveOptions::default();
+        assert!(!options.skip_status_check);
+        let result = options.check_status(response(Status::AccessDenied, MessageForm::default()));
+        assert!(
+            matches!(result, Err(Error::ReceivedErrorMessage(status, _)) if status == Status::AccessDenied as u32)
+        );
+
+        let options = options.with_skip_status_check(true);
+        assert!(
+            options
+                .check_status(response(Status::AccessDenied, MessageForm::default()))
+                .is_ok()
+        );
+        let options = options.with_skip_status_check(false);
+        let result = options.check_status(response(Status::AccessDenied, MessageForm::default()));
+        assert!(matches!(result, Err(Error::ReceivedErrorMessage(_, _))));
+
+        let statuses = [Status::NoMoreFiles];
+        assert!(
+            ReceiveOptions::new()
+                .with_status(&statuses)
+                .check_status(response(Status::NoMoreFiles, MessageForm::default()))
+                .is_ok()
+        );
+        let mut unexpected = response(Status::AccessDenied, MessageForm::default());
+        unexpected.message.content = smb_msg::EchoResponse::default().into();
+        let result = ReceiveOptions::new().check_status(unexpected);
+        assert!(
+            matches!(result, Err(Error::UnexpectedMessageStatus(status)) if status == Status::AccessDenied as u32)
+        );
+    }
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn deferring_status_check_does_not_skip_authentication() {
+        let channel = channel(false, false).await;
+        let options = ReceiveOptions::new().with_skip_status_check(true);
+        let result = channel
+            .validate_response(
+                response(Status::AccessDenied, MessageForm::default()),
+                options.clone(),
+                false,
+            )
+            .await;
+        assert!(matches!(result, Err(Error::InvalidMessage(_))));
+        let result = channel
+            .validate_response(
+                response(
+                    Status::AccessDenied,
+                    MessageForm {
+                        signed: true,
+                        ..Default::default()
+                    },
+                ),
+                options,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.message.header.status, Status::AccessDenied as u32);
+    }
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn lost_session_is_reported_before_authentication_even_when_status_is_allowed() {
+        let channel = channel(false, false).await;
+        channel
+            .session_state()
+            .read()
+            .await
+            .unwrap()
+            .session
+            .write()
+            .await
+            .unwrap()
+            .invalidate();
+        for status in [Status::NetworkSessionExpired, Status::UserSessionDeleted] {
+            let statuses = [status];
+            for skip_status_check in [false, true] {
+                let result = channel
+                    .validate_response(
+                        response(status, MessageForm::default()),
+                        ReceiveOptions::new()
+                            .with_status(&statuses)
+                            .with_skip_status_check(skip_status_check),
+                        false,
+                    )
+                    .await;
+                assert!(
+                    matches!(result, Err(Error::ReceivedErrorMessage(s, _)) if s == status as u32)
+                );
+            }
+        }
     }
 
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
