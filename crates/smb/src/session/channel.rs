@@ -110,17 +110,7 @@ impl ChannelMessageHandler {
             (session.allow_unsigned()?, encryption_required)
         };
 
-        // Make sure that it's our session.
-        if incoming.message.header.session_id == 0 {
-            return Err(Error::InvalidMessage(
-                "No session ID in message that got to session!".to_string(),
-            ));
-        }
-        if incoming.message.header.session_id != self.session_id {
-            return Err(Error::InvalidMessage(
-                "Message not for this session!".to_string(),
-            ));
-        }
+        self._verify_session_id(incoming)?;
         // Make sure encryption is used when required.
         if !incoming.form.encrypted && encryption_required {
             return Err(Error::InvalidMessage(
@@ -138,9 +128,25 @@ impl ChannelMessageHandler {
         Ok(())
     }
 
+    fn _verify_session_id(&self, incoming: &IncomingMessage) -> crate::Result<()> {
+        // Make sure that it's our session.
+        if incoming.message.header.session_id == 0 {
+            return Err(Error::InvalidMessage(
+                "No session ID in message that got to session!".to_string(),
+            ));
+        }
+        if incoming.message.header.session_id != self.session_id {
+            return Err(Error::InvalidMessage(
+                "Message not for this session!".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// **Insecure! Insecure! Insecure!**
     ///
-    /// Same as [`ChannelMessageHandler::recvo`], but possible skips security validation.
+    /// Receives a SESSION_SETUP response while authentication is being established.
+    /// Security validation may only be skipped before the session has keys.
     /// # Arguments
     /// * `options` - The options for receiving the message.
     /// * `skip_security_validation` - Whether to skip security validation of the incoming message.
@@ -148,12 +154,17 @@ impl ChannelMessageHandler {
     /// # Returns
     /// An [`IncomingMessage`] if the message is valid, or an error if the message is invalid.
     #[maybe_async]
-    pub(crate) async fn recvo_internal(
+    pub(crate) async fn recvo_session_setup(
         &self,
         options: ReceiveOptions<'_>,
         skip_security_validation: bool,
     ) -> crate::Result<IncomingMessage> {
-        let incoming = self.upstream.recvo(options).await?;
+        assert_eq!(
+            options.cmd,
+            Some(smb_msg::Command::SessionSetup),
+            "Session setup receive requires a SESSION_SETUP command filter"
+        );
+        let incoming = self._recv_upstream(&options).await?;
 
         if !skip_security_validation {
             self._verify_incoming(&incoming).await?;
@@ -169,6 +180,33 @@ impl ChannelMessageHandler {
             );
         }
 
+        incoming.check_status(&options)
+    }
+
+    async fn _recv_upstream(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
+        // Defer status checks until this channel authenticates the reply. Lost-session
+        // errors are handled first because the server may no longer have its keys.
+        let incoming = self
+            .upstream
+            .recvo(options.clone().with_skip_status_check(true))
+            .await?;
+        self._check_session_status(incoming)
+    }
+
+    fn _check_session_status(&self, incoming: IncomingMessage) -> crate::Result<IncomingMessage> {
+        // Report lost sessions before requiring their former protection keys.
+        // This is a narrow error-reporting policy, not an exhaustive list of
+        // signature-verification exceptions. MS-SMB2 3.2.5.1.3 separately covers
+        // decrypted messages, STATUS_PENDING and unsolicited messages; 3.2.5.1.6
+        // specifies session-expiration handling.
+        // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/36172e53-ac81-48fb-b2e3-caa3761b9157
+        // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/717222e4-72c6-40e7-9121-a9646d874058
+        if incoming.message.header.status == Status::NetworkSessionExpired as u32
+            || incoming.message.header.status == Status::UserSessionDeleted as u32
+        {
+            self._verify_session_id(&incoming)?;
+            return Err(incoming.into_status_error());
+        }
         Ok(incoming)
     }
 
@@ -232,11 +270,11 @@ impl MessageHandler for ChannelMessageHandler {
     }
 
     async fn recvo(&self, options: ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
-        let incoming = self.upstream.recvo(options).await?;
+        let incoming = self._recv_upstream(&options).await?;
 
         self._verify_incoming(&incoming).await?;
 
-        Ok(incoming)
+        incoming.check_status(&options)
     }
 
     async fn notify(&self, msg: IncomingMessage) -> crate::Result<()> {

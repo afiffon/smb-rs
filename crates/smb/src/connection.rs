@@ -17,7 +17,7 @@ use maybe_async::*;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use smb_dtyp::*;
-use smb_msg::{Command, Response, negotiate::*, plain::*, smb1::SMB1NegotiateMessage};
+use smb_msg::{Command, Response, negotiate::*, smb1::SMB1NegotiateMessage};
 use smb_transport::*;
 use std::cmp::max;
 use std::collections::HashMap;
@@ -814,22 +814,7 @@ impl MessageHandler for ConnectionMessageHandler {
 
         self.process_sequence_incoming(&msg).await?;
 
-        // Expected status matching. Error if no match.
-        if !options
-            .status
-            .iter()
-            .any(|s| msg.message.header.status == *s as u32)
-        {
-            if let ResponseContent::Error(error_res) = msg.message.content {
-                return Err(Error::ReceivedErrorMessage(
-                    msg.message.header.status,
-                    error_res,
-                ));
-            }
-            return Err(Error::UnexpectedMessageStatus(msg.message.header.status));
-        }
-
-        Ok(msg)
+        msg.check_status(&options)
     }
 
     #[maybe_async]

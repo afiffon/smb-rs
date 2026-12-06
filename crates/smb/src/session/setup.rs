@@ -276,10 +276,10 @@ where
     async fn receive_setup_response(&mut self, for_msg_id: u64) -> crate::Result<IncomingMessage> {
         let expected_status = self.expected_setup_status()?;
         let expected_statuses = [expected_status];
-        let roptions = ReceiveOptions::new()
+        let roptions = ReceiveOptions::default()
             .with_status(&expected_statuses)
             .with_cmd(Some(smb_msg::Command::SessionSetup))
-            .with_msg_id_filter(for_msg_id);
+            .with_msg_id(for_msg_id);
 
         let channel_set_up = self.session_state.is_some()
             && self
@@ -297,7 +297,7 @@ where
                 "setup loop: receiving with channel handler; skip_security_validation={skip_security_validation}"
             );
             handler
-                .recvo_internal(roptions, skip_security_validation)
+                .recvo_session_setup(roptions, skip_security_validation)
                 .await
         } else {
             if !skip_security_validation {
