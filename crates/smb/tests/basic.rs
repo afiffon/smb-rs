@@ -87,10 +87,17 @@ async fn test_basic_auth_fail() -> smb::Result<()> {
 async fn do_test_basic_auth_fail() -> smb::Result<()> {
     let res = _do_minimal_connection_test(None, None).await.unwrap_err();
     match res {
-        smb::Error::UnexpectedMessageStatus(status) => {
+        smb::Error::UnexpectedMessageStatus(status)
+        | smb::Error::ReceivedErrorMessage(status, _) => {
             assert_eq!(status, Status::LogonFailure as u32);
         }
-        _ => panic!("Expected LogonFailure error"),
+        // Samba can reject the final setup exchange without signing its reply.
+        // Signing is required here, so we must reject that unauthenticated reply
+        // rather than trust its claimed LogonFailure status (MS-SMB2 3.2.5.1.3).
+        smb::Error::InvalidMessage(_) => {}
+        error => {
+            panic!("Expected LogonFailure or an unauthenticated reply rejection, got {error:?}")
+        }
     }
     smb::Result::Ok(())
 }
