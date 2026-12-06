@@ -94,7 +94,9 @@ async fn do_test_basic_auth_fail() -> smb::Result<()> {
         // Samba can reject the final setup exchange without signing its reply.
         // Signing is required here, so we must reject that unauthenticated reply
         // rather than trust its claimed LogonFailure status (MS-SMB2 3.2.5.1.3).
-        smb::Error::InvalidMessage(_) => {}
+        smb::Error::InvalidMessage(message)
+            if message
+                == "Message not signed or encrypted, but signing is required for the session!" => {}
         error => {
             panic!("Expected LogonFailure or an unauthenticated reply rejection, got {error:?}")
         }
