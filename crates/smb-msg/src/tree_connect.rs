@@ -281,7 +281,6 @@ pub struct TreeConnectResponse {
 }
 
 /// Share caching mode for offline file access
-#[bitfield_struct::bitenum]
 #[repr(u8)]
 #[derive(Debug, Clone, Copy)]
 pub enum ShareCacheMode {
@@ -292,15 +291,32 @@ pub enum ShareCacheMode {
     /// VDO caching - client can use cached files even when share is available
     Vdo,
     /// No caching - offline caching must not occur
-    #[fallback]
     NoCache,
     All = 0xf,
+}
+
+impl TryFrom<u8> for ShareCacheMode {
+    type Error = crate::SmbMsgError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Manual),
+            1 => Ok(Self::Auto),
+            2 => Ok(Self::Vdo),
+            3 => Ok(Self::NoCache),
+            0xf => Ok(Self::All),
+            _ => Err(crate::SmbMsgError::InvalidData(format!(
+                "invalid share caching mode: {value:#x}"
+            ))),
+        }
+    }
 }
 
 /// Share flags indicating various share properties
 ///
 /// Reference: MS-SMB2 2.2.10
 #[smb_dtyp::mbitfield(u32)]
+#[brw(assert(self.caching_mode().is_ok(), "invalid share caching mode"))]
 pub struct ShareFlags {
     /// Share is present in a Distributed File System tree structure
     pub dfs: bool,
@@ -308,10 +324,8 @@ pub struct ShareFlags {
     pub dfs_root: bool,
     #[bits(2)]
     __: u8,
-    /// Offline caching behavior for this share. Unrecognized values are read as
-    /// `ShareCacheMode::NoCache` and retained in the raw bits.
     #[bits(4)]
-    pub caching_mode: ShareCacheMode,
+    caching_mode_bits: u8,
 
     /// Share disallows exclusive file opens that deny reads to an open file
     pub restrict_exclusive_opens: bool,
@@ -342,6 +356,23 @@ pub struct ShareFlags {
     pub isolated_transport: bool,
     #[bits(10)]
     __: u16,
+}
+
+impl ShareFlags {
+    /// Returns the offline caching behavior or an error for an unrecognized mode.
+    pub fn caching_mode(&self) -> crate::Result<ShareCacheMode> {
+        self.caching_mode_bits().try_into()
+    }
+
+    /// Returns a copy with the specified offline caching behavior.
+    pub const fn with_caching_mode(self, mode: ShareCacheMode) -> Self {
+        self.with_caching_mode_bits(mode as u8)
+    }
+
+    /// Sets the offline caching behavior.
+    pub const fn set_caching_mode(&mut self, mode: ShareCacheMode) {
+        self.set_caching_mode_bits(mode as u8);
+    }
 }
 
 /// Tree capabilities indicating various share capabilities
@@ -413,14 +444,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn share_flags_preserve_unrecognized_caching_mode() {
-        let bytes = [0x40, 0, 0, 0x80];
-        let flags = ShareFlags::read_le(&mut binrw::io::Cursor::new(bytes)).unwrap();
-        assert!(matches!(flags.caching_mode(), ShareCacheMode::NoCache));
+    fn share_flags_reject_unrecognized_caching_modes() {
+        for invalid in 4..0xf {
+            let wire = [invalid << 4, 0, 0, 0];
+            let err = ShareFlags::read(&mut binrw::io::Cursor::new(wire)).unwrap_err();
+            assert!(matches!(err, binrw::Error::AssertFail { .. }));
 
-        let mut output = binrw::io::Cursor::new([0; 4]);
-        flags.write_le(&mut output).unwrap();
-        assert_eq!(output.into_inner(), bytes);
+            let flags = ShareFlags::from_bits(u32::from_le_bytes(wire));
+            assert!(flags.caching_mode().is_err());
+            let err = flags
+                .write(&mut binrw::io::Cursor::new(Vec::new()))
+                .unwrap_err();
+            assert!(matches!(err, binrw::Error::AssertFail { .. }));
+        }
+    }
+
+    #[test]
+    fn share_flags_round_trip_known_caching_modes() {
+        use ShareCacheMode::*;
+
+        for mode in [Manual, Auto, Vdo, NoCache, All] {
+            let expected = [(mode as u8) << 4, 0, 0, 0];
+            let mut flags = ShareFlags::new();
+            flags.set_caching_mode(mode);
+            let mut output = binrw::io::Cursor::new([0; 4]);
+            flags.write(&mut output).unwrap();
+            assert_eq!(output.into_inner(), expected);
+
+            let flags = ShareFlags::read(&mut binrw::io::Cursor::new(expected)).unwrap();
+            assert_eq!(flags.caching_mode().unwrap() as u8, mode as u8);
+        }
     }
 
     // TODO(test): Add tests with tree connect contexts.

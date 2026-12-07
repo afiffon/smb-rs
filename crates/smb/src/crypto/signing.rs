@@ -189,15 +189,14 @@ mod gmac_signer {
         fn make_nonce(header: &Header) -> Gmac128Nonce {
             debug_assert!(header.message_id > 0 && header.message_id != u64::MAX);
 
-            let nonce = gmac_nonce::NonceSuffixFlags::new()
+            // Keep the low 12 bytes of the little-endian bitfield.
+            let [nonce @ .., _, _, _, _] = gmac_nonce::NonceSuffixFlags::new()
                 .with_msg_id(header.message_id)
                 .with_is_cancel(header.command == Command::Cancel)
                 .with_is_server(header.flags.server_to_redir())
-                .into_bits();
-
-            // GMAC uses the low 96 bits of the backing integer.
-            let [bytes @ .., _, _, _, _] = nonce.to_le_bytes();
-            bytes
+                .into_bits()
+                .to_le_bytes();
+            nonce
         }
     }
 

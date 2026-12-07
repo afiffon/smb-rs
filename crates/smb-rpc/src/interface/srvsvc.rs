@@ -105,15 +105,24 @@ pub struct ShareInfo0 {
 impl ShareInfo for ShareInfo0 {}
 impl ShareInfo for ShareInfo1 {}
 
-#[bitfield_struct::bitenum]
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareKind {
-    #[fallback]
     Disk = 0,
     PrintQ = 1,
     Device = 2,
     IPC = 3,
+}
+
+impl ShareKind {
+    const fn from_bits(bits: u8) -> Self {
+        // The field is two bits wide, and every bit pattern has a share kind.
+        [Self::Disk, Self::PrintQ, Self::Device, Self::IPC][bits as usize]
+    }
+
+    const fn into_bits(self) -> u8 {
+        self as u8
+    }
 }
 
 /// Share types
@@ -241,6 +250,19 @@ mod test {
     use smb_tests::*;
 
     use super::*;
+
+    #[test]
+    fn share_kind_uses_all_two_bit_values() {
+        for (kind, bits) in [
+            (ShareKind::Disk, 0),
+            (ShareKind::PrintQ, 1),
+            (ShareKind::Device, 2),
+            (ShareKind::IPC, 3),
+        ] {
+            assert_eq!(ShareType::new().with_kind(kind).into_bits(), bits);
+            assert_eq!(ShareType::from_bits(bits).kind(), kind);
+        }
+    }
 
     test_binrw_read! {
         struct NetrShareEnumOut {

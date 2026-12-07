@@ -134,9 +134,33 @@ mod tests {
     }
 
     #[test]
-    fn compact_file_type() {
+    fn compact_file_type_preserves_permissions() {
+        for (permissions, file_type, expected_mode) in [
+            (0o644, 0, 0x01a4), // Regular file
+            (0o755, 1, 0x11ed), // Directory
+            (0o777, 2, 0x21ff), // Symlink
+            (0o600, 3, 0x3180), // Character device
+            (0o660, 4, 0x41b0), // Block device
+            (0o640, 5, 0x51a0), // FIFO
+            (0o640, 6, 0x61a0), // Socket
+        ] {
+            let mode = PosixMode::from_mode(permissions).with_file_type(file_type);
+            assert_eq!(mode.mode(), expected_mode);
+            assert_eq!(PosixMode::from_mode(expected_mode).file_type(), file_type);
+        }
+    }
+
+    #[test]
+    fn mode_is_little_endian_even_in_a_big_endian_stream() {
+        let wire = [0xed, 0x11, 0, 0];
         let mode = PosixMode::from_mode(0o755).with_file_type(1);
-        assert_eq!(mode.into_bits().to_le_bytes(), [0xed, 0x11, 0, 0]);
-        assert_eq!(PosixMode::from_mode(0x61a0).file_type(), 6);
+
+        let mut output = binrw::io::Cursor::new([0; 4]);
+        mode.write_be(&mut output).unwrap();
+        assert_eq!(output.into_inner(), wire);
+        assert_eq!(
+            PosixMode::read_be(&mut binrw::io::Cursor::new(wire)).unwrap(),
+            mode
+        );
     }
 }

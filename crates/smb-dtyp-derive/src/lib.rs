@@ -1,6 +1,6 @@
 use proc_macro::TokenStream;
 
-/// Defines a `bitfield_struct` bitfield with `binrw` support and equality derives.
+/// Defines a `bitfield_struct` bitfield with little-endian `binrw` I/O and equality derives.
 ///
 /// Pass the backing unsigned integer type as the attribute argument and use
 /// `#[bits(...)]` to specify field widths and options. The calling crate
@@ -21,8 +21,9 @@ pub fn mbitfield(attr: TokenStream, input: TokenStream) -> TokenStream {
             .push(syn::parse_quote!(#[allow(clippy::result_unit_err)]));
     }
     quote::quote! {
-        #[::bitfield_struct::bitfield(#repr, binrw = true)]
-        #[derive(PartialEq, Eq)]
+        #[::bitfield_struct::bitfield(#repr)]
+        #[derive(::binrw::BinRead, ::binrw::BinWrite, PartialEq, Eq)]
+        #[brw(little)]
         #input
     }
     .into()
