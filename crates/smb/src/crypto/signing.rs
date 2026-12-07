@@ -176,11 +176,11 @@ mod gmac_signer {
 
             // The nonce is the little-endian message ID followed by a 32-bit
             // flags word with the server and cancel flags in its low two bits.
-            let mut nonce = [0; 12];
-            nonce[..8].copy_from_slice(&header.message_id.to_le_bytes());
-            nonce[8] = u8::from(header.flags.server_to_redir())
-                | (u8::from(header.command == Command::Cancel) << 1);
-            nonce
+            let nonce = u128::from(header.message_id)
+                | (u128::from(header.flags.server_to_redir()) << 64)
+                | (u128::from(header.command == Command::Cancel) << 65);
+            let [bytes @ .., _, _, _, _] = nonce.to_le_bytes();
+            bytes
         }
     }
 
