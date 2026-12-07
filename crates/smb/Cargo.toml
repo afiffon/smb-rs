@@ -20,6 +20,7 @@ smb-transport = { workspace = true }
 
 # Encoding/Decoding
 binrw = { workspace = true }
+bitfield-struct = { workspace = true, optional = true }
 
 # Async
 tokio = { workspace = true, features = ["time", "rt"], optional = true }
@@ -107,7 +108,7 @@ encrypt_aesgcm = ["encrypt_aes128gcm", "encrypt_aes256gcm"]
 encrypt = ["encrypt_aesccm", "encrypt_aesgcm"]
 
 # Signing
-sign_gmac = ["dep:aes-gcm"]
+sign_gmac = ["dep:aes-gcm", "dep:bitfield-struct"]
 sign_cmac = ["dep:cmac"]
 sign_hmac = []
 sign = ["sign_gmac", "sign_cmac", "sign_hmac"]
