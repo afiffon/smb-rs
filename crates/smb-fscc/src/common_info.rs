@@ -9,7 +9,6 @@
 use std::ops::Deref;
 
 use binrw::{NullString, prelude::*};
-use modular_bitfield::prelude::*;
 
 use smb_dtyp::binrw_util::prelude::*;
 
@@ -59,11 +58,10 @@ pub struct FileFullEaInformationInner {
 /// Extended Attribute (EA) Flags
 ///
 /// See [`FileFullEaInformationInner`]
-#[smb_dtyp::mbitfield]
-#[repr(u8)]
+#[smb_dtyp::mbitfield(u8)]
 pub struct EaFlags {
-    #[skip]
-    __: B7,
+    #[bits(7)]
+    __: u8,
     /// If this flag is set, the file to which the EA belongs cannot be interpreted by applications that do not understand EAs.
     pub file_need_ea: bool,
 }
@@ -73,9 +71,8 @@ pub type FileFullEaInformation = ChainedItemList<FileFullEaInformationInner, 4>;
 /// Query or Set file mode information.
 ///
 /// [MS-FSCC 2.4.31](<https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/52df7798-8330-474b-ac31-9afe8075640c>)
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct FileModeInformation {
-    #[skip]
     __: bool,
     /// When set, system caching is not performed on the file.
     pub write_through: bool,
@@ -88,13 +85,13 @@ pub struct FileModeInformation {
     pub synchronous_io_alert: bool,
     /// When set, all operations on the file are performed synchronously. Waits in the system to synchronize I/O queuing and completion are not alertable.
     pub synchronous_io_non_alert: bool,
-    #[skip]
-    __: B6,
+    #[bits(6)]
+    __: u8,
 
     /// When set, the file will be deleted when the last handle to the file is closed.
     pub delete_on_close: bool,
-    #[skip]
-    __: B19,
+    #[bits(19)]
+    __: u32,
 }
 
 /// Query or Set named pipe information.

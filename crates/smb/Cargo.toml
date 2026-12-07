@@ -20,7 +20,6 @@ smb-transport = { workspace = true }
 
 # Encoding/Decoding
 binrw = { workspace = true }
-modular-bitfield = { workspace = true }
 
 # Async
 tokio = { workspace = true, features = ["time", "rt"], optional = true }

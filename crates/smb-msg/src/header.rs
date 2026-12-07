@@ -3,7 +3,6 @@
 use std::io::Cursor;
 
 use binrw::prelude::*;
-use modular_bitfield::prelude::*;
 use smb_msg_derive::{smb_message_binrw, smb_request_response};
 
 /// SMB2/SMB3 protocol command codes.
@@ -244,7 +243,7 @@ impl Header {
 /// Indicates how to process the operation.
 ///
 /// Reference: MS-SMB2 2.2.1.2
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct HeaderFlags {
     /// Message is a server response (set in responses).
     pub server_to_redir: bool,
@@ -255,15 +254,16 @@ pub struct HeaderFlags {
     /// Message is signed.
     pub signed: bool,
     /// Priority mask for quality of service.
-    pub priority_mask: B3,
-    #[skip]
-    __: B21,
+    #[bits(3)]
+    pub priority_mask: u8,
+    #[bits(21)]
+    __: u32,
     /// Request is a DFS operation.
     pub dfs_operation: bool,
     /// Request is a replay operation for resilient handles.
     pub replay_operation: bool,
-    #[skip]
-    __: B2,
+    #[bits(2)]
+    __: u8,
 }
 
 #[cfg(test)]

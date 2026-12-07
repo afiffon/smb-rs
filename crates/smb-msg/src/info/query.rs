@@ -4,7 +4,6 @@
 
 use crate::FileId;
 use binrw::{io::TakeSeekExt, prelude::*};
-use modular_bitfield::prelude::*;
 use smb_dtyp::{SID, SecurityDescriptor, binrw_util::prelude::*};
 use smb_msg_derive::*;
 use std::io::{Cursor, SeekFrom};
@@ -95,7 +94,7 @@ impl AdditionalInfo {
     }
 }
 
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct QueryInfoFlags {
     /// Restart the scan for EAs from the beginning.
     pub restart_scan: bool,
@@ -103,8 +102,8 @@ pub struct QueryInfoFlags {
     pub return_single_entry: bool,
     /// The caller has specified an EA index.
     pub index_specified: bool,
-    #[skip]
-    __: B29,
+    #[bits(29)]
+    __: u32,
 }
 
 /// Input data for query information requests that require additional parameters.

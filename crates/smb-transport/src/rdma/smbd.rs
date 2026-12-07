@@ -6,7 +6,6 @@
 //! [MS-SMBD](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smbd/b25587c4-2507-47a4-aa89-e5d3f04f7197)
 
 use binrw::prelude::*;
-use modular_bitfield::prelude::*;
 use std::mem::size_of;
 
 use smb_msg::Status;
@@ -98,12 +97,12 @@ impl SmbdDataTransferHeader {
     pub const DATA_ALIGNMENT: u32 = 8;
 }
 
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u16)]
 pub struct SmbdDataTransferFlags {
     /// The peer is requested to promptly send a message in response. This value is used for keep alives.
     pub response_requested: bool,
-    #[skip]
-    __: B15,
+    #[bits(15)]
+    __: u16,
 }
 
 /// MS-SMBD 2.2.3.1

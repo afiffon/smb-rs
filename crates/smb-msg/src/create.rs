@@ -12,7 +12,6 @@ use super::header::Status;
 use super::*;
 use binrw::io::TakeSeekExt;
 use binrw::prelude::*;
-use modular_bitfield::prelude::*;
 use smb_dtyp::{Guid, binrw_util::prelude::*};
 use smb_dtyp::{SID, SecurityDescriptor};
 use smb_fscc::*;
@@ -161,7 +160,7 @@ pub enum CreateDisposition {
 /// Options to be applied when creating or opening the file.
 ///
 /// Reference: MS-SMB2 2.2.13
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct CreateOptions {
     /// The file being created or opened is a directory file
     pub directory_file: bool,
@@ -178,7 +177,6 @@ pub struct CreateOptions {
     pub synchronous_io_nonalert: bool,
     /// If the name matches an existing directory file, the server must fail the request
     pub non_directory_file: bool,
-    #[skip]
     __: bool,
 
     /// Should be set to 0 and is ignored by the server
@@ -203,8 +201,8 @@ pub struct CreateOptions {
     pub open_requiring_oplock: bool,
     /// Should be set to 0 and is ignored by the server
     pub disallow_exclusive: bool,
-    #[skip]
-    __: B2,
+    #[bits(2)]
+    __: u8,
 
     /// Should be set to 0 and the server must fail the request if set
     pub reserve_opfilter: bool,
@@ -215,14 +213,13 @@ pub struct CreateOptions {
     /// Open file to query for free space
     pub open_for_free_space_query: bool,
 
-    #[skip]
-    __: B8,
+    __: u8,
 }
 
 /// Specifies the sharing mode for the open.
 ///
 /// Reference: MS-SMB2 2.2.13
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct ShareAccessFlags {
     /// Other opens are allowed to read this file while this open is present
     pub read: bool,
@@ -230,8 +227,8 @@ pub struct ShareAccessFlags {
     pub write: bool,
     /// Other opens are allowed to delete or rename this file while this open is present
     pub delete: bool,
-    #[skip]
-    __: B29,
+    #[bits(29)]
+    __: u32,
 }
 
 /// The SMB2 CREATE Response packet is sent by the server to notify the client of
@@ -284,12 +281,12 @@ pub struct CreateResponse {
 /// Only valid for SMB 3.x dialect family.
 ///
 /// Reference: MS-SMB2 2.2.14
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u8)]
 pub struct CreateResponseFlags {
     /// When set, indicates the last portion of the file path is a reparse point
     pub reparsepoint: bool,
-    #[skip]
-    __: B7,
+    #[bits(7)]
+    __: u8,
 }
 
 /// The action taken in establishing the open.
@@ -662,14 +659,14 @@ pub struct RequestLeaseV2 {
 /// Flags for lease requests and responses.
 ///
 /// Reference: MS-SMB2 2.2.13.2.10, 2.2.14.2.10, 2.2.14.2.11
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct LeaseFlags {
-    #[skip]
-    __: B2,
+    #[bits(2)]
+    __: u8,
     /// When set, indicates that the ParentLeaseKey is set
     pub parent_lease_key_set: bool,
-    #[skip]
-    __: B29,
+    #[bits(29)]
+    __: u32,
 }
 
 /// Request for the server to return an identifier for the open file.
@@ -695,14 +692,13 @@ pub struct DurableHandleRequestV2 {
 /// Flags for durable handle v2 requests.
 ///
 /// Reference: MS-SMB2 2.2.13.2.11
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct DurableHandleV2Flags {
-    #[skip]
     __: bool,
     /// When set, a persistent handle is requested
     pub persistent: bool,
-    #[skip]
-    __: B30,
+    #[bits(30)]
+    __: u32,
 }
 
 /// Request to reestablish a durable open (SMB 3.x dialect family only).
@@ -884,13 +880,13 @@ pub struct CloseResponse {
 /// Flags indicating how to process the CLOSE operation.
 ///
 /// Reference: MS-SMB2 2.2.15, 2.2.16
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u16)]
 pub struct CloseFlags {
     /// If set in request, the server MUST set the attribute fields in the response to valid values.
     /// If set in response, the client MUST use the attribute fields that are returned.
     pub postquery_attrib: bool,
-    #[skip]
-    __: B15,
+    #[bits(15)]
+    __: u16,
 }
 
 #[cfg(test)]
@@ -925,7 +921,7 @@ mod tests {
         Create {
             requested_oplock_level: OplockLevel::None,
             impersonation_level: ImpersonationLevel::Impersonation,
-            desired_access: FileAccessMask::from_bytes(0x00100081u32.to_le_bytes()),
+            desired_access: FileAccessMask::from_bits(0x00100081),
             file_attributes: FileAttributes::new(),
             share_access: ShareAccessFlags::new()
                 .with_read(true)
@@ -969,7 +965,7 @@ mod tests {
                 create_contexts: vec![
                     QueryMaximalAccessResponse {
                         query_status: Status::Success,
-                        maximal_access: FileAccessMask::from_bytes(0x001f01ffu32.to_le_bytes()),
+                        maximal_access: FileAccessMask::from_bits(0x001f01ff),
                     }
                     .into(),
                     QueryOnDiskIdResp {
@@ -1052,7 +1048,7 @@ mod tests {
     test_binrw_response! {
         struct QueryMaximalAccessResponse {
             query_status: Status::Success,
-            maximal_access: FileAccessMask::from_bytes(0x001f01ffu32.to_le_bytes()),
+            maximal_access: FileAccessMask::from_bits(0x001f01ff),
         } => "00000000ff011f00"
     }
 

@@ -2,7 +2,6 @@
 
 use crate::FileId;
 use binrw::prelude::*;
-use modular_bitfield::prelude::*;
 use smb_dtyp::Guid;
 use smb_msg_derive::*;
 
@@ -74,7 +73,7 @@ pub enum OplockLevel {
 /// Lease state bitfield representing different types of caching permissions.
 ///
 /// Reference: MS-SMB2 2.2.23.2
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct LeaseState {
     /// A read caching lease is granted/requested.
     pub read_caching: bool,
@@ -82,8 +81,8 @@ pub struct LeaseState {
     pub handle_caching: bool,
     /// A write caching lease is granted/requested.
     pub write_caching: bool,
-    #[skip]
-    __: B29,
+    #[bits(29)]
+    __: u32,
 }
 
 // Type aliases for oplock break operations that use the same structure.

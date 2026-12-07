@@ -1,7 +1,6 @@
 //! POSIX extensions to file, directory, and file system information.
 
 use binrw::prelude::*;
-use modular_bitfield::prelude::*;
 use smb_dtyp::{SID, binrw_util::prelude::*};
 
 use crate::FileAttributes;
@@ -9,7 +8,7 @@ use crate::FileAttributes;
 /// Permission and file-type bits used by the SMB3 POSIX extensions.
 ///
 /// Reference: POSIX-FSCC 2.1.1
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct PosixMode {
     pub other_execute: bool,
     pub other_write: bool,
@@ -26,20 +25,20 @@ pub struct PosixMode {
     /// Compact protocol type: regular file, directory, symlink, character device,
     /// block device, FIFO, or socket, in that order starting at zero.
     /// These are not native UNIX file-type bits.
-    pub file_type: B4,
-    #[skip]
-    __: B16,
+    #[bits(4)]
+    pub file_type: u8,
+    __: u16,
 }
 
 impl PosixMode {
     /// Construct a protocol mode. Permission bits use UNIX octal notation, such as `0o644`.
     pub fn from_mode(mode: u32) -> Self {
-        Self::from_bytes(mode.to_le_bytes())
+        Self::from_bits(mode)
     }
 
     /// Return the protocol mode, whose permission bits use UNIX octal notation.
     pub fn mode(self) -> u32 {
-        u32::from_le_bytes(self.into_bytes())
+        self.into_bits()
     }
 }
 
@@ -137,7 +136,7 @@ mod tests {
     #[test]
     fn compact_file_type() {
         let mode = PosixMode::from_mode(0o755).with_file_type(1);
-        assert_eq!(mode.into_bytes(), [0xed, 0x11, 0, 0]);
+        assert_eq!(mode.into_bits().to_le_bytes(), [0xed, 0x11, 0, 0]);
         assert_eq!(PosixMode::from_mode(0x61a0).file_type(), 6);
     }
 }

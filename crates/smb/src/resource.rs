@@ -224,7 +224,7 @@ impl Resource {
                     log::debug!(
                         "No maximal access context found for file '{name}', using default (full access)."
                     );
-                    FileAccessMask::from_bytes(u32::MAX.to_be_bytes())
+                    FileAccessMask::from_bits(u32::MAX)
                 }
             );
 

@@ -174,21 +174,19 @@ pub struct DceRpcVersion {
     pub minor: u8,
 }
 
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u8)]
 
 pub struct DceRpcCoPktFlags {
     pub first_frag: bool,
     pub last_frag: bool,
     /// Cancel was pending at sender
     pub pending_cancel: bool,
-    #[skip]
     __: bool, // reserved
     /// supports concurrent multiplexing of a single connection.
     pub conc_mpx: bool,
     /// only meaningful on `fault' packet;
     /// if true, guaranteed call did not execute.
     pub did_not_execute: bool,
-    #[skip]
     __: bool, // implementations may ignore the `maybe` flag (MS-RPCE)
     /// if true, a non-nil object UUID was specified in the handle,
     /// and is present in the optional object field.

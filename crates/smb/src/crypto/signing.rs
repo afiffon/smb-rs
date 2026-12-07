@@ -147,7 +147,6 @@ mod gmac_signer {
         aead::{AeadInOut, KeyInit},
     };
     use binrw::prelude::*;
-    use modular_bitfield::prelude::*;
 
     use super::*;
 
@@ -160,22 +159,6 @@ mod gmac_signer {
         // no online mode implemented un RustCrypto,
         // so we'll buffer the input until finalized().
         buffer: Vec<u8>,
-    }
-
-    #[allow(dead_code)]
-    mod gmac_nonce {
-        use super::*;
-        #[bitfield]
-        pub struct NonceSuffixFlags {
-            #[skip(getters)]
-            pub msg_id: B64,
-            #[skip(getters)]
-            pub is_server: bool,
-            #[skip(getters)]
-            pub is_cancel: bool,
-            #[skip]
-            __: B30,
-        }
     }
 
     impl Gmac128Signer {
@@ -191,11 +174,13 @@ mod gmac_signer {
         fn make_nonce(header: &Header) -> Gmac128Nonce {
             debug_assert!(header.message_id > 0 && header.message_id != u64::MAX);
 
-            gmac_nonce::NonceSuffixFlags::new()
-                .with_msg_id(header.message_id)
-                .with_is_cancel(header.command == Command::Cancel)
-                .with_is_server(header.flags.server_to_redir())
-                .into_bytes()
+            // The nonce is the little-endian message ID followed by a 32-bit
+            // flags word with the server and cancel flags in its low two bits.
+            let mut nonce = [0; 12];
+            nonce[..8].copy_from_slice(&header.message_id.to_le_bytes());
+            nonce[8] = u8::from(header.flags.server_to_redir())
+                | (u8::from(header.command == Command::Cancel) << 1);
+            nonce
         }
     }
 
@@ -236,5 +221,34 @@ mod gmac_signer {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("Gmac128Signer").finish()
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn gmac_nonce_wire_layout() {
+        let mut header = Header {
+            credit_charge: 0,
+            status: 0,
+            command: Command::Cancel,
+            credit_request: 0,
+            flags: HeaderFlags::new(),
+            next_command: 0,
+            message_id: 0x0807_0605_0403_0201,
+            tree_id: None,
+            async_id: None,
+            session_id: 0,
+            signature: 0,
+        };
+
+        assert_eq!(
+            Gmac128Signer::make_nonce(&header),
+            [1, 2, 3, 4, 5, 6, 7, 8, 2, 0, 0, 0]
+        );
+        header.command = Command::Echo;
+        header.flags.set_server_to_redir(true);
+        assert_eq!(
+            Gmac128Signer::make_nonce(&header),
+            [1, 2, 3, 4, 5, 6, 7, 8, 1, 0, 0, 0]
+        );
     }
 }

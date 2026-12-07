@@ -8,7 +8,6 @@ use smb_msg_derive::*;
 use std::io::SeekFrom;
 
 use binrw::prelude::*;
-use modular_bitfield::prelude::*;
 
 use smb_dtyp::binrw_util::prelude::*;
 use smb_fscc::*;
@@ -69,7 +68,7 @@ pub struct QueryDirectoryRequest {
 /// to restart the scan from the beginning or return only a single entry.
 ///
 /// Reference: MS-SMB2 section 2.2.33
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u8)]
 pub struct QueryDirectoryFlags {
     /// The server is requested to restart the enumeration from the beginning.
     pub restart_scans: bool,
@@ -79,8 +78,8 @@ pub struct QueryDirectoryFlags {
     pub index_specified: bool,
     /// The server is requested to restart the enumeration from the beginning, and the search pattern is to be changed.
     pub reopen: bool,
-    #[skip]
-    __: B4,
+    #[bits(4)]
+    __: u8,
 }
 
 /// SMB2 QUERY_DIRECTORY Response packet containing directory enumeration results.

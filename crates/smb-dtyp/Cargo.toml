@@ -12,7 +12,7 @@ categories.workspace = true
 
 [dependencies]
 binrw = { workspace = true }
-modular-bitfield = { workspace = true }
+bitfield-struct = { workspace = true }
 time = { workspace = true }
 pastey = { workspace = true }
 rand = { workspace = true }

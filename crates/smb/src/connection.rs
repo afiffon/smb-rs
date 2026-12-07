@@ -315,9 +315,7 @@ impl Connection {
             &mut negotiation,
             &self.config,
         )?;
-        if ((!u32::from_le_bytes(dialect_impl.get_negotiate_caps_mask().into_bytes()))
-            & u32::from_le_bytes(negotiation.caps.into_bytes()))
-            != 0
+        if (!dialect_impl.get_negotiate_caps_mask().into_bits() & negotiation.caps.into_bits()) != 0
         {
             return Err(Error::NegotiationError(
                 "Server capabilities are invalid for the selected dialect.".into(),

@@ -6,7 +6,6 @@ use smb_dtyp::make_guid;
 use crate::ndr64::*;
 use binrw::prelude::*;
 use maybe_async::maybe_async;
-use modular_bitfield::prelude::*;
 /// [SHARE_ENUM_STRUCT](<https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-srvs/79ee052e-e16b-4ec5-b4b7-e99777c26eca>)
 #[binrw::binrw]
 #[derive(Debug, PartialEq, Eq)]
@@ -106,9 +105,11 @@ pub struct ShareInfo0 {
 impl ShareInfo for ShareInfo0 {}
 impl ShareInfo for ShareInfo1 {}
 
-#[derive(BitfieldSpecifier, Debug, Clone, Copy, PartialEq, Eq)]
-#[bits = 2]
+#[bitfield_struct::bitenum]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareKind {
+    #[fallback]
     Disk = 0,
     PrintQ = 1,
     Device = 2,
@@ -118,16 +119,17 @@ pub enum ShareKind {
 /// Share types
 ///
 /// [MS-SRVS](<https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-srvs/6069f8c0-c93f-43a0-a5b4-7ed447eb4b84>)
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct ShareType {
+    #[bits(2)]
     pub kind: ShareKind,
-    #[skip]
-    __: B23,
+    #[bits(23)]
+    __: u32,
     pub cluster_fs: bool,
     pub cluster_sofs: bool,
     pub cluster_dfs: bool,
-    #[skip]
-    __: B2,
+    #[bits(2)]
+    __: u8,
     pub temporary: bool,
     pub special: bool,
 }

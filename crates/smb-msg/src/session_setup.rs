@@ -1,7 +1,6 @@
 //! Session setup messages
 
 use binrw::prelude::*;
-use modular_bitfield::prelude::*;
 
 use smb_dtyp::binrw_util::prelude::*;
 use smb_msg_derive::*;
@@ -37,36 +36,36 @@ pub struct SessionSetupRequest {
 /// Security mode field specifying whether SMB signing is enabled or required at the client.
 ///
 /// MS-SMB2 2.2.5
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u8)]
 pub struct SessionSecurityMode {
     /// Security signatures are enabled on the client (ignored by server)
     pub signing_enabled: bool,
     /// Security signatures are required by the client
     pub signing_required: bool,
-    #[skip]
-    __: B6,
+    #[bits(6)]
+    __: u8,
 }
 
 /// Flags field for SESSION_SETUP request (SMB 3.x dialect family only).
 ///
 /// MS-SMB2 2.2.5
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u8)]
 pub struct SetupRequestFlags {
     /// Request is to bind an existing session to a new connection
     pub binding: bool,
-    #[skip]
-    __: B7,
+    #[bits(7)]
+    __: u8,
 }
 
 /// Protocol capabilities for the client.
 ///
 /// MS-SMB2 2.2.5
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct NegotiateCapabilities {
     /// Client supports the Distributed File System (DFS)
     pub dfs: bool,
-    #[skip]
-    __: B31,
+    #[bits(31)]
+    __: u32,
 }
 
 impl SessionSetupRequest {
@@ -108,7 +107,7 @@ pub struct SessionSetupResponse {
 /// Flags indicating additional information about the session.
 ///
 /// MS-SMB2 2.2.6
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u16)]
 pub struct SessionFlags {
     /// Client has been authenticated as a guest user
     pub is_guest: bool,
@@ -116,8 +115,8 @@ pub struct SessionFlags {
     pub is_null_session: bool,
     /// Server requires encryption of messages on this session (SMB 3.x only)
     pub encrypt_data: bool,
-    #[skip]
-    __: B13,
+    #[bits(13)]
+    __: u16,
 }
 
 impl SessionFlags {

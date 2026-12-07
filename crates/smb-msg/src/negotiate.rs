@@ -2,7 +2,6 @@
 
 use binrw::io::{SeekFrom, TakeSeekExt};
 use binrw::prelude::*;
-use modular_bitfield::prelude::*;
 
 use smb_dtyp::{binrw_util::prelude::*, guid::Guid};
 use smb_msg_derive::*;
@@ -48,14 +47,14 @@ pub struct NegotiateRequest {
 /// See [NegotiateSecurityMode].
 ///
 /// Reference: MS-SMB2 2.2.3
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u16)]
 pub struct NegotiateSecurityMode {
     /// Signing is enabled.
     pub signing_enabled: bool,
     /// Signing is required.
     pub signing_required: bool,
-    #[skip]
-    __: B14,
+    #[bits(14)]
+    __: u16,
 }
 
 /// Global capabilities flags for SMB2/SMB3.
@@ -63,7 +62,7 @@ pub struct NegotiateSecurityMode {
 /// Indicates various protocol capabilities supported by the client or server.
 ///
 /// Reference: MS-SMB2 2.2.3
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct GlobalCapabilities {
     /// DFS support.
     pub dfs: bool,
@@ -83,8 +82,8 @@ pub struct GlobalCapabilities {
     /// Change notifications support.
     pub notifications: bool,
 
-    #[skip]
-    __: B24,
+    #[bits(24)]
+    __: u32,
 }
 
 /// SMB2 NEGOTIATE Response.
@@ -489,12 +488,12 @@ impl std::fmt::Display for CompressionAlgorithm {
 /// See [CompressionCapabilities].
 ///
 /// Reference: MS-SMB2 2.2.3.1.3
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct CompressionCapsFlags {
     /// Chained compression support.
     pub chained: bool,
-    #[skip]
-    __: B31,
+    #[bits(31)]
+    __: u32,
 }
 
 /// Netname negotiate context.
@@ -514,12 +513,12 @@ pub struct NetnameNegotiateContextId {
 /// Specifies whether QUIC transport is supported.
 ///
 /// Reference: MS-SMB2 2.2.3.1.5
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct TransportCapabilities {
     /// QUIC transport support.
     pub accept_transport_layer_security: bool,
-    #[skip]
-    __: B31,
+    #[bits(31)]
+    __: u32,
 }
 
 /// (Context) RDMA transform capabilities.

@@ -1,6 +1,5 @@
 //! Access masks definitions.
 
-use modular_bitfield::prelude::*;
 use smb_dtyp::access_mask;
 
 access_mask! {
@@ -32,8 +31,8 @@ pub struct FileAccessMask {
 
     /// The right to change the attributes of the file.
     file_write_attributes: bool,
-    #[skip]
-    __: B7,
+    #[bits(7)]
+    __: u8,
 }}
 
 access_mask! {
@@ -64,21 +63,21 @@ access_mask! {
 
         /// The right to change the attributes of the directory.
         write_attributes: bool,
-        #[skip]
-        __: B7,
+        #[bits(7)]
+        __: u8,
     }
 }
 
 impl From<FileAccessMask> for DirAccessMask {
     fn from(mask: FileAccessMask) -> Self {
         // The bits are the same, just the names are different.
-        Self::from_bytes(mask.into_bytes())
+        Self::from_bits(mask.into_bits())
     }
 }
 
 impl From<DirAccessMask> for FileAccessMask {
     fn from(val: DirAccessMask) -> Self {
         // The bits are the same, just the names are different.
-        FileAccessMask::from_bytes(val.into_bytes())
+        FileAccessMask::from_bits(val.into_bits())
     }
 }

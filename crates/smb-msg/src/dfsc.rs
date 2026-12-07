@@ -5,7 +5,6 @@
 #[cfg(feature = "server")]
 use binrw::io::TakeSeekExt;
 use binrw::{NullWideString, prelude::*};
-use modular_bitfield::prelude::*;
 use smb_dtyp::binrw_util::prelude::*;
 use smb_msg_derive::smb_request_binrw;
 
@@ -45,12 +44,12 @@ pub struct ReqGetDfsReferralEx {
     pub request_data: DfsRequestData,
 }
 
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u16)]
 pub struct DfsRequestFlags {
     /// SiteName present: The SiteName bit MUST be set to 1 if the packet contains the site name of the client.
     pub site_name: bool,
-    #[skip]
-    __: B15,
+    #[bits(15)]
+    __: u16,
 }
 
 /// RequestData is part of the REQ_GET_DFS_REFERRAL_EX message (section 2.2.3).
@@ -106,7 +105,7 @@ impl BinWrite for RespGetDfsReferral {
     }
 }
 
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct ReferralHeaderFlags {
     /// Whether all of the targets in the referral entries returned are DFS root targets capable of handling DFS referral requests.
     pub referral_servers: bool,
@@ -114,8 +113,8 @@ pub struct ReferralHeaderFlags {
     pub storage_servers: bool,
     /// Whether DFS client target failback is enabled for all targets in this referral response. This value used only in version 4.
     pub target_failbacl: bool,
-    #[skip]
-    __: B29,
+    #[bits(29)]
+    __: u32,
 }
 
 #[binrw::binrw]
@@ -261,13 +260,12 @@ impl ReferralEntryValueV3 {
     pub const COMMON_PART_SIZE: usize = std::mem::size_of::<u16>() * 2 + std::mem::size_of::<u32>();
 }
 
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u16)]
 pub struct ReferralEntryFlags {
-    #[skip]
     __: bool,
     pub name_list_referral: bool,
-    #[skip]
-    __: B14,
+    #[bits(14)]
+    __: u16,
 }
 
 #[binrw::binrw]
@@ -373,7 +371,7 @@ pub struct ReferralEntryValueV4 {
     /// Type of server hosting the target
     pub server_type: DfsServerType,
     // The ONLY valid flag is TargetSetBoundary.
-    #[br(assert((referral_entry_flags & !u16::from_le_bytes(ReferralEntryFlagsV4::new().with_target_set_boundary(true).into_bytes())) == 0))]
+    #[br(assert((referral_entry_flags & !ReferralEntryFlagsV4::new().with_target_set_boundary(true).into_bits()) == 0))]
     pub referral_entry_flags: u16,
     /// The time-out value, in seconds, of the DFS root or DFS link.
     pub time_to_live: u32,
@@ -382,14 +380,14 @@ pub struct ReferralEntryValueV4 {
 }
 
 /// Internal.
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u16)]
 struct ReferralEntryFlagsV4 {
-    #[skip]
-    __: B2,
-    #[skip(getters)]
+    #[bits(2)]
+    __: u8,
+    #[bits(access = WO)]
     target_set_boundary: bool,
-    #[skip]
-    __: B13,
+    #[bits(13)]
+    __: u16,
 }
 
 #[cfg(test)]
@@ -413,11 +411,7 @@ mod tests {
                 ReferralEntry {
                     value: ReferralEntryValue::V4(ReferralEntryValueV4 {
                         server_type: DfsServerType::NonRoot,
-                        referral_entry_flags: u16::from_le_bytes(
-                            ReferralEntryFlagsV4::new()
-                                .with_target_set_boundary(true)
-                                .into_bytes()
-                        ),
+                        referral_entry_flags: ReferralEntryFlagsV4::new().with_target_set_boundary(true).into_bits(),
                         time_to_live: 1800,
                         refs: EntryV3V4DfsPaths {
                             dfs_path: r"\ADC.aviv.local\dfs\Docs".into(),

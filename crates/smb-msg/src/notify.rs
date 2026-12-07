@@ -6,7 +6,6 @@ use std::io::SeekFrom;
 #[cfg(feature = "client")]
 use binrw::io::TakeSeekExt;
 use binrw::prelude::*;
-use modular_bitfield::prelude::*;
 use smb_msg_derive::*;
 
 use super::FileId;
@@ -34,13 +33,13 @@ pub struct ChangeNotifyRequest {
 /// Flags for SMB2 CHANGE_NOTIFY Request indicating how the operation must be processed.
 ///
 /// Reference: MS-SMB2 2.2.35
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u16)]
 pub struct NotifyFlags {
     /// The request must monitor changes on any file or directory contained
     /// beneath the directory specified by FileId.
     pub watch_tree: bool,
-    #[skip]
-    __: B15,
+    #[bits(15)]
+    __: u16,
 }
 
 /// Completion filter specifying the types of changes to monitor.
@@ -48,7 +47,7 @@ pub struct NotifyFlags {
 /// the client is notified and the CHANGE_NOTIFY operation is completed.
 ///
 /// Reference: MS-SMB2 2.2.35
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct NotifyFilter {
     /// Client is notified if a file name changes.
     pub file_name: bool,
@@ -77,8 +76,8 @@ pub struct NotifyFilter {
     /// Client is notified if a named stream is modified.
     pub stream_write: bool,
 
-    #[skip]
-    __: B20,
+    #[bits(20)]
+    __: u32,
 }
 
 impl NotifyFilter {

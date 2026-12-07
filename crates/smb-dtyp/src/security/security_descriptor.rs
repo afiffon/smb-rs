@@ -61,7 +61,7 @@ pub struct SecurityDescriptor {
     pub dacl: Option<ACL>,
 }
 
-#[smb_dtyp_derive::mbitfield]
+#[smb_dtyp_derive::mbitfield(u16)]
 pub struct SecurityDescriptorControl {
     pub owner_defaulted: bool,
     pub group_defaulted: bool,

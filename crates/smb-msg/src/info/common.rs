@@ -3,7 +3,6 @@
 //! Common data structures for query/set info messages.
 
 use binrw::prelude::*;
-use modular_bitfield::prelude::*;
 
 #[smb_message_binrw]
 #[derive(Copy, Clone)]
@@ -15,7 +14,7 @@ pub enum InfoType {
     Quota = 0x4,
 }
 
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct AdditionalInfo {
     pub owner_security_information: bool,
     pub group_security_information: bool,
@@ -26,11 +25,11 @@ pub struct AdditionalInfo {
     pub attribute_security_information: bool,
     pub scope_security_information: bool,
 
-    #[skip]
-    __: B9,
+    #[bits(9)]
+    __: u16,
     pub backup_security_information: bool,
-    #[skip]
-    __: B15,
+    #[bits(15)]
+    __: u16,
 }
 
 /// Internal helper macro to easily generate fields & methods for [QueryInfoData](super::query::QueryInfoData).
