@@ -46,16 +46,12 @@ async fn _test_basic_integration(
     Ok(_do_minimal_connection_test(Some(conn_config), None).await?)
 }
 
-#[test_log::test(maybe_async::test(
-    not(feature = "async"),
-    async(feature = "async", tokio::test(flavor = "multi_thread"))
-))]
-#[serial]
-async fn test_basic_guest() -> smb::Result<()> {
+#[maybe_async::maybe_async]
+async fn do_test_basic_guest(user: &'static str, password: &'static str) -> smb::Result<()> {
     with_temp_env!(
         [
-            (TestEnv::USER, Some(TestEnv::GUEST_USER.to_string())),
-            (TestEnv::PASSWORD, Some(TestEnv::GUEST_PASSWORD.to_string())),
+            (TestEnv::USER, Some(user.to_string())),
+            (TestEnv::PASSWORD, Some(password.to_string())),
         ],
         _do_minimal_connection_test(
             ConnectionConfig {
@@ -66,6 +62,28 @@ async fn test_basic_guest() -> smb::Result<()> {
             Some(TestConstants::PUBLIC_GUEST_SHARE)
         )
     )
+}
+
+#[test_log::test(maybe_async::test(
+    not(feature = "async"),
+    async(feature = "async", tokio::test(flavor = "multi_thread"))
+))]
+#[serial]
+async fn test_basic_guest() -> smb::Result<()> {
+    do_test_basic_guest(TestEnv::GUEST_USER, TestEnv::GUEST_PASSWORD).await
+}
+
+/// A share with `guest ok = yes` also accepts users the server does not know,
+/// by mapping them to the guest account. The session is still a guest session,
+/// but the server may answer the final session setup with STATUS_SUCCESS before
+/// the NTLM exchange completes.
+#[test_log::test(maybe_async::test(
+    not(feature = "async"),
+    async(feature = "async", tokio::test(flavor = "multi_thread"))
+))]
+#[serial]
+async fn test_basic_guest_unknown_user() -> smb::Result<()> {
+    do_test_basic_guest(TestEnv::UNKNOWN_USER, TestEnv::GUEST_PASSWORD).await
 }
 
 #[test_log::test(maybe_async::test(
