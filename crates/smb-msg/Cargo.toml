@@ -25,7 +25,7 @@ smb-fscc = { workspace = true }
 smb-msg-derive = { workspace = true }
 
 binrw = { workspace = true }
-modular-bitfield = { workspace = true }
+bitfield-struct = { workspace = true }
 time = { workspace = true }
 pastey = { workspace = true }
 hex-literal = { workspace = true }

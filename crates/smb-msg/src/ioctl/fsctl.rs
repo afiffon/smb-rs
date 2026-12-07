@@ -4,7 +4,6 @@
 #[cfg(feature = "client")]
 use binrw::io::TakeSeekExt;
 use binrw::{NullWideString, prelude::*};
-use modular_bitfield::prelude::*;
 use smb_dtyp::binrw_util::prelude::*;
 use smb_msg_derive::{smb_message_binrw, smb_request_binrw, smb_response_binrw};
 
@@ -393,14 +392,14 @@ pub struct NetworkInterfaceInfo {
 /// Used in the NetworkInterfaceInfo structure to specify interface capabilities.
 ///
 /// Reference: MS-SMB2 2.2.32.5
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct NetworkInterfaceCapability {
     /// When set, specifies that the interface is RSS (Receive Side Scaling) capable.
     pub rss: bool,
     /// When set, specifies that the interface is RDMA (Remote Direct Memory Access) capable.
     pub rdma: bool,
-    #[skip]
-    __: B30,
+    #[bits(30)]
+    __: u32,
 }
 
 #[smb_response_binrw]

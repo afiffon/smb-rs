@@ -6,7 +6,6 @@ use smb_dtyp::make_guid;
 use crate::ndr64::*;
 use binrw::prelude::*;
 use maybe_async::maybe_async;
-use modular_bitfield::prelude::*;
 /// [SHARE_ENUM_STRUCT](<https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-srvs/79ee052e-e16b-4ec5-b4b7-e99777c26eca>)
 #[binrw::binrw]
 #[derive(Debug, PartialEq, Eq)]
@@ -106,8 +105,8 @@ pub struct ShareInfo0 {
 impl ShareInfo for ShareInfo0 {}
 impl ShareInfo for ShareInfo1 {}
 
-#[derive(BitfieldSpecifier, Debug, Clone, Copy, PartialEq, Eq)]
-#[bits = 2]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareKind {
     Disk = 0,
     PrintQ = 1,
@@ -115,19 +114,31 @@ pub enum ShareKind {
     IPC = 3,
 }
 
+impl ShareKind {
+    const fn from_bits(bits: u8) -> Self {
+        // The field is two bits wide, and every bit pattern has a share kind.
+        [Self::Disk, Self::PrintQ, Self::Device, Self::IPC][bits as usize]
+    }
+
+    const fn into_bits(self) -> u8 {
+        self as u8
+    }
+}
+
 /// Share types
 ///
 /// [MS-SRVS](<https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-srvs/6069f8c0-c93f-43a0-a5b4-7ed447eb4b84>)
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct ShareType {
+    #[bits(2)]
     pub kind: ShareKind,
-    #[skip]
-    __: B23,
+    #[bits(23)]
+    __: u32,
     pub cluster_fs: bool,
     pub cluster_sofs: bool,
     pub cluster_dfs: bool,
-    #[skip]
-    __: B2,
+    #[bits(2)]
+    __: u8,
     pub temporary: bool,
     pub special: bool,
 }
@@ -239,6 +250,19 @@ mod test {
     use smb_tests::*;
 
     use super::*;
+
+    #[test]
+    fn share_kind_uses_all_two_bit_values() {
+        for (kind, bits) in [
+            (ShareKind::Disk, 0),
+            (ShareKind::PrintQ, 1),
+            (ShareKind::Device, 2),
+            (ShareKind::IPC, 3),
+        ] {
+            assert_eq!(ShareType::new().with_kind(kind).into_bits(), bits);
+            assert_eq!(ShareType::from_bits(bits).kind(), kind);
+        }
+    }
 
     test_binrw_read! {
         struct NetrShareEnumOut {

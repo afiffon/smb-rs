@@ -241,6 +241,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitfield-struct"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ca6739863c590881f038d033a146c51ddae239186a4327014839fd864f44ed5"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1586,27 +1597,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "modular-bitfield"
-version = "0.11.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a53d79ba8304ac1c4f9eb3b9d281f21f7be9d4626f72ce7df4ad8fbde4f38a74"
-dependencies = [
- "modular-bitfield-impl",
- "static_assertions",
-]
-
-[[package]]
-name = "modular-bitfield-impl"
-version = "0.11.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a7d5f7076603ebc68de2dc6a650ec331a062a13abaa346975be747bbfa4b789"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
 name = "nix"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2743,6 +2733,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "binrw",
+ "bitfield-struct",
  "byteorder",
  "ccm",
  "cmac",
@@ -2756,7 +2747,6 @@ dependencies = [
  "log",
  "lz4_flex",
  "maybe-async",
- "modular-bitfield",
  "pastey",
  "rand 0.8.8",
  "reqwest",
@@ -2799,7 +2789,7 @@ name = "smb-dtyp"
 version = "0.13.0"
 dependencies = [
  "binrw",
- "modular-bitfield",
+ "bitfield-struct",
  "pastey",
  "rand 0.8.8",
  "smb-dtyp-derive",
@@ -2821,8 +2811,8 @@ name = "smb-fscc"
 version = "0.13.0"
 dependencies = [
  "binrw",
+ "bitfield-struct",
  "const_format",
- "modular-bitfield",
  "pastey",
  "smb-dtyp",
  "smb-tests",
@@ -2835,9 +2825,9 @@ name = "smb-msg"
 version = "0.13.0"
 dependencies = [
  "binrw",
+ "bitfield-struct",
  "const_format",
  "hex-literal",
- "modular-bitfield",
  "pastey",
  "smb-dtyp",
  "smb-fscc",
@@ -2861,8 +2851,8 @@ name = "smb-rpc"
 version = "0.13.0"
 dependencies = [
  "binrw",
+ "bitfield-struct",
  "maybe-async",
- "modular-bitfield",
  "pastey",
  "smb-dtyp",
  "smb-tests",
@@ -2883,11 +2873,11 @@ name = "smb-transport"
 version = "0.13.0"
 dependencies = [
  "binrw",
+ "bitfield-struct",
  "futures-core",
  "futures-util",
  "log",
  "maybe-async",
- "modular-bitfield",
  "quinn",
  "rcgen",
  "rustls",
@@ -2981,12 +2971,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
-name = "static_assertions"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
 name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2997,17 +2981,6 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
-
-[[package]]
-name = "syn"
-version = "1.0.109"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b64191b275b66ffe2469e8af2c1cfe3bafa67b529ead792a6d0160888b4237"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
-]
 
 [[package]]
 name = "syn"

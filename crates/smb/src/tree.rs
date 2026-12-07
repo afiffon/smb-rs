@@ -56,8 +56,8 @@ impl Tree {
         let content = response.message.content.to_treeconnect()?;
 
         // Make sure the share flags from the server are valid to the dialect.
-        if ((!u32::from_le_bytes(conn_info.dialect.get_tree_connect_caps_mask().into_bytes()))
-            & u32::from_le_bytes(content.capabilities.into_bytes()))
+        if (!conn_info.dialect.get_tree_connect_caps_mask().into_bits()
+            & content.capabilities.into_bits())
             != 0
         {
             return Err(Error::InvalidMessage(format!(
@@ -67,8 +67,7 @@ impl Tree {
         }
 
         // Same for share flags
-        if ((!u32::from_le_bytes(conn_info.dialect.get_share_flags_mask().into_bytes()))
-            & u32::from_le_bytes(content.share_flags.into_bytes()))
+        if (!conn_info.dialect.get_share_flags_mask().into_bits() & content.share_flags.into_bits())
             != 0
         {
             return Err(Error::InvalidMessage(format!(

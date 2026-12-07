@@ -3,7 +3,6 @@
 use std::io::SeekFrom;
 
 use binrw::prelude::*;
-use modular_bitfield::prelude::*;
 use smb_msg_derive::*;
 
 use super::FileId;
@@ -117,14 +116,14 @@ impl ReadResponse {
 /// Flags for read operations.
 ///
 /// Reference: MS-SMB2 2.2.19
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u8)]
 pub struct ReadFlags {
     /// Bypass cache and read directly from disk.
     pub read_unbuffered: bool,
     /// Request compressed data.
     pub read_compressed: bool,
-    #[skip]
-    __: B6,
+    #[bits(6)]
+    __: u8,
 }
 
 /// Communication channel types for SMB Direct.
@@ -219,14 +218,14 @@ pub struct WriteResponse {
 /// Flags for write operations.
 ///
 /// Reference: MS-SMB2 2.2.21
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct WriteFlags {
     /// Bypass cache and write directly to disk.
     pub write_unbuffered: bool,
     /// Ensure data is written to persistent storage before response.
     pub write_through: bool,
-    #[skip]
-    __: B30,
+    #[bits(30)]
+    __: u32,
 }
 
 #[cfg(test)]

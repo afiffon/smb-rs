@@ -2,7 +2,6 @@
 
 use super::FileId;
 use binrw::prelude::*;
-use modular_bitfield::prelude::*;
 use smb_msg_derive::*;
 
 /// SMB2 LOCK Request packet used to lock or unlock portions of a file.
@@ -30,12 +29,14 @@ pub struct LockRequest {
 /// In all other dialects, contains sequence number and index fields.
 ///
 /// Reference: MS-SMB2 2.2.26
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct LockSequence {
     /// 4-bit integer value containing the lock sequence number.
-    pub number: B4,
+    #[bits(4)]
+    pub number: u8,
     /// 28-bit integer value that must contain a value from 0 to 64, where 0 is reserved.
-    pub index: B28,
+    #[bits(28)]
+    pub index: u32,
 }
 
 /// SMB2_LOCK_ELEMENT structure used to indicate segments of files
@@ -58,7 +59,7 @@ pub struct LockElement {
 /// or any of shared/exclusive combined with fail_immediately.
 ///
 /// Reference: MS-SMB2 2.2.26.1
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct LockFlag {
     /// Range must be locked shared, allowing other opens to read or take shared locks.
     /// Other opens must not be allowed to write within the range.
@@ -70,8 +71,8 @@ pub struct LockFlag {
     /// Lock operation must fail immediately if it conflicts with an existing lock,
     /// instead of waiting for the range to become available.
     pub fail_immediately: bool,
-    #[skip]
-    __: B28,
+    #[bits(28)]
+    __: u32,
 }
 
 /// SMB2 LOCK Response packet sent by the server in response to an SMB2 LOCK Request.

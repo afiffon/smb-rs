@@ -7,7 +7,6 @@
 
 use crate::{FileFsPosixInformation, file_info_classes};
 use binrw::prelude::*;
-use modular_bitfield::prelude::*;
 use smb_dtyp::{Guid, binrw_util::prelude::*};
 
 file_info_classes! {
@@ -64,7 +63,7 @@ pub struct FileFsAttributeInformation {
 /// File system attributes.
 ///
 /// Used in [`FileFsAttributeInformation`]
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct FileSystemAttributes {
     /// The file system supports case-sensitive file names when looking up (searching for) file names in a directory.
     pub case_sensitive_search: bool,
@@ -84,8 +83,8 @@ pub struct FileSystemAttributes {
     pub supports_reparse_points: bool,
     /// The file system supports remote storage.
     pub supports_remote_storage: bool,
-    #[skip]
-    __: B6,
+    #[bits(6)]
+    __: u8,
     /// The specified volume is a compressed volume. This flag is incompatible with the `file_compression` flag.
     pub volume_is_compressed: bool,
     /// The file system supports object identifiers.
@@ -114,8 +113,8 @@ pub struct FileSystemAttributes {
     pub supports_block_refcounting: bool,
     /// The file system tracks whether each cluster of a file contains valid data (either from explicit file writes or automatic zeros) or invalid data (has not yet been written to or zeroed). File systems that use Sparse VDL do not store a valid data length and do not require that valid data be contiguous within a file.
     pub supports_sparse_vdl: bool,
-    #[skip]
-    __: B3,
+    #[bits(3)]
+    __: u8,
 }
 
 /// Query or Set quota and content indexing control information for a file system volume.
@@ -162,7 +161,7 @@ pub enum FsDeviceType {
 /// Characteristics of a file system volume.
 ///
 /// See [`FileFsDeviceInformation`]
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct FsDeviceCharacteristics {
     /// Indicates that the storage device supports removable media.
     /// Notice that this characteristic indicates removable media, not a removable device.
@@ -181,35 +180,34 @@ pub struct FsDeviceCharacteristics {
     pub device_is_mounted: bool,
     /// Indicates that the volume does not directly reside on storage media but resides on some other type of media (memory for example).
     pub virtual_volume: bool,
-    #[skip]
     __: bool,
 
     /// By default, volumes do not check the ACL associated with the volume, but instead use the ACLs associated with individual files on the volume.
     /// When this flag is set the volume ACL is also checked.
     pub secure_open: bool,
-    #[skip]
-    __: B3,
+    #[bits(3)]
+    __: u8,
 
     /// Indicates that the device object is part of a Terminal Services device stack. See [MS-RDPBCGR] for more information.
     pub ts: bool,
     /// Indicates that a web-based Distributed Authoring and Versioning (WebDAV) file system is mounted on the device. See [MS-WDVME] for more information.
     pub webda: bool,
-    #[skip]
-    __: B3,
+    #[bits(3)]
+    __: u8,
 
     /// The IO Manager normally performs a full security check for traverse access on every file open when the client is an appcontainer.
     /// Setting of this flag bypasses this enforced traverse access check if the client token already has traverse privileges.
     pub allow_appcontainer_traversal: bool,
     /// Indicates that the given device resides on a portable bus like USB or Firewire and that the entire device (not just the media) can be removed from the system.
     pub portable: bool,
-    #[skip]
-    __: B13,
+    #[bits(13)]
+    __: u16,
 }
 
 /// File system control flags.
 ///
 /// Used in [`FileFsControlInformation`]
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct FileSystemControlFlags {
     /// Quotas are tracked on the volume, but they are not enforced.
     /// Tracked quotas enable reporting on the file system space used by system users.
@@ -229,7 +227,6 @@ pub struct FileSystemControlFlags {
     pub quota_enforce: bool,
     /// Content indexing is disabled.
     pub content_indexing_disabled: bool,
-    #[skip]
     __: bool,
 
     /// An event log entry will be created when the user exceeds his or her assigned quota warning threshold.
@@ -248,8 +245,8 @@ pub struct FileSystemControlFlags {
     /// The file system is rebuilding the quota information for the volume.
     /// Note: This does not necessarily imply that FILE_VC_QUOTAS_INCOMPLETE is set. This flag will be ignored if a client attempts to set it.
     pub quotas_rebuilding: bool,
-    #[skip]
-    __: B22,
+    #[bits(22)]
+    __: u32,
 }
 
 /// Query sector size information for a file system volume.
@@ -311,7 +308,7 @@ pub struct FileFsSectorSizeInformation {
 }
 
 /// File system sector flags.
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct SectorSizeInfoFlags {
     /// When set, this flag indicates that the first physical sector of the device is aligned with the first logical sector.
     /// When not set, the first physical sector of the device is misaligned with the first logical sector.
@@ -322,8 +319,8 @@ pub struct SectorSizeInfoFlags {
     pub no_seek_penalty: bool,
     /// When set, the device supports TRIM operations, either T13 (ATA) TRIM or T10 (SCSI/SAS) UNMAP.
     pub trim_enabled: bool,
-    #[skip]
-    __: B28,
+    #[bits(28)]
+    __: u32,
 }
 
 /// Query sector size information for a file system volume.

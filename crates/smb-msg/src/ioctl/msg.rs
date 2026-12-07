@@ -5,7 +5,6 @@ use super::{
 #[cfg(feature = "server")]
 use binrw::io::TakeSeekExt;
 use binrw::prelude::*;
-use modular_bitfield::prelude::*;
 use smb_dtyp::binrw_util::prelude::*;
 use smb_msg_derive::*;
 
@@ -164,13 +163,13 @@ ioctl_req_data! {
 /// Flags field indicating how to process the IOCTL operation.
 ///
 /// MS-SMB2 2.2.31
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct IoctlRequestFlags {
     /// When true (0x00000001), indicates this is an FSCTL request.
     /// When false (0x00000000), indicates this is an IOCTL request.
     pub is_fsctl: bool,
-    #[skip]
-    __: B31,
+    #[bits(31)]
+    __: u32,
 }
 
 /// SMB2 IOCTL response packet containing results of an IOCTL request.

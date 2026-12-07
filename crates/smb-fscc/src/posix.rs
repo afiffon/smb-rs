@@ -1,7 +1,6 @@
 //! POSIX extensions to file, directory, and file system information.
 
 use binrw::prelude::*;
-use modular_bitfield::prelude::*;
 use smb_dtyp::{SID, binrw_util::prelude::*};
 
 use crate::FileAttributes;
@@ -9,7 +8,7 @@ use crate::FileAttributes;
 /// Permission and file-type bits used by the SMB3 POSIX extensions.
 ///
 /// Reference: POSIX-FSCC 2.1.1
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct PosixMode {
     pub other_execute: bool,
     pub other_write: bool,
@@ -26,20 +25,20 @@ pub struct PosixMode {
     /// Compact protocol type: regular file, directory, symlink, character device,
     /// block device, FIFO, or socket, in that order starting at zero.
     /// These are not native UNIX file-type bits.
-    pub file_type: B4,
-    #[skip]
-    __: B16,
+    #[bits(4)]
+    pub file_type: u8,
+    __: u16,
 }
 
 impl PosixMode {
     /// Construct a protocol mode. Permission bits use UNIX octal notation, such as `0o644`.
     pub fn from_mode(mode: u32) -> Self {
-        Self::from_bytes(mode.to_le_bytes())
+        Self::from_bits(mode)
     }
 
     /// Return the protocol mode, whose permission bits use UNIX octal notation.
     pub fn mode(self) -> u32 {
-        u32::from_le_bytes(self.into_bytes())
+        self.into_bits()
     }
 }
 
@@ -135,9 +134,33 @@ mod tests {
     }
 
     #[test]
-    fn compact_file_type() {
+    fn compact_file_type_preserves_permissions() {
+        for (permissions, file_type, expected_mode) in [
+            (0o644, 0, 0x01a4), // Regular file
+            (0o755, 1, 0x11ed), // Directory
+            (0o777, 2, 0x21ff), // Symlink
+            (0o600, 3, 0x3180), // Character device
+            (0o660, 4, 0x41b0), // Block device
+            (0o640, 5, 0x51a0), // FIFO
+            (0o640, 6, 0x61a0), // Socket
+        ] {
+            let mode = PosixMode::from_mode(permissions).with_file_type(file_type);
+            assert_eq!(mode.mode(), expected_mode);
+            assert_eq!(PosixMode::from_mode(expected_mode).file_type(), file_type);
+        }
+    }
+
+    #[test]
+    fn mode_is_little_endian_even_in_a_big_endian_stream() {
+        let wire = [0xed, 0x11, 0, 0];
         let mode = PosixMode::from_mode(0o755).with_file_type(1);
-        assert_eq!(mode.into_bytes(), [0xed, 0x11, 0, 0]);
-        assert_eq!(PosixMode::from_mode(0x61a0).file_type(), 6);
+
+        let mut output = binrw::io::Cursor::new([0; 4]);
+        mode.write_be(&mut output).unwrap();
+        assert_eq!(output.into_inner(), wire);
+        assert_eq!(
+            PosixMode::read_be(&mut binrw::io::Cursor::new(wire)).unwrap(),
+            mode
+        );
     }
 }

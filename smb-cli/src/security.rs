@@ -75,7 +75,7 @@ impl FromStr for DaclEntryArg {
 
         let mask_dword = u32::from_str_radix(components[2].trim_start_matches("0x"), 16)
             .map_err(|e| format!("Invalid mask: {} - requires a 32-bit hexadecimal value (for example: 101002ff)", e))?;
-        let mask = AccessMask::from_bytes(mask_dword.to_le_bytes());
+        let mask = AccessMask::from_bits(mask_dword);
 
         Ok(DaclEntryArg { allow, sid, mask })
     }
@@ -168,7 +168,7 @@ pub async fn set_security(
     // Query only the required information ot perform the update
     let to_set = AdditionalInfo::new().with_dacl_security_information(write_dacl);
 
-    if to_set.into_bytes().iter().all(|f| *f == 0u8) {
+    if to_set.into_bits() == 0 {
         log::debug!("No security information to set.");
         return Ok(());
     }

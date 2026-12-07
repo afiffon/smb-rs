@@ -147,7 +147,6 @@ mod gmac_signer {
         aead::{AeadInOut, KeyInit},
     };
     use binrw::prelude::*;
-    use modular_bitfield::prelude::*;
 
     use super::*;
 
@@ -164,17 +163,16 @@ mod gmac_signer {
 
     #[allow(dead_code)]
     mod gmac_nonce {
-        use super::*;
-        #[bitfield]
+        #[bitfield_struct::bitfield(u128)]
         pub struct NonceSuffixFlags {
-            #[skip(getters)]
-            pub msg_id: B64,
-            #[skip(getters)]
+            #[bits(access = WO)]
+            pub msg_id: u64,
+            #[bits(access = WO)]
             pub is_server: bool,
-            #[skip(getters)]
+            #[bits(access = WO)]
             pub is_cancel: bool,
-            #[skip]
-            __: B30,
+            #[bits(62)]
+            __: u64,
         }
     }
 
@@ -191,11 +189,14 @@ mod gmac_signer {
         fn make_nonce(header: &Header) -> Gmac128Nonce {
             debug_assert!(header.message_id > 0 && header.message_id != u64::MAX);
 
-            gmac_nonce::NonceSuffixFlags::new()
+            // Keep the low 12 bytes of the little-endian bitfield.
+            let [nonce @ .., _, _, _, _] = gmac_nonce::NonceSuffixFlags::new()
                 .with_msg_id(header.message_id)
                 .with_is_cancel(header.command == Command::Cancel)
                 .with_is_server(header.flags.server_to_redir())
-                .into_bytes()
+                .into_bits()
+                .to_le_bytes();
+            nonce
         }
     }
 

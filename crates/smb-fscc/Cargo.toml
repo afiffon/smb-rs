@@ -14,7 +14,7 @@ categories.workspace = true
 smb-dtyp = { workspace = true }
 
 binrw = { workspace = true }
-modular-bitfield = { workspace = true }
+bitfield-struct = { workspace = true }
 time = { workspace = true }
 pastey = { workspace = true }
 thiserror = { workspace = true }

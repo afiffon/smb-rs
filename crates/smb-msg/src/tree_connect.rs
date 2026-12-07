@@ -2,7 +2,6 @@
 
 use binrw::prelude::*;
 use binrw::{NullWideString, io::TakeSeekExt};
-use modular_bitfield::prelude::*;
 use smb_dtyp::{
     binrw_util::prelude::*,
     security::{ACL, ClaimSecurityAttributeRelativeV1, SID},
@@ -11,7 +10,7 @@ use smb_dtyp::{
 /// Flags for SMB2 TREE_CONNECT Request
 ///
 /// Reference: MS-SMB2 2.2.9
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u16)]
 pub struct TreeConnectRequestFlags {
     /// Client has previously connected to the specified cluster share using the SMB dialect of the connection
     pub cluster_reconnect: bool,
@@ -19,8 +18,8 @@ pub struct TreeConnectRequestFlags {
     pub redirect_to_owner: bool,
     /// Tree connect request extension is present, starting at the Buffer field
     pub extension_present: bool,
-    #[skip]
-    __: B13,
+    #[bits(13)]
+    __: u16,
 }
 
 /// SMB2 TREE_CONNECT Request
@@ -197,7 +196,7 @@ type SidArrayData = ArrayData<SidAttrData>;
 /// SE_GROUP attributes for SID
 ///
 /// Reference: MS-SMB2 2.2.9.2.1.2
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct SidAttrSeGroup {
     /// This SID is mandatory
     pub mandatory: bool,
@@ -213,10 +212,11 @@ pub struct SidAttrSeGroup {
     pub group_integrity: bool,
     /// This SID is integrity-enabled
     pub group_integrity_enabled: bool,
-    #[skip]
-    __: B21,
+    #[bits(21)]
+    __: u32,
     /// Identifies the logon session
-    pub group_logon_id: B4,
+    #[bits(4)]
+    pub group_logon_id: u8,
 }
 
 /// LUID_ATTR_DATA structure containing LUID and attributes
@@ -234,14 +234,14 @@ mod lsapr_luid_attributes {
     /// LSAPR_LUID_ATTRIBUTES structure
     ///
     /// Reference: MS-LSAD 2.2.5.4
-    #[smb_dtyp::mbitfield]
+    #[smb_dtyp::mbitfield(u32)]
     pub struct LsaprLuidAttributes {
         /// Default privilege that is enabled by default
         pub is_default: bool,
         /// Privilege is enabled
         pub is_enabled: bool,
-        #[skip]
-        __: B30,
+        #[bits(30)]
+        __: u32,
     }
 }
 
@@ -281,8 +281,8 @@ pub struct TreeConnectResponse {
 }
 
 /// Share caching mode for offline file access
-#[derive(BitfieldSpecifier, Debug, Clone, Copy)]
-#[bits = 4]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy)]
 pub enum ShareCacheMode {
     /// Manual caching - client can cache files explicitly selected by user
     Manual,
@@ -295,19 +295,37 @@ pub enum ShareCacheMode {
     All = 0xf,
 }
 
+impl TryFrom<u8> for ShareCacheMode {
+    type Error = crate::SmbMsgError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Manual),
+            1 => Ok(Self::Auto),
+            2 => Ok(Self::Vdo),
+            3 => Ok(Self::NoCache),
+            0xf => Ok(Self::All),
+            _ => Err(crate::SmbMsgError::InvalidData(format!(
+                "invalid share caching mode: {value:#x}"
+            ))),
+        }
+    }
+}
+
 /// Share flags indicating various share properties
 ///
 /// Reference: MS-SMB2 2.2.10
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
+#[brw(assert(self.caching_mode().is_ok(), "invalid share caching mode"))]
 pub struct ShareFlags {
     /// Share is present in a Distributed File System tree structure
     pub dfs: bool,
     /// Share is present in a DFS Root tree structure
     pub dfs_root: bool,
-    #[skip]
-    __: B2,
-    /// Offline caching behavior for this share
-    pub caching_mode: ShareCacheMode,
+    #[bits(2)]
+    __: u8,
+    #[bits(4)]
+    caching_mode_bits: u8,
 
     /// Share disallows exclusive file opens that deny reads to an open file
     pub restrict_exclusive_opens: bool,
@@ -326,27 +344,44 @@ pub struct ShareFlags {
     /// Server requires encryption of remote file access messages on this share
     pub encrypt_data: bool,
 
-    #[skip]
-    __: B2,
+    #[bits(2)]
+    __: u8,
     /// Share supports identity remoting via SMB2_REMOTED_IDENTITY_TREE_CONNECT context
     pub identity_remoting: bool,
-    #[skip]
-    __: B1,
+    #[bits(1)]
+    __: u8,
     /// Server supports compression of read/write messages on this share
     pub compress_data: bool,
     /// Server indicates preference to isolate communication on separate connections
     pub isolated_transport: bool,
-    #[skip]
-    __: B10,
+    #[bits(10)]
+    __: u16,
+}
+
+impl ShareFlags {
+    /// Returns the offline caching behavior or an error for an unrecognized mode.
+    pub fn caching_mode(&self) -> crate::Result<ShareCacheMode> {
+        self.caching_mode_bits().try_into()
+    }
+
+    /// Returns a copy with the specified offline caching behavior.
+    pub const fn with_caching_mode(self, mode: ShareCacheMode) -> Self {
+        self.with_caching_mode_bits(mode as u8)
+    }
+
+    /// Sets the offline caching behavior.
+    pub const fn set_caching_mode(&mut self, mode: ShareCacheMode) {
+        self.set_caching_mode_bits(mode as u8);
+    }
 }
 
 /// Tree capabilities indicating various share capabilities
 ///
 /// Reference: MS-SMB2 2.2.10
-#[smb_dtyp::mbitfield]
+#[smb_dtyp::mbitfield(u32)]
 pub struct TreeCapabilities {
-    #[skip]
-    __: B3,
+    #[bits(3)]
+    __: u8,
     /// Share is present in a DFS tree structure
     pub dfs: bool,
     /// Share is continuously available
@@ -360,8 +395,8 @@ pub struct TreeCapabilities {
 
     /// Share supports synchronous share level redirection
     pub redirect_to_owner: bool,
-    #[skip]
-    __: B23,
+    #[bits(23)]
+    __: u32,
 }
 
 /// Type of share being accessed
@@ -407,6 +442,39 @@ mod tests {
     use crate::*;
 
     use super::*;
+
+    #[test]
+    fn share_flags_reject_unrecognized_caching_modes() {
+        for invalid in 4..0xf {
+            let wire = [invalid << 4, 0, 0, 0];
+            let err = ShareFlags::read(&mut binrw::io::Cursor::new(wire)).unwrap_err();
+            assert!(matches!(err, binrw::Error::AssertFail { .. }));
+
+            let flags = ShareFlags::from_bits(u32::from_le_bytes(wire));
+            assert!(flags.caching_mode().is_err());
+            let err = flags
+                .write(&mut binrw::io::Cursor::new(Vec::new()))
+                .unwrap_err();
+            assert!(matches!(err, binrw::Error::AssertFail { .. }));
+        }
+    }
+
+    #[test]
+    fn share_flags_round_trip_known_caching_modes() {
+        use ShareCacheMode::*;
+
+        for mode in [Manual, Auto, Vdo, NoCache, All] {
+            let expected = [(mode as u8) << 4, 0, 0, 0];
+            let mut flags = ShareFlags::new();
+            flags.set_caching_mode(mode);
+            let mut output = binrw::io::Cursor::new([0; 4]);
+            flags.write(&mut output).unwrap();
+            assert_eq!(output.into_inner(), expected);
+
+            let flags = ShareFlags::read(&mut binrw::io::Cursor::new(expected)).unwrap();
+            assert_eq!(flags.caching_mode().unwrap() as u8, mode as u8);
+        }
+    }
 
     // TODO(test): Add tests with tree connect contexts.
     test_request! {
