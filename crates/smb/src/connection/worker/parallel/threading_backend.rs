@@ -51,6 +51,11 @@ impl ThreadingBackend {
                     log::error!("Disconnecting: {e}");
                     self.stopped
                         .store(true, std::sync::atomic::Ordering::SeqCst);
+                    // Wake an idle sender and interrupt writes already blocking on
+                    // the other half of the same connection.
+                    if let Err(e) = rtransport.shutdown() {
+                        log::debug!("Transport shutdown failed: {e}");
+                    }
                     let _ = self.worker.sender.send(None);
                     break;
                 }
