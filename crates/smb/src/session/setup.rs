@@ -28,7 +28,6 @@ where
     conn_info: &'a Arc<ConnectionInfo>,
 
     // A place to store the current setup channel, until it is set into the info.
-    channel: Option<ChannelInfo>,
     new_channel_id: u32,
 
     _phantom: std::marker::PhantomData<T>,
@@ -57,7 +56,6 @@ where
             authenticator,
             upstream,
             conn_info,
-            channel: None,
             new_channel_id,
             _phantom: std::marker::PhantomData,
         };
@@ -67,13 +65,12 @@ where
 
             let session = primary_session.session.clone();
 
-            let channel = primary_session
+            let mut channel = primary_session
                 .channel
                 .as_ref()
                 .expect("A properly initialized session is expected in session setup.")
                 .clone();
-            #[cfg(feature = "ksmbd-multichannel-compat")]
-            let channel = channel.with_binding(true);
+            channel.binding_signer = Some(channel.signer()?.clone());
 
             setup.set_session(session).await?;
             setup
@@ -328,23 +325,23 @@ where
 
     /// Initializes the channel that is resulted from the current session setup.
     /// - Calls `T::on_session_key_exchanged` before setting up the channel.
-    /// - Sets `self.channel` to the instantiated channel.
-    /// - Calls `T::on_channel_set_up` after setting up the channel.
+    /// - Installs the new channel in the shared session state.
     async fn make_channel(&mut self) -> crate::Result<()> {
         T::on_session_key_exchanged(self).await?;
         log::trace!("Session keys are set.");
 
-        let channel_info = ChannelInfo::new(
+        let mut channel_info = ChannelInfo::new(
             self.new_channel_id,
             &self.session_key()?,
             &self.preauth_hash_value(),
             self.conn_info,
         )?;
 
-        self.channel = Some(channel_info);
-
         let mut session_lock = self.session_state.as_ref().unwrap().write().await?;
-        session_lock.set_channel(self.channel.take().unwrap());
+        if let Some(binding_channel) = session_lock.channel.as_mut() {
+            channel_info.binding_signer = binding_channel.binding_signer.take();
+        }
+        session_lock.set_channel(channel_info);
 
         log::trace!("Channel for current setup has been initialized");
         Ok(())
@@ -385,13 +382,16 @@ pub(crate) trait SessionSetupProperties {
     where
         T: SessionSetupProperties;
 
-    fn _make_default_request(buffer: Vec<u8>, dfs: bool) -> OutgoingMessage {
+    fn _make_default_request(buffer: Vec<u8>, conn_info: &ConnectionInfo) -> OutgoingMessage {
+        let signing_required = conn_info.config.signing_mode == crate::SigningMode::Required;
         OutgoingMessage::new(
             SessionSetupRequest::new(
                 buffer,
-                SessionSecurityMode::new().with_signing_enabled(true),
+                SessionSecurityMode::new()
+                    .with_signing_enabled(!signing_required)
+                    .with_signing_required(signing_required),
                 SetupRequestFlags::new(),
-                NegotiateCapabilities::new().with_dfs(dfs),
+                NegotiateCapabilities::new().with_dfs(conn_info.negotiation.caps.dfs()),
             )
             .into(),
         )
@@ -405,8 +405,7 @@ pub(crate) trait SessionSetupProperties {
     where
         T: SessionSetupProperties,
     {
-        let has_dfs = _setup.conn_info().negotiation.caps.dfs();
-        Ok(Self::_make_default_request(buffer, has_dfs))
+        Ok(Self::_make_default_request(buffer, _setup.conn_info()))
     }
 
     async fn init_session<T>(
@@ -441,8 +440,7 @@ impl SessionSetupProperties for SmbSessionBind {
         T: SessionSetupProperties,
     {
         // TODO: what about DFS in previous session?
-        let has_dfs = _setup.conn_info().negotiation.caps.dfs();
-        let mut request = Self::_make_default_request(buffer, has_dfs);
+        let mut request = Self::_make_default_request(buffer, _setup.conn_info());
         request
             .message
             .content
@@ -479,10 +477,12 @@ impl SessionSetupProperties for SmbSessionBind {
         panic!("(Primary) Session should be provided in construction, rather than during setup!");
     }
 
-    async fn on_setup_success<T>(_setup: &mut SessionSetup<'_, T>) -> crate::Result<()>
+    async fn on_setup_success<T>(setup: &mut SessionSetup<'_, T>) -> crate::Result<()>
     where
         T: SessionSetupProperties,
     {
+        let mut state = setup.session_state.as_ref().unwrap().write().await?;
+        state.channel.as_mut().unwrap().binding_signer = None;
         Ok(())
     }
 }

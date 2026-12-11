@@ -18,6 +18,28 @@ pub enum EncryptionMode {
     Disabled,
 }
 
+/// Controls signing for ordinary SMB session traffic. Protocol operations that
+/// explicitly require signing still use it in every mode.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SigningMode {
+    /// Send ordinary requests unsigned and reject servers that require signing.
+    Disabled,
+    /// Allow unsigned traffic for any session if the server does not require signing.
+    AllowUnsigned,
+    /// Require signing for authenticated sessions, and allow unsigned guest or null
+    /// sessions if the server does not require signing.
+    AllowUnsignedGuestOrNull,
+    /// Require signing and reject guest or null sessions.
+    #[default]
+    Required,
+}
+
+impl SigningMode {
+    pub(crate) fn requires_signing_for_named_sessions(self) -> bool {
+        matches!(self, Self::Required | Self::AllowUnsignedGuestOrNull)
+    }
+}
+
 /// Controls POSIX extension negotiation. Individual opens still opt in through their arguments.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[cfg(feature = "posix")]
@@ -76,7 +98,10 @@ impl EncryptionMode {
 }
 
 /// Specifies the authentication methods (SSPs) to be used for the connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, getset::CopyGetters, getset::Setters, getset::WithSetters,
+)]
+#[getset(get_copy = "pub", set = "pub", set_with = "pub")]
 pub struct AuthMethodsConfig {
     /// Whether to try using NTLM authentication.
     /// This is enabled by default.
@@ -98,7 +123,10 @@ impl Default for AuthMethodsConfig {
 }
 
 /// Specifies the configuration for a connection.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(
+    Debug, Default, Clone, PartialEq, Eq, getset::Getters, getset::Setters, getset::WithSetters,
+)]
+#[getset(get = "pub", set = "pub", set_with = "pub")]
 pub struct ConnectionConfig {
     /// Specifies the server port to connect to.
     /// If unset, defaults to the default port for the selected transport protocol.
@@ -108,6 +136,7 @@ pub struct ConnectionConfig {
     /// If unset, defaults to [`ConnectionConfig::DEFAULT_TIMEOUT`].
     /// 0 means wait forever.
     /// Access the timeout using the [`ConnectionConfig::timeout()`] method.
+    #[getset(get = "pub with_prefix")]
     pub timeout: Option<Duration>,
 
     /// Specifies the minimum and maximum dialects to be used in the connection.
@@ -124,8 +153,8 @@ pub struct ConnectionConfig {
     /// See [EncryptionMode] for more information.
     pub encryption_mode: EncryptionMode,
 
-    /// Sets whether signing may be skipped for guest or anonymous access.
-    pub allow_unsigned_guest_access: bool,
+    /// Sets the signing policy for SMB sessions on this connection.
+    pub signing_mode: SigningMode,
 
     /// Whether to enable compression, if supported by the server and specified connection dialects.
     ///
@@ -174,6 +203,7 @@ pub struct ConnectionConfig {
     /// [`ResourceHandle::query_security_info`][crate::ResourceHandle::query_security_info], [`Directory::query_quota_info`][crate::Directory::query_quota_info],
     /// their respective `set_*_info` counterparts (such as [`ResourceHandle::set_info`][crate::ResourceHandle::set_info]),
     /// [`Directory::query`][crate::Directory::query] and [`Directory::watch`][crate::Directory::watch] operations.
+    #[getset(get = "pub with_prefix")]
     pub default_transaction_size: Option<u32>,
 }
 

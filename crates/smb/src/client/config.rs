@@ -3,7 +3,8 @@ use smb_dtyp::Guid;
 use crate::ConnectionConfig;
 
 /// Configuration for the SMB client.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, getset::Getters, getset::Setters, getset::WithSetters)]
+#[getset(get = "pub", set = "pub", set_with = "pub")]
 pub struct ClientConfig {
     /// Whether to enable DFS (Distributed File System) resolution for the client.
     /// This includes resolving DFS referrals and accessing DFS namespaces.

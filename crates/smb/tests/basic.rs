@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use common::{TestConstants, TestEnv, make_server_connection};
 use serial_test::serial;
-use smb::{Client, ClientConfig, UncPath};
+use smb::{Client, ClientConfig, SigningMode, UncPath};
 use smb::{ConnectionConfig, FileCreateArgs};
 use smb_fscc::FileDispositionInformation;
 use smb_msg::Status;
@@ -59,13 +59,33 @@ async fn test_basic_guest() -> smb::Result<()> {
         ],
         _do_minimal_connection_test(
             ConnectionConfig {
-                allow_unsigned_guest_access: true,
+                signing_mode: SigningMode::AllowUnsignedGuestOrNull,
                 ..Default::default()
             }
             .into(),
             Some(TestConstants::PUBLIC_GUEST_SHARE)
         )
     )
+}
+
+#[test_log::test(maybe_async::test(
+    not(feature = "async"),
+    async(feature = "async", tokio::test(flavor = "multi_thread"))
+))]
+#[serial]
+async fn test_basic_allow_unsigned_named_session() -> smb::Result<()> {
+    for dialect in [
+        smb::Dialect::Smb021,
+        smb::Dialect::Smb0302,
+        smb::Dialect::Smb0311,
+    ] {
+        let conn_config = ConnectionConfig::default()
+            .with_min_dialect(Some(dialect))
+            .with_max_dialect(Some(dialect))
+            .with_signing_mode(SigningMode::AllowUnsigned);
+        _do_minimal_connection_test(Some(conn_config), None).await?;
+    }
+    Ok(())
 }
 
 #[test_log::test(maybe_async::test(

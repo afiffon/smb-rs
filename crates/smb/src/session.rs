@@ -113,10 +113,26 @@ impl Session {
                     "Cannot bind session that is not ready.".to_string(),
                 ));
             }
-            if session.allow_unsigned()? {
+            if session.is_guest_or_null()? {
                 return Err(Error::InvalidState(
-                    "Cannot bind session that allows unsigned messages.".to_string(),
+                    "Cannot bind a guest or anonymous session.".into(),
                 ));
+            }
+            if !session.should_encrypt()? {
+                let channel_requires_signing = conn_info.negotiation.server_requires_signing
+                    || conn_info
+                        .config
+                        .signing_mode
+                        .requires_signing_for_named_sessions();
+                let session_requires_signing = session.signing_required()?;
+                if (channel_requires_signing && !session_requires_signing)
+                    || (conn_info.config.signing_mode == crate::SigningMode::Disabled
+                        && session_requires_signing)
+                {
+                    return Err(Error::InvalidState(
+                        "The connection signing policy is incompatible with the session.".into(),
+                    ));
+                }
             }
         }
 
@@ -160,7 +176,7 @@ impl Session {
             let session = setup_result.read().await?;
             let session = session.session.read().await?;
             log::debug!("Session setup complete.");
-            if session.allow_unsigned()? {
+            if session.is_guest_or_null()? {
                 log::debug!("Session is guest/anonymous.");
             }
         };

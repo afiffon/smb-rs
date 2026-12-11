@@ -355,6 +355,7 @@ mod tests {
             max_write_size: 0,
             auth_buffer: vec![],
             signing_algo: None,
+            server_requires_signing: false,
             encryption_cipher: None,
             compression: None,
             posix_version: PosixVersion::Unsupported,

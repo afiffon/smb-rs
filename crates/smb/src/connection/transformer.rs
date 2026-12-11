@@ -267,6 +267,7 @@ impl Transformer {
         let mut form = MessageForm::default();
 
         // 3. Decrpt
+        let mut encrypted_session_id = None;
         let (message, raw) = if let Response::Encrypted(encrypted_message) = message {
             let session_id = encrypted_message.header.session_id;
 
@@ -284,8 +285,10 @@ impl Transformer {
                     Ok(decryptor.clone())
                 })
                 .await?;
+            let decrypted = decryptor.decrypt_message(encrypted_message)?;
+            encrypted_session_id = Some(session_id);
             form.encrypted = true;
-            decryptor.decrypt_message(encrypted_message)?
+            decrypted
         } else {
             (message, data)
         };
@@ -317,6 +320,15 @@ impl Transformer {
         };
 
         let iovec = IoVec::from(raw);
+        if encrypted_session_id.is_some_and(|id| id != message.header.session_id) {
+            return Err(crate::Error::TranformFailed(TransformError {
+                outgoing: false,
+                phase: TransformPhase::EncryptDecrypt,
+                session_id: encrypted_session_id,
+                why: "Encrypted and decrypted session IDs differ.",
+                msg_id: Some(message.header.message_id),
+            }));
+        }
         // If fails, return TranformFailed, with message id.
         // this allows to notify the error to the task that was waiting for this message.
         match self
@@ -375,7 +387,17 @@ impl Transformer {
                         msg_id: Some(message.header.message_id),
                     }))?;
 
-                Ok(channel_info.signer()?.clone())
+                let signer = channel_info.signer()?;
+                let signer = if message.header.command == Command::SessionSetup
+                    && message.header.status != Status::Success as u32
+                {
+                    // A non-successful SMB 3.x SESSION_SETUP response is signed
+                    // with the session signing key, even after deriving a new channel key.
+                    channel_info.binding_signer.as_ref().unwrap_or(signer)
+                } else {
+                    signer
+                };
+                Ok(signer.clone())
             })
             .await?;
 

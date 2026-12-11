@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use smb::connection::MultiChannelConfig;
 use smb::transport::config::*;
 use smb::{
-    ClientConfig, ConnectionConfig,
+    ClientConfig, ConnectionConfig, SigningMode,
     connection::{AuthMethodsConfig, EncryptionMode},
 };
 use smb::{Dialect, Guid};
@@ -50,8 +50,7 @@ pub struct Cli {
     #[arg(short, long)]
     pub password: String,
 
-    /// Disables message signing.
-    /// This may should only be used when logging in with a guest user.
+    /// Allows unsigned guest or anonymous access.
     #[arg(long)]
     pub disable_message_signing: bool,
 
@@ -171,7 +170,11 @@ impl Cli {
                     ntlm: !self.no_ntlm,
                     kerberos: !self.no_kerberos,
                 },
-                allow_unsigned_guest_access: self.disable_message_signing,
+                signing_mode: if self.disable_message_signing {
+                    SigningMode::AllowUnsignedGuestOrNull
+                } else {
+                    SigningMode::Required
+                },
                 compression_enabled: self.compress,
                 multichannel: self.multichannel.into(),
                 ..Default::default()

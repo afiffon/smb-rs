@@ -1,4 +1,5 @@
 use super::*;
+use smb_msg::Command;
 
 pub(crate) type ChannelUpstream = HandlerReference<ConnectionMessageHandler>;
 
@@ -101,30 +102,49 @@ impl ChannelMessageHandler {
     /// An empty [`crate::Result`] if the message is valid, or an error if the message is invalid.
     #[maybe_async]
     async fn _verify_incoming(&self, incoming: &IncomingMessage) -> crate::Result<()> {
-        // allow unsigned messages only if the session is anonymous or guest.
-        // this is enforced against configuration when setting up the session.
-        let (unsigned_allowed, encryption_required) = {
-            let session = self.session_state.read().await?;
-            let session = session.session.read().await?;
-            let encryption_required = session.is_ready() && session.should_encrypt()?;
-            (session.allow_unsigned()?, encryption_required)
-        };
-
         self._verify_session_id(incoming)?;
-        // Make sure encryption is used when required.
-        if !incoming.form.encrypted && encryption_required {
+
+        let session = self.session_state.read().await?;
+        let session = session.session.read().await?;
+        if session.should_encrypt()? && !incoming.form.encrypted {
             return Err(Error::InvalidMessage(
-                "Message not encrypted, but encryption is required for the session!".to_string(),
-            ));
-        }
-        // and signed, unless allowed not to.
-        if !incoming.form.signed_or_encrypted() && !unsigned_allowed {
-            return Err(Error::InvalidMessage(
-                "Message not signed or encrypted, but signing is required for the session!"
-                    .to_string(),
+                "Message not encrypted, but encryption is required for the session!".into(),
             ));
         }
 
+        // STATUS_PENDING is exempt from signature verification (MS-SMB2 3.2.5.1.3).
+        let status = incoming.message.header.status;
+        if status != Status::Pending as u32 {
+            // SMB 3.x shares advertise their encryption requirements in this reply.
+            // Require integrity before the tree handler relies on those flags.
+            let protect_tree_connect = status == Status::Success as u32
+                && self.tree_connect_needs_integrity(incoming.message.header.command, &session)?;
+            if session.signing_required()? || protect_tree_connect {
+                Self::_require_integrity(incoming)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn tree_connect_needs_integrity(
+        &self,
+        command: Command,
+        session: &SessionInfo,
+    ) -> crate::Result<bool> {
+        // Signing is mandatory in SMB 3.1.1. Also sign on older SMB 3.x
+        // dialects so the server can authenticate the share flags in its reply.
+        Ok(command == Command::TreeConnect
+            && self.conn_info()?.negotiation.dialect_rev.is_smb3()
+            && !session.is_guest_or_null()?)
+    }
+
+    fn _require_integrity(incoming: &IncomingMessage) -> crate::Result<()> {
+        if !incoming.form.signed_or_encrypted() {
+            return Err(Error::InvalidMessage(
+                "Message not signed or encrypted, but signing is required for the session!".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -167,7 +187,31 @@ impl ChannelMessageHandler {
         let incoming = self._recv_upstream(&options).await?;
 
         if !skip_security_validation {
-            self._verify_incoming(&incoming).await?;
+            self._verify_session_id(&incoming)?;
+            let session = self.session_state.read().await?;
+            let session = session.session.read().await?;
+            if session.is_ready() {
+                // Channel binding uses the existing session signing key, even when
+                // ordinary traffic can be unsigned or must be encrypted.
+                if !incoming.form.signed {
+                    return Err(Error::InvalidMessage(
+                        "Expected a signed channel binding response.".into(),
+                    ));
+                }
+            } else {
+                if !session.is_setting_up() {
+                    return Err(Error::InvalidState("Session has no setup keys.".into()));
+                }
+                // Successful new sessions are checked in validate_setup_response,
+                // which can distinguish named sessions from guest and null sessions.
+                let conn_info = self.conn_info()?;
+                if incoming.message.header.status != Status::Success as u32
+                    && (conn_info.config.signing_mode == crate::SigningMode::Required
+                        || conn_info.negotiation.server_requires_signing)
+                {
+                    Self::_require_integrity(&incoming)?;
+                }
+            }
         } else {
             // Note: this is performed here for extra security,
             // while we could have just checked the session state, let's require
@@ -221,6 +265,14 @@ impl ChannelMessageHandler {
             .await
     }
 
+    fn conn_info(&self) -> crate::Result<&ConnectionInfo> {
+        self.upstream
+            .handler
+            .conn_info()
+            .map(Arc::as_ref)
+            .ok_or_else(|| Error::InvalidState("Connection has not negotiated SMB.".into()))
+    }
+
     pub fn session_id(&self) -> u64 {
         self.session_id
     }
@@ -244,25 +296,31 @@ impl MessageHandler for ChannelMessageHandler {
                 return Err(Error::InvalidState("Session is invalid".to_string()));
             }
 
-            // It is possible for a lower level to request encryption.
-            if msg.encrypt {
-                // Session must be ready to encrypt messages.
-                if !session.is_ready() {
+            let binding = msg
+                .message
+                .content
+                .as_sessionsetup()
+                .is_ok_and(|setup| setup.flags.binding());
+            if binding {
+                if !session.is_ready() || session.is_guest_or_null()? {
                     return Err(Error::InvalidState(
-                        "Session is not ready, cannot encrypt message".to_string(),
+                        "Channel binding requires an established authenticated session.".into(),
                     ));
                 }
-            }
-            // Otherwise, we should check the session's configuration.
-            else if session.is_ready() || session.is_setting_up() {
-                // Encrypt if configured for the session,
-                if session.is_ready() && session.should_encrypt()? {
-                    msg.encrypt = true;
-                }
-                // Sign
-                else if !session.allow_unsigned()? {
-                    msg.message.header.flags.set_signed(true);
-                }
+                // MS-SMB2 3.2.5.3.1 requires signing, and 3.2.4.1.4 forbids encryption.
+                msg.encrypt = false;
+                msg.message.header.flags.set_signed(true);
+            } else if session.is_ready() {
+                msg.encrypt |= session.should_encrypt()?;
+                let sign = !msg.encrypt
+                    && (session.signing_required()?
+                        || self
+                            .tree_connect_needs_integrity(msg.message.header.command, &session)?);
+                msg.message.header.flags.set_signed(sign);
+            } else if msg.encrypt || msg.message.header.flags.signed() {
+                return Err(Error::InvalidState(
+                    "Session is not ready to protect outgoing messages.".into(),
+                ));
             }
         }
         msg.message.header.session_id = self.session_id;
@@ -279,6 +337,9 @@ impl MessageHandler for ChannelMessageHandler {
 
     async fn notify(&self, msg: IncomingMessage) -> crate::Result<()> {
         self._verify_incoming(&msg).await?;
+        // This notification can invalidate a session. Require authenticated
+        // transport even when signing is optional for ordinary replies.
+        Self::_require_integrity(&msg)?;
 
         match &msg.message.content {
             ResponseContent::ServerToClientNotification(s2c_notification) => {

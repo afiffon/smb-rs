@@ -330,10 +330,8 @@ impl MessageHandler for TreeMessageHandler {
         self.info()?;
         if !msg.message.header.flags.async_command() {
             msg.message.header.tree_id = self.tree_id.load(Ordering::SeqCst).into();
-            if self.info.share_flags.encrypt_data() {
-                msg.encrypt = true;
-            }
         }
+        msg.encrypt |= self.info.share_flags.encrypt_data();
 
         self.upstream.sendo(msg).await
     }

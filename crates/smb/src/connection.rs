@@ -294,6 +294,14 @@ impl Connection {
             ));
         }
 
+        let server_requires_signing = smb2_negotiate_response.security_mode.signing_required();
+        if server_requires_signing && self.config.signing_mode == SigningMode::Disabled {
+            return Err(Error::NegotiationError(
+                "The server requires signing, but signing is disabled in the connection config."
+                    .into(),
+            ));
+        }
+
         let dialect_impl = DialectImpl::new(dialect_rev);
         let mut negotiation = NegotiatedProperties {
             server_guid: smb2_negotiate_response.server_guid,
@@ -303,6 +311,7 @@ impl Connection {
             max_write_size: smb2_negotiate_response.max_write_size,
             auth_buffer: smb2_negotiate_response.buffer.clone(),
             signing_algo: None,
+            server_requires_signing,
             encryption_cipher: None,
             compression: None,
             #[cfg(feature = "posix")]
@@ -457,7 +466,9 @@ impl Connection {
             capabilities
         };
 
-        let security_mode = NegotiateSecurityMode::new().with_signing_enabled(has_signing);
+        let security_mode = NegotiateSecurityMode::new()
+            .with_signing_enabled(has_signing)
+            .with_signing_required(self.config.signing_mode == SigningMode::Required);
 
         NegotiateRequest {
             security_mode,
@@ -592,6 +603,10 @@ impl ConnectionMessageHandler {
             stop_notifications: Default::default(),
             sessions: Mutex::new(HashMap::with_capacity(1)),
         }
+    }
+
+    pub(crate) fn conn_info(&self) -> Option<&Arc<ConnectionInfo>> {
+        self.conn_info.get()
     }
 
     pub fn worker(&self) -> Option<&Arc<WorkerImpl>> {
