@@ -21,19 +21,19 @@ pub struct ClientConfig {
     /// - If this is set to `false`, the client might return [`Status::PathNotCovered`][smb_msg::Status::PathNotCovered] errors
     ///   when trying to access DFS paths, instead of automatically resolving them.
     #[getset(get_copy = "pub")]
-    dfs: bool,
+    pub(crate) dfs: bool,
 
     /// Configuration related to the SMB connections made by the client.
     /// See [`ConnectionConfig`] for more details.
     #[getset(get = "pub")]
-    connection: ConnectionConfig,
+    pub(crate) connection: ConnectionConfig,
 
     #[getset(get_copy = "pub")]
-    client_guid: Guid,
+    pub(crate) client_guid: Guid,
 
     #[cfg(feature = "rdma")]
     #[getset(get_copy = "pub")]
-    rdma_type: Option<crate::transport::RdmaType>,
+    pub(crate) rdma_type: Option<crate::transport::RdmaType>,
 }
 
 impl Default for ClientConfig {

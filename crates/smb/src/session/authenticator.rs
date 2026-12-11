@@ -28,15 +28,13 @@ impl Authenticator {
     ) -> crate::Result<Authenticator> {
         let client_computer_name = conn_info
             .config
-            .client_name()
+            .client_name
             .as_ref()
             .unwrap_or(&String::from("smb-rs"))
             .clone();
         let mut negotiate_ssp = Negotiate::new_client(NegotiateConfig::new(
             Box::new(NtlmConfig::default()),
-            Some(Self::get_available_ssp_pkgs(
-                conn_info.config.auth_methods(),
-            )),
+            Some(Self::get_available_ssp_pkgs(&conn_info.config.auth_methods)),
             client_computer_name,
         ))?;
         let user_name = identity.username.clone();
@@ -192,12 +190,12 @@ impl Authenticator {
     }
 
     fn get_available_ssp_pkgs(config: &AuthMethodsConfig) -> String {
-        let krb_pku2u_config = if cfg!(feature = "kerberos") && config.kerberos() {
+        let krb_pku2u_config = if cfg!(feature = "kerberos") && config.kerberos {
             "kerberos,!pku2u"
         } else {
             "!kerberos,!pku2u"
         };
-        let ntlm_config = if config.ntlm() { "ntlm" } else { "!ntlm" };
+        let ntlm_config = if config.ntlm { "ntlm" } else { "!ntlm" };
         format!("{ntlm_config},{krb_pku2u_config}")
     }
 }

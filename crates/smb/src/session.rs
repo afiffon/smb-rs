@@ -123,11 +123,11 @@ impl Session {
                 let channel_requires_signing = conn_info.negotiation.server_requires_signing
                     || conn_info
                         .config
-                        .signing_mode()
+                        .signing_mode
                         .requires_signing_for_named_sessions();
                 let session_requires_signing = session.signing_required()?;
                 if (channel_requires_signing && !session_requires_signing)
-                    || (conn_info.config.signing_mode() == SigningMode::Disabled
+                    || (conn_info.config.signing_mode == SigningMode::Disabled
                         && session_requires_signing)
                 {
                     return Err(SecurityViolation::ChannelSigningPolicyMismatch.into());

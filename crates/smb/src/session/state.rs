@@ -111,7 +111,7 @@ impl SessionAlgosFactory {
         } else {
             // There's no matching algorithm, so no encryption/decryption.
             // if the encryption is required, then we should fail ASAP.
-            if info.config.encryption_mode().is_required() {
+            if info.config.encryption_mode.is_required() {
                 return Err(crate::Error::InvalidMessage(
                     "Encryption is required, seems to be unsupported by the server with current config.".to_string(),
                 ));
@@ -155,7 +155,7 @@ impl SessionAlgosFactory {
             return Ok(None);
         }
         // Disabled in config
-        if info.config.encryption_mode().is_disabled() {
+        if info.config.encryption_mode.is_disabled() {
             return Ok(None);
         }
 
@@ -361,18 +361,18 @@ impl SessionInfo {
         }
 
         let is_guest_or_null = flags.is_guest_or_null_session();
-        let signing_mode = conn_info.config.signing_mode();
+        let signing_mode = conn_info.config.signing_mode;
         let server_requires_signing = conn_info.negotiation.server_requires_signing;
         if is_guest_or_null {
             if signing_mode == SigningMode::Required || server_requires_signing {
                 return Err(SecurityViolation::GuestSigningPolicyMismatch.into());
             }
-            if flags.encrypt_data() || conn_info.config.encryption_mode().is_required() {
+            if flags.encrypt_data() || conn_info.config.encryption_mode.is_required() {
                 return Err(SecurityViolation::GuestEncryptionPolicyMismatch.into());
             }
         }
 
-        let force_encryption = conn_info.config.encryption_mode().is_required();
+        let force_encryption = conn_info.config.encryption_mode.is_required();
         if force_encryption || flags.encrypt_data() {
             let Some(SessionInfoState::SettingUp { algos }) = &self.state else {
                 unreachable!();

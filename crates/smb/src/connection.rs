@@ -54,7 +54,7 @@ impl Connection {
         Ok(Connection {
             handler: HandlerReference::new(ConnectionMessageHandler::new(
                 client_guid,
-                config.credits_backlog(),
+                config.credits_backlog,
             )),
             config,
             server_name: server_name.to_string(),
@@ -108,15 +108,12 @@ impl Connection {
             return Err(Error::InvalidState("Already connected".into()));
         }
 
-        let mut transport = make_transport(self.config.transport(), self.config.timeout())?;
+        let mut transport = make_transport(&self.config.transport, self.config.timeout())?;
 
         let mut actual_connect_address = self.server_address;
         if actual_connect_address.port() == 0 {
-            actual_connect_address.set_port(
-                self.config
-                    .port()
-                    .unwrap_or_else(|| transport.default_port()),
-            );
+            actual_connect_address
+                .set_port(self.config.port.unwrap_or_else(|| transport.default_port()));
         }
 
         log::info!(
@@ -128,7 +125,7 @@ impl Connection {
             .await?;
 
         log::info!("Connected to {}. Negotiating.", self.server_name);
-        self._negotiate(transport, self.config.smb2_only_negotiate())
+        self._negotiate(transport, self.config.smb2_only_negotiate)
             .await?;
 
         Ok(())
@@ -168,7 +165,7 @@ impl Connection {
         config: ConnectionConfig,
     ) -> crate::Result<Self> {
         let conn = Self::build(server, transport.remote_address()?, client_guid, config)?;
-        conn._negotiate(transport, conn.config.smb2_only_negotiate())
+        conn._negotiate(transport, conn.config.smb2_only_negotiate)
             .await?;
         Ok(conn)
     }
@@ -251,8 +248,8 @@ impl Connection {
         log::debug!("Negotiating SMB2");
 
         // List possible versions to run with.
-        let min_dialect = self.config.min_dialect().unwrap_or(Dialect::MIN);
-        let max_dialect = self.config.max_dialect().unwrap_or(Dialect::MAX);
+        let min_dialect = self.config.min_dialect.unwrap_or(Dialect::MIN);
+        let max_dialect = self.config.max_dialect.unwrap_or(Dialect::MAX);
         let dialects: Vec<Dialect> = Dialect::ALL
             .iter()
             .filter(|dialect| **dialect >= min_dialect && **dialect <= max_dialect)
@@ -265,7 +262,7 @@ impl Connection {
             ));
         }
 
-        let encryption_algos = if !self.config.encryption_mode().is_disabled() {
+        let encryption_algos = if !self.config.encryption_mode.is_disabled() {
             crypto::ENCRYPTING_ALGOS.into()
         } else {
             vec![]
@@ -370,7 +367,7 @@ impl Connection {
         let client_guid = self.handler.client_guid;
         let client_netname = self
             .config
-            .client_name()
+            .client_name
             .clone()
             .unwrap_or_else(|| "smb-client".to_string());
         let has_signing = !signing_algorithms.is_empty();
@@ -403,7 +400,7 @@ impl Connection {
                 SigningCapabilities { signing_algorithms }.into(),
             ];
             #[cfg(feature = "posix")]
-            if self.config.posix_extension_mode() != PosixExtensionMode::Disabled {
+            if self.config.posix_extension_mode != PosixExtensionMode::Disabled {
                 ctx_list.push(
                     PosixExtensionsAvailable {
                         posix_tag: PosixExtensionsAvailable::VERSION_1,
@@ -413,7 +410,7 @@ impl Connection {
             }
             // QUIC
             #[cfg(feature = "quic")]
-            if matches!(self.config.transport(), TransportConfig::Quic(_)) {
+            if matches!(self.config.transport, TransportConfig::Quic(_)) {
                 ctx_list.push(NegotiateContext {
                     context_type: NegotiateContextType::TransportCapabilities,
                     data: NegotiateContextValue::TransportCapabilities(
@@ -445,7 +442,7 @@ impl Connection {
                 .with_dfs(true)
                 .with_leasing(true)
                 .with_large_mtu(true)
-                .with_multi_channel(self.config.multichannel().is_enabled())
+                .with_multi_channel(self.config.multichannel.is_enabled())
                 .with_persistent_handles(false)
                 .with_directory_leasing(true);
 
@@ -454,7 +451,7 @@ impl Connection {
             }
 
             // Enable notifications by client config + build config.
-            if !self.config.disable_notifications()
+            if !self.config.disable_notifications
                 && cfg!(not(feature = "single_threaded"))
                 && supported_dialects.contains(&Dialect::Smb0311)
             {
@@ -465,7 +462,7 @@ impl Connection {
 
         let security_mode = NegotiateSecurityMode::new()
             .with_signing_enabled(has_signing)
-            .with_signing_required(self.config.signing_mode() == SigningMode::Required);
+            .with_signing_required(self.config.signing_mode == SigningMode::Required);
 
         NegotiateRequest {
             security_mode,
@@ -507,7 +504,7 @@ impl Connection {
             .await;
 
         #[cfg(not(feature = "single_threaded"))]
-        if !self.config.disable_notifications() && info.negotiation.caps.notifications() {
+        if !self.config.disable_notifications && info.negotiation.caps.notifications() {
             log::debug!("Starting Notification job.");
             self.handler.handler.start_notify().await?;
             log::debug!("Notification job started.");
@@ -553,7 +550,7 @@ impl Connection {
             Error::InvalidState("Connection must be negotiated before session setup.".into())
         })?;
         if info.negotiation.server_requires_signing
-            && self.config.signing_mode() == SigningMode::Disabled
+            && self.config.signing_mode == SigningMode::Disabled
         {
             return Err(SecurityViolation::ServerRequiresSigning.into());
         }

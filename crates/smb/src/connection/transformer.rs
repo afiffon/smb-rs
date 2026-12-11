@@ -47,7 +47,7 @@ impl Transformer {
         }
 
         let mut config = self.config.write().await?;
-        if neg_info.dialect.supports_compression() && neg_info.config.compression_enabled() {
+        if neg_info.dialect.supports_compression() && neg_info.config.compression_enabled {
             let compress = neg_info
                 .negotiation
                 .compression

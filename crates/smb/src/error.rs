@@ -159,6 +159,17 @@ pub enum Error {
     Other(&'static str),
 }
 
+impl Error {
+    pub(crate) fn requires_protocol_disconnect(&self) -> bool {
+        // MS-SMB2 3.2.5.1.1.1 requires disconnecting for this mismatch.
+        // Under 3.2.5.1.3 a bad SMB signature can instead discard just the response.
+        matches!(
+            self,
+            Self::SecurityViolation(SecurityViolation::EncryptedSessionIdMismatch { .. })
+        )
+    }
+}
+
 impl<T> From<PoisonError<T>> for Error {
     fn from(_: PoisonError<T>) -> Self {
         Error::LockError

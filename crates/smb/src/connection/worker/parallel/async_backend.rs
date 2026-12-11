@@ -31,20 +31,6 @@ impl AsyncBackend {
                 .await
             {
                 Ok(_) => {}
-                Err(Error::TransportError(TransportError::NotConnected)) => {
-                    log::error!("Connection was force-closed by the server.");
-                    self_ref.token.cancel();
-                    break;
-                }
-                Err(
-                    e @ Error::SecurityViolation(
-                        crate::SecurityViolation::EncryptedSessionIdMismatch { .. },
-                    ),
-                ) => {
-                    log::error!("Disconnecting: {e}");
-                    self_ref.token.cancel();
-                    break;
-                }
                 Err(Error::ConnectionStopped) => {
                     break;
                 }
@@ -54,13 +40,8 @@ impl AsyncBackend {
             }
         }
 
-        // Cleanup
-        log::debug!("Cleaning up worker loop.");
-        if let Ok(mut state) = worker.state.lock().await {
-            for (_, tx) in state.awaiting.drain() {
-                let _notify_result = tx.send(Err(Error::ConnectionStopped));
-            }
-        }
+        self_ref.token.cancel();
+        worker.finish_receive().await;
     }
 
     async fn loop_send(
@@ -105,14 +86,9 @@ impl AsyncBackend {
         worker: &Arc<ParallelWorker<Self>>,
     ) -> crate::Result<()> {
         select! {
-            // Receive a message from the server.
-            message_from_server = rtransport.receive() => {
-                worker.incoming_data_callback(message_from_server).await
-            }
-            // Cancel the loop.
-            _ = self.token.cancelled() => {
-                Err(Error::ConnectionStopped)
-            }
+            biased;
+            _ = self.token.cancelled() => Err(Error::ConnectionStopped),
+            result = worker.receive_from_transport(rtransport) => result,
         }
     }
 
@@ -125,6 +101,8 @@ impl AsyncBackend {
         worker: &Arc<ParallelWorker<Self>>,
     ) -> crate::Result<()> {
         select! {
+            // If the queue and cancellation are both ready, stop before
+            // dequeuing or polling a write for the closing connection.
             biased;
             _ = self.token.cancelled() => Err(Error::ConnectionStopped),
             result = async {

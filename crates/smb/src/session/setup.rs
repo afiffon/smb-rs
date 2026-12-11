@@ -268,10 +268,7 @@ where
         let status = incoming.message.header.status;
         if let Some(state) = &self.session_state {
             let expected = state.read().await?.session_id;
-            let actual = incoming.message.header.session_id;
-            if actual != expected {
-                return Err(SecurityViolation::UnexpectedSessionId { expected, actual }.into());
-            }
+            incoming.check_session_id(expected)?;
             if status == Status::NetworkSessionExpired as u32
                 || status == Status::UserSessionDeleted as u32
             {
@@ -284,7 +281,7 @@ where
         if !T::BINDING
             && expected_status == Status::Success
             && status != Status::Success as u32
-            && (self.conn_info.config.signing_mode() == SigningMode::Required
+            && (self.conn_info.config.signing_mode == SigningMode::Required
                 || self.conn_info.negotiation.server_requires_signing)
             && !incoming.form.signed_or_encrypted()
         {
@@ -364,7 +361,7 @@ pub(crate) trait SessionSetupProperties {
         T: SessionSetupProperties;
 
     fn _make_default_request(buffer: Vec<u8>, conn_info: &ConnectionInfo) -> OutgoingMessage {
-        let signing_required = conn_info.config.signing_mode() == crate::SigningMode::Required;
+        let signing_required = conn_info.config.signing_mode == crate::SigningMode::Required;
         OutgoingMessage::new(
             SessionSetupRequest::new(
                 buffer,

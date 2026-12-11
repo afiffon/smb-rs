@@ -28,37 +28,10 @@ impl ThreadingBackend {
 
     fn loop_receive(&self, mut rtransport: Box<dyn SmbTransportRead>) {
         while !self.is_cancelled() {
-            let next = rtransport.receive();
-            // Handle polling fail
-            if let Err(TransportError::IoError(ref e)) = next
-                && e.kind() == std::io::ErrorKind::WouldBlock
-            {
-                continue;
-            }
-            match self.worker.incoming_data_callback(next) {
+            match self.worker.receive_from_transport(rtransport.as_mut()) {
                 Ok(_) => {}
-                Err(Error::TransportError(TransportError::NotConnected)) => {
-                    log::error!("Connection closed.");
-                    self.stopped
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    break;
-                }
-                Err(
-                    e @ Error::SecurityViolation(
-                        crate::SecurityViolation::EncryptedSessionIdMismatch { .. },
-                    ),
-                ) => {
-                    log::error!("Disconnecting: {e}");
-                    self.stopped
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    // Wake an idle sender and interrupt writes already blocking on
-                    // the other half of the same connection.
-                    if let Err(e) = rtransport.shutdown() {
-                        log::debug!("Transport shutdown failed: {e}");
-                    }
-                    let _ = self.worker.sender.send(None);
-                    break;
-                }
+                Err(Error::TransportError(TransportError::IoError(ref e)))
+                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(Error::ConnectionStopped) => {
                     break;
                 }
@@ -67,12 +40,11 @@ impl ThreadingBackend {
                 }
             }
         }
-        log::debug!("Receive loop finished. Cleaning up.");
-        if let Ok(mut state) = self.worker.state.lock() {
-            for (_, tx) in state.awaiting.drain() {
-                let _notify_result = tx.send(Err(Error::ConnectionStopped));
-            }
-        }
+
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.worker.finish_receive(rtransport.as_ref());
+        let _ = self.worker.sender.send(None);
     }
 
     fn loop_send(

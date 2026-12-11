@@ -88,7 +88,7 @@ impl ChannelMessageHandler {
     /// An empty [`crate::Result`] if the message is valid, or an error if the message is invalid.
     #[maybe_async]
     async fn _verify_incoming(&self, incoming: &IncomingMessage) -> crate::Result<()> {
-        self._verify_session_id(incoming)?;
+        incoming.check_session_id(self.session_id)?;
 
         let session = self.session_state.read().await?;
         let session = session.session.read().await?;
@@ -104,18 +104,6 @@ impl ChannelMessageHandler {
             && !incoming.form.signed_or_encrypted()
         {
             return Err(SecurityViolation::IntegrityRequired.into());
-        }
-        Ok(())
-    }
-
-    fn _verify_session_id(&self, incoming: &IncomingMessage) -> crate::Result<()> {
-        let actual = incoming.message.header.session_id;
-        if actual == 0 || actual != self.session_id {
-            return Err(SecurityViolation::UnexpectedSessionId {
-                expected: self.session_id,
-                actual,
-            }
-            .into());
         }
         Ok(())
     }
@@ -141,7 +129,7 @@ impl ChannelMessageHandler {
         if incoming.message.header.status == Status::NetworkSessionExpired as u32
             || incoming.message.header.status == Status::UserSessionDeleted as u32
         {
-            self._verify_session_id(&incoming)?;
+            incoming.check_session_id(self.session_id)?;
             return Err(incoming.into_status_error());
         }
         Ok(incoming)

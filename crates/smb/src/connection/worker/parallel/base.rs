@@ -4,7 +4,7 @@ use crate::msg_handler::ReceiveOptions;
 use crate::sync_helpers::*;
 use maybe_async::*;
 use smb_msg::ResponseContent;
-use smb_transport::{IoVec, SmbTransport, SmbTransportWrite, TransportError};
+use smb_transport::{IoVec, SmbTransport, SmbTransportRead, SmbTransportWrite, TransportError};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use std::{collections::HashMap, sync::Arc};
@@ -29,7 +29,7 @@ where
 {
     /// The state of the worker, regarding messages to be received.
     /// See [`WorkerAwaitState`] for more details.
-    pub(crate) state: Mutex<WorkerAwaitState<BackendImplT>>,
+    state: Mutex<WorkerAwaitState<BackendImplT>>,
 
     /// The backend implementation of the worker -
     /// multi-threaded or async, depending on the crate configuration.
@@ -90,17 +90,21 @@ where
         self.stopped.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// This is a function that should be used by multi worker implementations (async/mtd),
-    /// after gettting a messages from the server, this function processes it and
-    /// notifies the awaiting tasks.
-    pub(crate) async fn incoming_data_callback(
+    /// Receive, transform, and dispatch one response for either parallel backend.
+    pub(super) async fn receive_from_transport(
         self: &Arc<Self>,
-        message: Result<Vec<u8>, TransportError>,
+        transport: &mut dyn SmbTransportRead,
     ) -> crate::Result<()> {
+        let message = match transport.receive().await {
+            Err(TransportError::NotConnected) => {
+                log::debug!("The server closed the connection.");
+                self.stopped.store(true, Ordering::SeqCst);
+                return Err(Error::ConnectionStopped);
+            }
+            result => result?,
+        };
         log::trace!("Received message from server.");
-        let message = message?;
 
-        // Tranform the message and verify it.
         let msg = self.transformer.transform_incoming(message).await;
         let (msg, msg_id) = match msg {
             // Good flow, message is OK.
@@ -113,13 +117,10 @@ where
                 Some(msg_id) => (Err(crate::Error::TranformFailed(e)), msg_id),
                 None => return Err(Error::TranformFailed(e)),
             },
-            Err(
-                e @ Error::SecurityViolation(crate::SecurityViolation::EncryptedSessionIdMismatch {
-                    ..
-                }),
-            ) => {
+            Err(e) if e.requires_protocol_disconnect() => {
+                log::error!("Disconnecting: {e}");
                 self.stopped.store(true, Ordering::SeqCst);
-                return Err(e);
+                return Err(Error::ConnectionStopped);
             }
             Err(e) => {
                 log::error!("Failed to transform message: {e:?}");
@@ -175,6 +176,26 @@ where
         Ok(())
     }
 
+    /// Complete a receive loop exit before dropping the transport.
+    pub(super) async fn finish_receive(
+        &self,
+        #[cfg(not(feature = "async"))] transport: &dyn SmbTransportRead,
+    ) {
+        self.stopped.store(true, Ordering::SeqCst);
+        // Synchronous split sockets need a shutdown to interrupt a writer that
+        // is blocked in the OS. Async writers are cancelled by their backend.
+        #[cfg(not(feature = "async"))]
+        if let Err(e) = transport.shutdown() {
+            log::debug!("Transport shutdown failed: {e}");
+        }
+
+        if let Ok(mut state) = self.state.lock().await {
+            for (_, tx) in state.awaiting.drain() {
+                let _ = T::send_notify(tx, Err(Error::ConnectionStopped));
+            }
+        }
+    }
+
     /// This function is used to set the notify channel for the worker.
     pub fn start_notify_channel(
         self: &Arc<Self>,
@@ -193,18 +214,12 @@ where
         message: Option<IoVec>,
         wtransport: &mut dyn SmbTransportWrite,
     ) -> crate::Result<()> {
-        let message = match message {
-            Some(m) => m,
-            None => {
-                if self.stopped() {
-                    return Err(Error::ConnectionStopped);
-                } else {
-                    return Err(Error::MessageProcessingError(
-                        "Empty message cannot be sent to the server.".to_string(),
-                    ));
-                }
-            }
-        };
+        if self.stopped() {
+            return Err(Error::ConnectionStopped);
+        }
+        let message = message.ok_or_else(|| {
+            Error::MessageProcessingError("Empty message cannot be sent to the server.".into())
+        })?;
         wtransport.send(&message).await?;
 
         Ok(())

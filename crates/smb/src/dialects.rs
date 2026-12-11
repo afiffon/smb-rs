@@ -103,7 +103,7 @@ impl DialectImpl {
         config: &ConnectionConfig,
     ) -> crate::Result<()> {
         #[cfg(feature = "posix")]
-        if config.posix_extension_mode() == PosixExtensionMode::Required
+        if config.posix_extension_mode == PosixExtensionMode::Required
             && self.dialect != Dialect::Smb0311
         {
             return Err(Error::NegotiationError(
@@ -227,7 +227,7 @@ impl DialectMethods for Smb311 {
                     "Unsupported encryption algorithm received".into(),
                 ));
             }
-        } else if config.encryption_mode().is_required() {
+        } else if config.encryption_mode.is_required() {
             return Err(Error::NegotiationError(
                 "Encryption is required, but no algorithms provided by the server".into(),
             ));
@@ -236,7 +236,7 @@ impl DialectMethods for Smb311 {
         let compression = response.get_ctx_compression_capabilities().cloned();
 
         #[cfg(feature = "posix")]
-        if config.posix_extension_mode() != PosixExtensionMode::Disabled {
+        if config.posix_extension_mode != PosixExtensionMode::Disabled {
             let posix_contexts = response
                 .negotiate_context_list
                 .as_ref()
@@ -255,7 +255,7 @@ impl DialectMethods for Smb311 {
                 .transpose()
                 .map_err(|error| Error::NegotiationError(error.to_string()))?;
             if posix_version.is_none()
-                && config.posix_extension_mode() == PosixExtensionMode::Required
+                && config.posix_extension_mode == PosixExtensionMode::Required
             {
                 return Err(Error::NegotiationError(
                     "Server did not acknowledge the required POSIX extensions".into(),
@@ -292,7 +292,7 @@ impl DialectMethods for Smb30X {
             ));
         }
 
-        if config.encryption_mode().is_required() && !response.capabilities.encryption() {
+        if config.encryption_mode.is_required() && !response.capabilities.encryption() {
             return Err(Error::NegotiationError(
                 "Encryption is required, but cap not supported by the server.".into(),
             ));
@@ -364,7 +364,10 @@ mod tests {
         Smb311.process_negotiate_request(
             &response,
             &mut state,
-            &ConnectionConfig::default().with_posix_extension_mode(mode),
+            &ConnectionConfig {
+                posix_extension_mode: mode,
+                ..Default::default()
+            },
         )?;
         Ok(state.posix_version)
     }
@@ -372,7 +375,7 @@ mod tests {
     #[test]
     fn posix_negotiation_checks_version_and_availability() {
         assert_eq!(
-            ConnectionConfig::default().posix_extension_mode(),
+            ConnectionConfig::default().posix_extension_mode,
             PosixExtensionMode::Disabled
         );
         assert!(matches!(

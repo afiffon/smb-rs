@@ -84,7 +84,7 @@ impl Tree {
         }
 
         // If encryption is required, make sure it is available.
-        if content.share_flags.encrypt_data() && conn_info.config.encryption_mode().is_disabled() {
+        if content.share_flags.encrypt_data() && conn_info.config.encryption_mode.is_disabled() {
             return Err(SecurityViolation::EncryptionUnavailable.into());
         }
 

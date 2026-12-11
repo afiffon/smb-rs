@@ -86,18 +86,14 @@ impl Worker for SingleWorker {
             }
             _ => e.into(),
         })?;
-        // Transform the message
-        let im = match self.transformer.transform_incoming(msg) {
-            Err(
-                e @ Error::SecurityViolation(crate::SecurityViolation::EncryptedSessionIdMismatch {
-                    ..
-                }),
-            ) => {
-                self_mut.take();
-                return Err(e);
-            }
-            result => result?,
-        };
+        let im = self.transformer.transform_incoming(msg);
+        if let Err(e) = &im
+            && e.requires_protocol_disconnect()
+        {
+            // The single worker owns both halves of the unsplit transport.
+            self_mut.take();
+        }
+        let im = im?;
         // Make sure this is our message.
         // In async clients, this is no issue, but here, we can't deal with unordered/unexpected message IDs.
         if im.message.header.message_id != options.msg_id {
