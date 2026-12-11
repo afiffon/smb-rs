@@ -1,12 +1,12 @@
 use crate::{copy::CopyCmd, info::InfoCmd, security::SecurityCmd, watch::WatchCmd};
 use clap::{Parser, Subcommand, ValueEnum};
+use smb::Dialect;
 use smb::connection::MultiChannelConfig;
 use smb::transport::config::*;
 use smb::{
-    ClientConfig, ConnectionConfig,
+    ClientConfig, ConnectionConfig, SigningMode,
     connection::{AuthMethodsConfig, EncryptionMode},
 };
-use smb::{Dialect, Guid};
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -50,10 +50,9 @@ pub struct Cli {
     #[arg(short, long)]
     pub password: String,
 
-    /// Disables message signing.
-    /// This may should only be used when logging in with a guest user.
-    #[arg(long)]
-    pub disable_message_signing: bool,
+    /// Selects the SMB session signing policy.
+    #[arg(long, value_enum, default_value = "required")]
+    pub signing_mode: CliSigningMode,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -131,52 +130,72 @@ impl From<RdmaType> for smb::transport::RdmaType {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+pub enum CliSigningMode {
+    Disabled,
+    AllowUnsigned,
+    AllowUnsignedGuestOrNull,
+    Required,
+}
+
+impl From<CliSigningMode> for SigningMode {
+    fn from(mode: CliSigningMode) -> Self {
+        match mode {
+            CliSigningMode::Disabled => Self::Disabled,
+            CliSigningMode::AllowUnsigned => Self::AllowUnsigned,
+            CliSigningMode::AllowUnsignedGuestOrNull => Self::AllowUnsignedGuestOrNull,
+            CliSigningMode::Required => Self::Required,
+        }
+    }
+}
+
 impl Cli {
     pub fn make_smb_client_config(&self) -> Result<ClientConfig, &'static str> {
-        Ok(ClientConfig {
-            dfs: !self.no_dfs,
+        let transport = match self
+            .use_transport
+            .as_ref()
+            .unwrap_or(&CliUseTransport::Default)
+        {
+            #[cfg(feature = "quic")]
+            CliUseTransport::Quic => TransportConfig::Quic(QuicConfig {
+                local_address: None,
+                cert_validation: QuicCertValidationOptions::PlatformVerifier,
+            }),
             #[cfg(feature = "rdma")]
-            rdma_type: self.rdma_type.map(|x| x.into()),
-            client_guid: Guid::generate(),
-            connection: ConnectionConfig {
-                max_dialect: Some(Dialect::MAX),
-                encryption_mode: EncryptionMode::Allowed,
-                timeout: self
-                    .timeout
+            CliUseTransport::Rdma => TransportConfig::Rdma(RdmaConfig {
+                rdma_type: self
+                    .rdma_type
+                    .map(|x| x.into())
+                    .ok_or("RDMA type must be specified when using RDMA transport")?,
+            }),
+            #[cfg(feature = "netbios-transport")]
+            CliUseTransport::Netbios => TransportConfig::NetBios,
+            CliUseTransport::Default => TransportConfig::Tcp,
+        };
+        let connection = ConnectionConfig::default()
+            .with_max_dialect(Some(Dialect::MAX))
+            .with_encryption_mode(EncryptionMode::Allowed)
+            .with_timeout(
+                self.timeout
                     .map(|t| std::time::Duration::from_secs(t.into())),
-                smb2_only_negotiate: self.negotiate_smb2_only,
-                transport: match self
-                    .use_transport
-                    .as_ref()
-                    .unwrap_or(&CliUseTransport::Default)
-                {
-                    #[cfg(feature = "quic")]
-                    CliUseTransport::Quic => TransportConfig::Quic(QuicConfig {
-                        local_address: None,
-                        cert_validation: QuicCertValidationOptions::PlatformVerifier,
-                    }),
-                    #[cfg(feature = "rdma")]
-                    CliUseTransport::Rdma => TransportConfig::Rdma(RdmaConfig {
-                        rdma_type: self
-                            .rdma_type
-                            .map(|x| x.into())
-                            .ok_or("RDMA type must be specified when using RDMA transport")?,
-                    }),
-                    #[cfg(feature = "netbios-transport")]
-                    CliUseTransport::Netbios => TransportConfig::NetBios,
-                    CliUseTransport::Default => TransportConfig::Tcp,
-                },
-                port: self.port,
-                auth_methods: AuthMethodsConfig {
-                    ntlm: !self.no_ntlm,
-                    kerberos: !self.no_kerberos,
-                },
-                allow_unsigned_guest_access: self.disable_message_signing,
-                compression_enabled: self.compress,
-                multichannel: self.multichannel.into(),
-                ..Default::default()
-            },
-        })
+            )
+            .with_smb2_only_negotiate(self.negotiate_smb2_only)
+            .with_transport(transport)
+            .with_port(self.port)
+            .with_auth_methods(
+                AuthMethodsConfig::default()
+                    .with_ntlm(!self.no_ntlm)
+                    .with_kerberos(!self.no_kerberos),
+            )
+            .with_signing_mode(self.signing_mode.into())
+            .with_compression_enabled(self.compress)
+            .with_multichannel(self.multichannel.into());
+        let config = ClientConfig::default()
+            .with_dfs(!self.no_dfs)
+            .with_connection(connection);
+        #[cfg(feature = "rdma")]
+        let config = config.with_rdma_type(self.rdma_type.map(Into::into));
+        Ok(config)
     }
 }
 

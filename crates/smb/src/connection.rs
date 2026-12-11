@@ -9,7 +9,7 @@ use crate::connection::preauth_hash::PreauthHashState;
 use crate::dialects::DialectImpl;
 use crate::session::ChannelMessageHandler;
 use crate::sync_helpers::*;
-use crate::{Error, crypto, msg_handler::*, session::Session};
+use crate::{Error, SecurityViolation, crypto, msg_handler::*, session::Session};
 use binrw::prelude::*;
 pub use config::*;
 use connection_info::{ConnectionInfo, NegotiatedProperties};
@@ -92,6 +92,7 @@ impl Connection {
             ));
         }
 
+        self.check_session_signing_policy()?;
         primary_session
             .bind(
                 identity,
@@ -153,7 +154,7 @@ impl Connection {
     /// # #[tokio::main]
     /// # async fn main() -> Result<()> {
     /// let custom_tcp_transport = Box::new(TcpTransport::new(Duration::from_millis(10))); // you may also implement you own transport!
-    /// let my_connection_config = ConnectionConfig { ..Default::default() };
+    /// let my_connection_config = ConnectionConfig::default();
     /// let connection = Connection::from_transport(custom_tcp_transport, "server", Guid::generate(), my_connection_config).await?;
     /// # Ok(())}
     /// ```
@@ -294,6 +295,7 @@ impl Connection {
             ));
         }
 
+        let server_requires_signing = smb2_negotiate_response.security_mode.signing_required();
         let dialect_impl = DialectImpl::new(dialect_rev);
         let mut negotiation = NegotiatedProperties {
             server_guid: smb2_negotiate_response.server_guid,
@@ -303,6 +305,7 @@ impl Connection {
             max_write_size: smb2_negotiate_response.max_write_size,
             auth_buffer: smb2_negotiate_response.buffer.clone(),
             signing_algo: None,
+            server_requires_signing,
             encryption_cipher: None,
             compression: None,
             #[cfg(feature = "posix")]
@@ -457,7 +460,9 @@ impl Connection {
             capabilities
         };
 
-        let security_mode = NegotiateSecurityMode::new().with_signing_enabled(has_signing);
+        let security_mode = NegotiateSecurityMode::new()
+            .with_signing_enabled(has_signing)
+            .with_signing_required(self.config.signing_mode == SigningMode::Required);
 
         NegotiateRequest {
             security_mode,
@@ -524,6 +529,7 @@ impl Connection {
     /// ## Notes:
     /// * Use the [`ConnectionConfig`] to configure authentication options.
     pub async fn authenticate(&self, identity: sspi::AuthIdentity) -> crate::Result<Session> {
+        self.check_session_signing_policy()?;
         let session = Session::create(
             identity,
             &self.handler,
@@ -537,6 +543,18 @@ impl Connection {
             .await?
             .insert(session.session_id(), session_handler);
         Ok(session)
+    }
+
+    fn check_session_signing_policy(&self) -> crate::Result<()> {
+        let info = self.conn_info().ok_or_else(|| {
+            Error::InvalidState("Connection must be negotiated before session setup.".into())
+        })?;
+        if info.negotiation.server_requires_signing
+            && self.config.signing_mode == SigningMode::Disabled
+        {
+            return Err(SecurityViolation::ServerRequiresSigning.into());
+        }
+        Ok(())
     }
 
     /// Returns the connection information, if the connection has been negotiated.

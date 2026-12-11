@@ -31,11 +31,6 @@ impl AsyncBackend {
                 .await
             {
                 Ok(_) => {}
-                Err(Error::TransportError(TransportError::NotConnected)) => {
-                    log::error!("Connection was force-closed by the server.");
-                    self_ref.token.cancel();
-                    break;
-                }
                 Err(Error::ConnectionStopped) => {
                     break;
                 }
@@ -45,13 +40,8 @@ impl AsyncBackend {
             }
         }
 
-        // Cleanup
-        log::debug!("Cleaning up worker loop.");
-        if let Ok(mut state) = worker.state.lock().await {
-            for (_, tx) in state.awaiting.drain() {
-                let _notify_result = tx.send(Err(Error::ConnectionStopped));
-            }
-        }
+        self_ref.token.cancel();
+        worker.finish_receive().await;
     }
 
     async fn loop_send(
@@ -96,14 +86,9 @@ impl AsyncBackend {
         worker: &Arc<ParallelWorker<Self>>,
     ) -> crate::Result<()> {
         select! {
-            // Receive a message from the server.
-            message_from_server = rtransport.receive() => {
-                worker.incoming_data_callback(message_from_server).await
-            }
-            // Cancel the loop.
-            _ = self.token.cancelled() => {
-                Err(Error::ConnectionStopped)
-            }
+            biased;
+            _ = self.token.cancelled() => Err(Error::ConnectionStopped),
+            result = worker.receive_from_transport(rtransport) => result,
         }
     }
 
@@ -116,14 +101,14 @@ impl AsyncBackend {
         worker: &Arc<ParallelWorker<Self>>,
     ) -> crate::Result<()> {
         select! {
-            // Send a message to the server.
-            message_to_send = send_channel.recv() => {
+            // If the queue and cancellation are both ready, stop before
+            // dequeuing or polling a write for the closing connection.
+            biased;
+            _ = self.token.cancelled() => Err(Error::ConnectionStopped),
+            result = async {
+                let message_to_send = send_channel.recv().await;
                 worker.outgoing_data_callback(message_to_send, wtransport).await
-            },
-            // Cancel the loop.
-            _ = self.token.cancelled() => {
-                Err(Error::ConnectionStopped)
-            }
+            } => result,
         }
     }
 }
@@ -222,6 +207,81 @@ impl MultiWorkerBackend for AsyncBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{connection::worker::Worker, msg_handler::OutgoingMessage};
+    use futures_core::future::BoxFuture;
+    use std::{future, net::SocketAddr};
+
+    struct BlockedTransport(Option<oneshot::Sender<()>>);
+
+    impl SmbTransportRead for BlockedTransport {
+        fn receive_exact<'a>(
+            &'a mut self,
+            _: &'a mut [u8],
+        ) -> BoxFuture<'a, std::result::Result<(), TransportError>> {
+            Box::pin(future::pending())
+        }
+    }
+
+    impl SmbTransportWrite for BlockedTransport {
+        fn send_raw<'a>(
+            &'a mut self,
+            _: &'a [u8],
+        ) -> BoxFuture<'a, std::result::Result<(), TransportError>> {
+            self.0.take().unwrap().send(()).unwrap();
+            Box::pin(future::pending())
+        }
+    }
+
+    impl SmbTransport for BlockedTransport {
+        fn connect<'a>(
+            &'a mut self,
+            _: &'a str,
+            _: SocketAddr,
+        ) -> BoxFuture<'a, std::result::Result<(), TransportError>> {
+            unreachable!("worker receives an already connected transport");
+        }
+
+        fn default_port(&self) -> u16 {
+            445
+        }
+
+        fn split(
+            self: Box<Self>,
+        ) -> std::result::Result<
+            (Box<dyn SmbTransportRead>, Box<dyn SmbTransportWrite>),
+            TransportError,
+        > {
+            Ok((Box::new(Self(None)), self))
+        }
+
+        fn remote_address(&self) -> std::result::Result<SocketAddr, TransportError> {
+            unreachable!("worker uses the split transport")
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_an_in_progress_write() {
+        let timeout = Duration::from_secs(2);
+        let (started, writing) = oneshot::channel();
+        let worker = ParallelWorker::<AsyncBackend>::start(
+            Box::new(BlockedTransport(Some(started))),
+            timeout,
+        )
+        .await
+        .unwrap();
+        worker
+            .send(OutgoingMessage::new(smb_msg::EchoRequest::default().into()))
+            .await
+            .unwrap();
+        tokio::time::timeout(timeout, writing)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(timeout, worker.stop())
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn closed_response_channel_is_a_typed_disconnect() {

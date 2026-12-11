@@ -30,16 +30,12 @@ const NUM_FILES: usize = 100;
 ))]
 #[serial] // Run only in a full-feature test, because it takes a while
 async fn test_smb_iterating_long_directory() -> Result<(), Box<dyn std::error::Error>> {
-    let (client, share_path) = make_server_connection(
-        TestConstants::DEFAULT_SHARE,
-        ConnectionConfig {
-            encryption_mode: EncryptionMode::Disabled,
-            #[cfg(feature = "posix")]
-            posix_extension_mode: PosixExtensionMode::Required,
-            ..Default::default()
-        }
-        .into(),
-    )
+    let (client, share_path) = make_server_connection(TestConstants::DEFAULT_SHARE, {
+        let config = ConnectionConfig::default().with_encryption_mode(EncryptionMode::Disabled);
+        #[cfg(feature = "posix")]
+        let config = config.with_posix_extension_mode(PosixExtensionMode::Required);
+        Some(config)
+    })
     .await?;
 
     let client = Arc::new(Mutex::new(client));

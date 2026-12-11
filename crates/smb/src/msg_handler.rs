@@ -90,6 +90,15 @@ pub struct IncomingMessage {
 }
 
 impl IncomingMessage {
+    /// Check that a session-scoped response belongs to the expected session.
+    pub(crate) fn check_session_id(&self, expected: u64) -> crate::Result<()> {
+        let actual = self.message.header.session_id;
+        if actual == 0 || actual != expected {
+            return Err(crate::SecurityViolation::UnexpectedSessionId { expected, actual }.into());
+        }
+        Ok(())
+    }
+
     /// Check the response status using the caller's receive policy.
     pub(crate) fn check_status(self, options: &ReceiveOptions<'_>) -> crate::Result<Self> {
         if !options.skip_status_check

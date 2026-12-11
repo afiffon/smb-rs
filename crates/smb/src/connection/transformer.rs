@@ -1,3 +1,4 @@
+use crate::SecurityViolation;
 use crate::session::{SessionAndChannel, SessionInfo};
 use crate::sync_helpers::*;
 use crate::{compression::*, msg_handler::*};
@@ -267,6 +268,7 @@ impl Transformer {
         let mut form = MessageForm::default();
 
         // 3. Decrpt
+        let mut encrypted_session_id = None;
         let (message, raw) = if let Response::Encrypted(encrypted_message) = message {
             let session_id = encrypted_message.header.session_id;
 
@@ -284,8 +286,10 @@ impl Transformer {
                     Ok(decryptor.clone())
                 })
                 .await?;
+            let decrypted = decryptor.decrypt_message(encrypted_message)?;
+            encrypted_session_id = Some(session_id);
             form.encrypted = true;
-            decryptor.decrypt_message(encrypted_message)?
+            decrypted
         } else {
             (message, data)
         };
@@ -317,6 +321,17 @@ impl Transformer {
         };
 
         let iovec = IoVec::from(raw);
+        // MS-SMB2 3.2.5.1.1.1 requires disconnecting on a session ID mismatch
+        // in a non-compounded response, including after decompression.
+        if let Some(outer) = encrypted_session_id
+            && outer != message.header.session_id
+        {
+            return Err(SecurityViolation::EncryptedSessionIdMismatch {
+                outer,
+                inner: message.header.session_id,
+            }
+            .into());
+        }
         // If fails, return TranformFailed, with message id.
         // this allows to notify the error to the task that was waiting for this message.
         match self
@@ -375,7 +390,14 @@ impl Transformer {
                         msg_id: Some(message.header.message_id),
                     }))?;
 
-                Ok(channel_info.signer()?.clone())
+                // MS-SMB2 3.2.5.1.3 uses Session.SigningKey for non-success
+                // SESSION_SETUP responses and the channel key for success.
+                Ok(channel_info
+                    .response_signer(
+                        message.header.command == Command::SessionSetup
+                            && message.header.status != Status::Success as u32,
+                    )?
+                    .clone())
             })
             .await?;
 

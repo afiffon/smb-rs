@@ -76,19 +76,6 @@ impl ChannelMessageHandler {
         })
     }
 
-    pub(crate) async fn make_for_setup(
-        setup_result: &Arc<RwLock<SessionAndChannel>>,
-        upstream: &ChannelUpstream,
-    ) -> crate::Result<Self> {
-        let session_id = setup_result.read().await?.session.read().await?.id();
-        Ok(Self {
-            session_id,
-            channel_id: u32::MAX,
-            upstream: upstream.clone(),
-            session_state: setup_result.clone(),
-        })
-    }
-
     /// (Internal)
     ///
     /// Verifies an [`IncomingMessage`] for the current session.
@@ -101,86 +88,24 @@ impl ChannelMessageHandler {
     /// An empty [`crate::Result`] if the message is valid, or an error if the message is invalid.
     #[maybe_async]
     async fn _verify_incoming(&self, incoming: &IncomingMessage) -> crate::Result<()> {
-        // allow unsigned messages only if the session is anonymous or guest.
-        // this is enforced against configuration when setting up the session.
-        let (unsigned_allowed, encryption_required) = {
-            let session = self.session_state.read().await?;
-            let session = session.session.read().await?;
-            let encryption_required = session.is_ready() && session.should_encrypt()?;
-            (session.allow_unsigned()?, encryption_required)
-        };
+        incoming.check_session_id(self.session_id)?;
 
-        self._verify_session_id(incoming)?;
-        // Make sure encryption is used when required.
-        if !incoming.form.encrypted && encryption_required {
-            return Err(Error::InvalidMessage(
-                "Message not encrypted, but encryption is required for the session!".to_string(),
-            ));
-        }
-        // and signed, unless allowed not to.
-        if !incoming.form.signed_or_encrypted() && !unsigned_allowed {
-            return Err(Error::InvalidMessage(
-                "Message not signed or encrypted, but signing is required for the session!"
-                    .to_string(),
-            ));
+        let session = self.session_state.read().await?;
+        let session = session.session.read().await?;
+        if session.should_encrypt()? && !incoming.form.encrypted {
+            return Err(SecurityViolation::EncryptionRequired.into());
         }
 
-        Ok(())
-    }
-
-    fn _verify_session_id(&self, incoming: &IncomingMessage) -> crate::Result<()> {
-        // Make sure that it's our session.
-        if incoming.message.header.session_id == 0 {
-            return Err(Error::InvalidMessage(
-                "No session ID in message that got to session!".to_string(),
-            ));
-        }
-        if incoming.message.header.session_id != self.session_id {
-            return Err(Error::InvalidMessage(
-                "Message not for this session!".to_string(),
-            ));
+        // MS-SMB2 3.2.5.1.3 excludes interim and unsolicited messages.
+        let header = &incoming.message.header;
+        if session.signing_required()?
+            && header.status != Status::Pending as u32
+            && header.message_id != u64::MAX
+            && !incoming.form.signed_or_encrypted()
+        {
+            return Err(SecurityViolation::IntegrityRequired.into());
         }
         Ok(())
-    }
-
-    /// **Insecure! Insecure! Insecure!**
-    ///
-    /// Receives a SESSION_SETUP response while authentication is being established.
-    /// Security validation may only be skipped before the session has keys.
-    /// # Arguments
-    /// * `options` - The options for receiving the message.
-    /// * `skip_security_validation` - Whether to skip security validation of the incoming message.
-    ///   This shall only be used when authentication is still being set up.
-    /// # Returns
-    /// An [`IncomingMessage`] if the message is valid, or an error if the message is invalid.
-    #[maybe_async]
-    pub(crate) async fn recvo_session_setup(
-        &self,
-        options: ReceiveOptions<'_>,
-        skip_security_validation: bool,
-    ) -> crate::Result<IncomingMessage> {
-        assert_eq!(
-            options.cmd,
-            Some(smb_msg::Command::SessionSetup),
-            "Session setup receive requires a SESSION_SETUP command filter"
-        );
-        let incoming = self._recv_upstream(&options).await?;
-
-        if !skip_security_validation {
-            self._verify_incoming(&incoming).await?;
-        } else {
-            // Note: this is performed here for extra security,
-            // while we could have just checked the session state, let's require
-            // the caller to explicitly state that it is okay to skip security validation.
-            let session = self.session_state.read().await?;
-            let session = session.session.read().await?;
-            assert!(
-                session.is_initial(),
-                "Incorrect internal state: security checks are never skipped, unless the session is still being set up!"
-            );
-        }
-
-        incoming.check_status(&options)
     }
 
     async fn _recv_upstream(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
@@ -204,7 +129,7 @@ impl ChannelMessageHandler {
         if incoming.message.header.status == Status::NetworkSessionExpired as u32
             || incoming.message.header.status == Status::UserSessionDeleted as u32
         {
-            self._verify_session_id(&incoming)?;
+            incoming.check_session_id(self.session_id)?;
             return Err(incoming.into_status_error());
         }
         Ok(incoming)
@@ -214,6 +139,13 @@ impl ChannelMessageHandler {
     ///
     /// Assures the sessions may not be used anymore.
     async fn _invalidate(&self) -> crate::Result<()> {
+        self.session_state
+            .read()
+            .await?
+            .session
+            .write()
+            .await?
+            .invalidate();
         self.upstream
             .worker()
             .ok_or_else(|| Error::InvalidState("Worker not available!".to_string()))?
@@ -244,25 +176,15 @@ impl MessageHandler for ChannelMessageHandler {
                 return Err(Error::InvalidState("Session is invalid".to_string()));
             }
 
-            // It is possible for a lower level to request encryption.
-            if msg.encrypt {
-                // Session must be ready to encrypt messages.
-                if !session.is_ready() {
-                    return Err(Error::InvalidState(
-                        "Session is not ready, cannot encrypt message".to_string(),
-                    ));
-                }
-            }
-            // Otherwise, we should check the session's configuration.
-            else if session.is_ready() || session.is_setting_up() {
-                // Encrypt if configured for the session,
-                if session.is_ready() && session.should_encrypt()? {
-                    msg.encrypt = true;
-                }
-                // Sign
-                else if !session.allow_unsigned()? {
-                    msg.message.header.flags.set_signed(true);
-                }
+            if session.is_ready() {
+                msg.encrypt |= session.should_encrypt()?;
+                let sign = !msg.encrypt
+                    && (session.signing_required()? || msg.message.header.flags.signed());
+                msg.message.header.flags.set_signed(sign);
+            } else if msg.encrypt || msg.message.header.flags.signed() {
+                return Err(Error::InvalidState(
+                    "Session is not ready to protect outgoing messages.".into(),
+                ));
             }
         }
         msg.message.header.session_id = self.session_id;

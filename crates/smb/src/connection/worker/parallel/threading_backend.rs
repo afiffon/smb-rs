@@ -28,21 +28,10 @@ impl ThreadingBackend {
 
     fn loop_receive(&self, mut rtransport: Box<dyn SmbTransportRead>) {
         while !self.is_cancelled() {
-            let next = rtransport.receive();
-            // Handle polling fail
-            if let Err(TransportError::IoError(ref e)) = next
-                && e.kind() == std::io::ErrorKind::WouldBlock
-            {
-                continue;
-            }
-            match self.worker.incoming_data_callback(next) {
+            match self.worker.receive_from_transport(rtransport.as_mut()) {
                 Ok(_) => {}
-                Err(Error::TransportError(TransportError::NotConnected)) => {
-                    log::error!("Connection closed.");
-                    self.stopped
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    break;
-                }
+                Err(Error::TransportError(TransportError::IoError(ref e)))
+                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(Error::ConnectionStopped) => {
                     break;
                 }
@@ -51,12 +40,11 @@ impl ThreadingBackend {
                 }
             }
         }
-        log::debug!("Receive loop finished. Cleaning up.");
-        if let Ok(mut state) = self.worker.state.lock() {
-            for (_, tx) in state.awaiting.drain() {
-                let _notify_result = tx.send(Err(Error::ConnectionStopped));
-            }
-        }
+
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.worker.finish_receive(rtransport.as_ref());
+        let _ = self.worker.sender.send(None);
     }
 
     fn loop_send(
@@ -65,7 +53,11 @@ impl ThreadingBackend {
         send_channel: mpsc::Receiver<Option<IoVec>>,
     ) {
         loop {
-            match self.loop_send_next(send_channel.recv(), wtransport.as_mut()) {
+            let message = send_channel.recv();
+            if self.is_cancelled() {
+                break;
+            }
+            match self.loop_send_next(message, wtransport.as_mut()) {
                 Ok(_) => {}
                 Err(Error::TransportError(TransportError::NotConnected)) => {
                     log::error!("Connection closed.");
@@ -149,7 +141,7 @@ impl MultiWorkerBackend for ThreadingBackend {
             .ok_or(Error::ConnectionStopped)?;
 
         // wake up the sender to stop the loop.
-        self.worker.sender.send(None).unwrap();
+        let _ = self.worker.sender.send(None);
 
         // Join the threads.
         handles

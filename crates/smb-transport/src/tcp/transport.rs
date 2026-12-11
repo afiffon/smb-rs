@@ -235,11 +235,44 @@ impl SmbTransportRead for TcpTransport {
     }
 
     #[cfg(not(feature = "async"))]
+    fn shutdown(&self) -> Result<()> {
+        self.reader
+            .as_ref()
+            .ok_or(TransportError::NotConnected)?
+            .shutdown(std::net::Shutdown::Both)?;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "async"))]
     fn set_read_timeout(&self, timeout: std::time::Duration) -> Result<()> {
         self.reader
             .as_ref()
             .ok_or(TransportError::NotConnected)?
             .set_read_timeout(Some(timeout))
             .map_err(|e| e.into())
+    }
+}
+
+#[cfg(all(test, not(feature = "async")))]
+mod tests {
+    use super::{SmbTransport, TcpTransport};
+    use std::{io::Read, net::TcpListener, time::Duration};
+
+    #[test]
+    fn read_half_shutdown_closes_split_connection() {
+        let timeout = Duration::from_secs(2);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = Box::new(TcpTransport::new(timeout));
+        client
+            .connect("localhost", listener.local_addr().unwrap())
+            .unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(timeout)).unwrap();
+
+        let (reader, mut writer) = client.split().unwrap();
+        reader.shutdown().unwrap();
+
+        assert!(writer.send_raw(b"closed").is_err());
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     }
 }

@@ -14,7 +14,7 @@ use smb_msg::{
 };
 
 use crate::{
-    Error, Resource,
+    Error, Resource, SecurityViolation,
     msg_handler::{HandlerReference, MessageHandler},
     session::SessionMessageHandler,
 };
@@ -47,11 +47,17 @@ impl Tree {
         name: &str,
         upstream: &Upstream,
         conn_info: &Arc<ConnectionInfo>,
+        is_guest_or_null: bool,
     ) -> crate::Result<Tree> {
-        // send and receive tree request & response.
-        let response = upstream
-            .send_recv(TreeConnectRequest::new(name).into())
-            .await?;
+        // SMB 3.1.1 requires signing here on named, unencrypted sessions.
+        // For earlier SMB 3.x dialects, protect the share encryption flags as well.
+        let require_integrity = conn_info.negotiation.dialect_rev.is_smb3() && !is_guest_or_null;
+        let mut request = OutgoingMessage::new(TreeConnectRequest::new(name).into());
+        request.message.header.flags.set_signed(require_integrity);
+        let response = upstream.sendo_recv(request).await?;
+        if require_integrity && !response.form.signed_or_encrypted() {
+            return Err(SecurityViolation::IntegrityRequired.into());
+        }
 
         let content = response.message.content.to_treeconnect()?;
 
@@ -79,9 +85,7 @@ impl Tree {
 
         // If encryption is required, make sure it is available.
         if content.share_flags.encrypt_data() && conn_info.config.encryption_mode.is_disabled() {
-            return Err(Error::InvalidMessage(
-                "Server requires encryption, but client does not support it".to_string(),
-            ));
+            return Err(SecurityViolation::EncryptionUnavailable.into());
         }
 
         let tree_id = response
@@ -330,10 +334,10 @@ impl MessageHandler for TreeMessageHandler {
         self.info()?;
         if !msg.message.header.flags.async_command() {
             msg.message.header.tree_id = self.tree_id.load(Ordering::SeqCst).into();
-            if self.info.share_flags.encrypt_data() {
-                msg.encrypt = true;
-            }
         }
+        // MS-SMB2 3.2.4.1.8 bases encryption on the share policy. An async
+        // header carries AsyncId in place of TreeId, but this handler knows the share.
+        msg.encrypt |= self.info.share_flags.encrypt_data();
 
         self.upstream.sendo(msg).await
     }
@@ -355,9 +359,7 @@ impl MessageHandler for TreeMessageHandler {
 
         // Make sure encryption is enforced if the share requires it.
         if !msg.form.encrypted && self.info()?.share_flags.encrypt_data() {
-            return Err(Error::InvalidMessage(
-                "Received unencrypted message on encrypted share".to_string(),
-            ));
+            return Err(SecurityViolation::EncryptionRequired.into());
         }
 
         Ok(msg)

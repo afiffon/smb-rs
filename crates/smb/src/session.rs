@@ -8,7 +8,7 @@ use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::{PreauthHashState, PreauthHashValue};
 use crate::connection::worker::Worker;
 use crate::{
-    Error,
+    Error, SecurityViolation, SigningMode,
     connection::ConnectionMessageHandler,
     crypto::KeyToDerive,
     msg_handler::{
@@ -113,10 +113,25 @@ impl Session {
                     "Cannot bind session that is not ready.".to_string(),
                 ));
             }
-            if session.allow_unsigned()? {
-                return Err(Error::InvalidState(
-                    "Cannot bind session that allows unsigned messages.".to_string(),
-                ));
+            if session.is_guest_or_null()? {
+                // MS-SMB2 3.3.5.5 requires the server to reject guest and anonymous binding.
+                return Err(SecurityViolation::GuestChannelBinding.into());
+            }
+            // Binding itself is signed and unencrypted. Session encryption
+            // protects ordinary traffic on every channel.
+            if !session.should_encrypt()? {
+                let channel_requires_signing = conn_info.negotiation.server_requires_signing
+                    || conn_info
+                        .config
+                        .signing_mode
+                        .requires_signing_for_named_sessions();
+                let session_requires_signing = session.signing_required()?;
+                if (channel_requires_signing && !session_requires_signing)
+                    || (conn_info.config.signing_mode == SigningMode::Disabled
+                        && session_requires_signing)
+                {
+                    return Err(SecurityViolation::ChannelSigningPolicyMismatch.into());
+                }
             }
         }
 
@@ -160,7 +175,7 @@ impl Session {
             let session = setup_result.read().await?;
             let session = session.session.read().await?;
             log::debug!("Session setup complete.");
-            if session.allow_unsigned()? {
+            if session.is_guest_or_null()? {
                 log::debug!("Session is guest/anonymous.");
             }
         };
@@ -180,7 +195,17 @@ impl Session {
     /// * `name` - The name of the tree to connect to.
     pub async fn tree_connect(&self, name: &UncPath) -> crate::Result<Tree> {
         let name = name.clone().with_no_path().to_string();
-        let tree = Tree::connect(&name, &self.session_handler, &self.conn_info).await?;
+        let is_guest_or_null = {
+            let channel = self.primary_channel.handler.session_state().read().await?;
+            channel.session.read().await?.is_guest_or_null()?
+        };
+        let tree = Tree::connect(
+            &name,
+            &self.session_handler,
+            &self.conn_info,
+            is_guest_or_null,
+        )
+        .await?;
         Ok(tree)
     }
 
@@ -218,7 +243,10 @@ impl SessionAndChannel {
         }
     }
 
-    pub fn set_channel(&mut self, channel: ChannelInfo) {
+    pub(crate) fn set_channel(&mut self, mut channel: ChannelInfo) {
+        if let Some(previous) = &mut self.channel {
+            channel.inherit_binding(previous);
+        }
         self.channel = Some(channel);
     }
 }

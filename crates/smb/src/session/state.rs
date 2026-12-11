@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::dialects::DialectImpl;
+use crate::{SecurityViolation, SigningMode, dialects::DialectImpl};
 
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
@@ -21,7 +21,7 @@ struct SessionAlgos {
 
 #[derive(Clone)]
 struct ChannelAlgos {
-    signer: MessageSigner,
+    signer: Option<MessageSigner>,
 }
 
 /// A factory for creating session and channel algorithms.
@@ -81,7 +81,9 @@ impl SessionAlgosFactory {
             Self::smb2_make_signer(channel_session_key, info)?
         };
 
-        Ok(ChannelAlgos { signer })
+        Ok(ChannelAlgos {
+            signer: Some(signer),
+        })
     }
 
     fn smb2_make_signer(
@@ -206,15 +208,13 @@ enum SessionInfoState {
     /// Initial state.
     Initial,
     /// The session is being set up, but not fully ready yet.
-    SettingUp {
-        algos: SessionAlgos,
-        allow_unsigned: bool,
-    },
+    SettingUp { algos: SessionAlgos },
     /// The session is ready for use, with the given algorithms and flags.
     Ready {
         algos: SessionAlgos,
         flags: SessionFlags,
         force_encryption: bool,
+        signing_required: bool,
     },
     /// The session is invalid, and should not be used anymore.
     Invalid,
@@ -234,10 +234,8 @@ pub struct ChannelInfo {
     algos: ChannelAlgos,
     valid: bool,
 
-    #[cfg(feature = "ksmbd-multichannel-compat")]
-    /// Indicates whether this channel was created temporarily for multichannel setup.
-    /// This is relevant for compatibility with ksmbd. See [`crate::connection::Transformer::verify_plain_incoming`]
-    binding: bool,
+    /// The original session signer, retained until channel binding completes.
+    binding_signer: Option<MessageSigner>,
 }
 
 impl ChannelInfo {
@@ -252,20 +250,38 @@ impl ChannelInfo {
             id: internal_id,
             algos,
             valid: true,
-            #[cfg(feature = "ksmbd-multichannel-compat")]
-            binding: false,
+            binding_signer: None,
+        })
+    }
+
+    /// Start a secondary channel with the original session signing key.
+    pub(crate) fn for_binding(&self, id: u32) -> crate::Result<Self> {
+        let mut channel = self.clone();
+        channel.binding_signer = Some(self.signer()?.clone());
+        channel.id = id;
+        Ok(channel)
+    }
+
+    pub(crate) fn inherit_binding(&mut self, previous: &mut Self) {
+        self.binding_signer = previous.binding_signer.take();
+    }
+
+    pub(crate) fn finish_binding(&mut self) {
+        self.binding_signer = None;
+    }
+
+    pub(crate) fn response_signer(&self, use_session_key: bool) -> crate::Result<&MessageSigner> {
+        let signer = self.signer()?;
+        Ok(if use_session_key {
+            self.binding_signer.as_ref().unwrap_or(signer)
+        } else {
+            signer
         })
     }
 
     #[cfg(feature = "ksmbd-multichannel-compat")]
-    pub(crate) fn with_binding(mut self, binding: bool) -> Self {
-        self.binding = binding;
-        self
-    }
-
-    #[cfg(feature = "ksmbd-multichannel-compat")]
     pub fn is_binding(&self) -> bool {
-        self.binding
+        self.binding_signer.is_some()
     }
 
     pub fn signer(&self) -> crate::Result<&MessageSigner> {
@@ -274,7 +290,15 @@ impl ChannelInfo {
                 "Channel is not valid, cannot get signer.".to_string(),
             ));
         }
-        Ok(&self.algos.signer)
+        self.algos
+            .signer
+            .as_ref()
+            .ok_or_else(|| SecurityViolation::SigningKeyUnavailable.into())
+    }
+
+    pub(crate) fn clear_signing_key(&mut self) {
+        self.algos.signer = None;
+        self.binding_signer = None;
     }
 
     pub fn invalidate(&mut self) {
@@ -302,7 +326,7 @@ impl SessionInfo {
     }
 
     /// Starts the session setup process.
-    pub fn setup(
+    pub(crate) fn setup(
         &mut self,
         session_key: &KeyToDerive,
         preauth_hash: &Option<PreauthHashValue>,
@@ -317,12 +341,7 @@ impl SessionInfo {
         let algos = SessionAlgosFactory::new_session(session_key, preauth_hash, info)?;
         log::trace!("Session algos set up: {algos:?}");
 
-        let info_allows_unsigned = info.config.allow_unsigned_guest_access;
-
-        self.state = Some(SessionInfoState::SettingUp {
-            algos,
-            allow_unsigned: info_allows_unsigned,
-        });
+        self.state = Some(SessionInfoState::SettingUp { algos });
 
         Ok(())
     }
@@ -330,51 +349,56 @@ impl SessionInfo {
     /// Turns the session into a ready state.
     ///
     /// Verifies the session flags against the connection config, and sets them in the session info.
-    pub fn ready(&mut self, flags: SessionFlags, conn_info: &ConnectionInfo) -> crate::Result<()> {
+    pub(crate) fn ready(
+        &mut self,
+        flags: SessionFlags,
+        conn_info: &ConnectionInfo,
+    ) -> crate::Result<()> {
         if !self.is_setting_up() {
             return Err(crate::Error::InvalidState(
                 "Session is not set up, cannot set flags.".to_string(),
             ));
         }
 
-        // When session flags are finally set, make sure the server accepts encryption,
-        // if it is required for us. Also, make sure it is not a null/guest session.
-
-        let force_encryption = if conn_info.config.encryption_mode.is_required() {
-            if !flags.encrypt_data() {
-                log::debug!(
-                    "Note! session does not require encryption, but it is required by the connection config. Forcing encryption."
-                );
+        let is_guest_or_null = flags.is_guest_or_null_session();
+        let signing_mode = conn_info.config.signing_mode;
+        let server_requires_signing = conn_info.negotiation.server_requires_signing;
+        if is_guest_or_null {
+            if signing_mode == SigningMode::Required || server_requires_signing {
+                return Err(SecurityViolation::GuestSigningPolicyMismatch.into());
             }
-            let encryption_ok =
-                if let SessionInfoState::SettingUp { algos, .. } = self.state.as_ref().unwrap() {
-                    algos.encryptor.is_some() && algos.decryptor.is_some()
-                } else {
-                    false
-                };
-            if !encryption_ok {
-                return Err(crate::Error::InvalidMessage(
-                    "Encryption is required by the connection config, but is not available!"
-                        .to_string(),
-                ));
+            if flags.encrypt_data() || conn_info.config.encryption_mode.is_required() {
+                return Err(SecurityViolation::GuestEncryptionPolicyMismatch.into());
             }
-            true
-        } else {
-            false
-        };
-
-        if !conn_info.config.allow_unsigned_guest_access && flags.is_guest_or_null_session() {
-            return Err(crate::Error::InvalidMessage(
-                "Signing may be disabled to allow guest or anonymous logins.".to_string(),
-            ));
         }
 
+        let force_encryption = conn_info.config.encryption_mode.is_required();
+        if force_encryption || flags.encrypt_data() {
+            let Some(SessionInfoState::SettingUp { algos }) = &self.state else {
+                unreachable!();
+            };
+            if algos.encryptor.is_none() || algos.decryptor.is_none() {
+                return Err(SecurityViolation::EncryptionUnavailable.into());
+            }
+        }
+
+        let signing_required = !is_guest_or_null
+            && !flags.encrypt_data()
+            && (server_requires_signing || signing_mode.requires_signing_for_named_sessions());
+
         self.state = match self.state.take() {
-            Some(SessionInfoState::SettingUp { algos, .. }) => Some(SessionInfoState::Ready {
-                algos,
-                flags,
-                force_encryption,
-            }),
+            Some(SessionInfoState::SettingUp { mut algos }) => {
+                if is_guest_or_null {
+                    algos.encryptor = None;
+                    algos.decryptor = None;
+                }
+                Some(SessionInfoState::Ready {
+                    algos,
+                    flags,
+                    force_encryption,
+                    signing_required,
+                })
+            }
             _ => unreachable!(),
         };
         log::debug!("Session {} flags set: {:?}", self.session_id, flags);
@@ -425,15 +449,20 @@ impl SessionInfo {
         }
     }
 
-    /// Returns whether the session is a guest or anonymous session.
-    /// If the session is not setting up or ready, it will return an error.
-    pub fn allow_unsigned(&self) -> crate::Result<bool> {
+    /// Returns whether ordinary plaintext traffic for this established session must be signed.
+    pub fn signing_required(&self) -> crate::Result<bool> {
+        match &self.state {
+            Some(SessionInfoState::Ready {
+                signing_required, ..
+            }) => Ok(*signing_required),
+            _ => Err(crate::Error::InvalidState("Session is not ready!".into())),
+        }
+    }
+
+    pub fn is_guest_or_null(&self) -> crate::Result<bool> {
         match &self.state {
             Some(SessionInfoState::Ready { flags, .. }) => Ok(flags.is_guest_or_null_session()),
-            Some(SessionInfoState::SettingUp { allow_unsigned, .. }) => Ok(*allow_unsigned),
-            _ => Err(crate::Error::InvalidState(
-                "Session is not setting up or ready!".to_string(),
-            )),
+            _ => Err(crate::Error::InvalidState("Session is not ready!".into())),
         }
     }
 

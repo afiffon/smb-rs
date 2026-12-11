@@ -32,6 +32,8 @@ pub struct NegotiatedProperties {
     /// and if not specified, this property is not set, but the connection may still be
     /// signed using the default algorithm, as specified in the spec.
     pub signing_algo: Option<SigningAlgorithmId>,
+    /// Whether the server set SIGNING_REQUIRED in its NEGOTIATE response.
+    pub server_requires_signing: bool,
     /// Encryption cipher used for the connection, and specified by the server
     /// using negotiation context. This is irrelevant for dialects below 3.1.1,
     /// and if not specified, this property is not set, but the connection may still be

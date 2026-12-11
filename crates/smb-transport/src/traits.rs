@@ -133,6 +133,14 @@ pub trait SmbTransportRead: Send {
         Ok(data)
     }
 
+    /// Shuts down the underlying connection, including any split write half.
+    /// The default does nothing. Transports with shared blocking I/O must
+    /// override this to interrupt an active write from the read half.
+    #[cfg(not(feature = "async"))]
+    fn shutdown(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// For synchronous implementations, sets the read timeout for the connection.
     /// This is useful when polling for messages.
     #[cfg(not(feature = "async"))]

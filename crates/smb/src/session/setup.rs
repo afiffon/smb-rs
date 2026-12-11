@@ -15,8 +15,6 @@ where
     last_setup_response: Option<SessionSetupResponse>,
     flags: Option<SessionFlags>,
 
-    handler: Option<ChannelMessageHandler>,
-
     /// should always be set; this is Option to allow moving it out during setup,
     /// when it is being updated.
     preauth_hash: Option<PreauthHashState>,
@@ -28,7 +26,6 @@ where
     conn_info: &'a Arc<ConnectionInfo>,
 
     // A place to store the current setup channel, until it is set into the info.
-    channel: Option<ChannelInfo>,
     new_channel_id: u32,
 
     _phantom: std::marker::PhantomData<T>,
@@ -52,12 +49,10 @@ where
             last_setup_response: None,
             flags: None,
             session_state: None,
-            handler: None,
             preauth_hash: Some(conn_info.preauth_hash.clone()),
             authenticator,
             upstream,
             conn_info,
-            channel: None,
             new_channel_id,
             _phantom: std::marker::PhantomData,
         };
@@ -70,19 +65,11 @@ where
             let channel = primary_session
                 .channel
                 .as_ref()
-                .expect("A properly initialized session is expected in session setup.")
-                .clone();
-            #[cfg(feature = "ksmbd-multichannel-compat")]
-            let channel = channel.with_binding(true);
-
-            setup.set_session(session).await?;
-            setup
-                .session_state
-                .as_ref()
-                .expect("Should have been set up by set_session()")
-                .write()
-                .await?
-                .channel = Some(channel);
+                .ok_or_else(|| {
+                    Error::InvalidState("Primary session has no signing channel.".into())
+                })?
+                .for_binding(new_channel_id)?;
+            setup.set_session(session, Some(channel)).await?;
         }
 
         Ok(setup)
@@ -159,7 +146,7 @@ where
                 if self.session_state.is_none() {
                     let session_id = response.message.header.session_id;
                     log::trace!("Creating session state with id {session_id}.");
-                    self.set_session(T::init_session(self, session_id).await?)
+                    self.set_session(T::init_session(self, session_id).await?, None)
                         .await?;
                 }
                 self.next_preauth_hash(&response.raw);
@@ -203,22 +190,12 @@ where
                 "Session setup response has no session ID.".into(),
             ));
         }
-        if self
-            .handler
-            .as_ref()
-            .is_some_and(|handler| handler.session_id() != session_id)
-        {
-            return Err(Error::InvalidMessage(
-                "Session setup response has a mismatched session ID.".into(),
-            ));
-        }
-
         let setup_response = response.message.content.as_sessionsetup()?;
         if response.message.header.status == Status::Success as u32
             && !setup_response.session_flags.is_guest_or_null_session()
             && !response.form.signed_or_encrypted()
         {
-            return Err(Error::InvalidMessage("Expected a signed message!".into()));
+            return Err(SecurityViolation::SignatureRequired.into());
         }
         Ok(())
     }
@@ -253,18 +230,21 @@ where
         Ok(())
     }
 
-    async fn set_session(&mut self, session: Arc<RwLock<SessionInfo>>) -> crate::Result<()> {
+    async fn set_session(
+        &mut self,
+        session: Arc<RwLock<SessionInfo>>,
+        channel: Option<ChannelInfo>,
+    ) -> crate::Result<()> {
         let session_id = session.read().await?.id();
-        let result = SessionAndChannel::new(session_id, session);
+        let mut result = SessionAndChannel::new(session_id, session);
+        if let Some(channel) = channel {
+            result.set_channel(channel);
+        }
         let session = Arc::new(RwLock::new(result));
-
-        let setup_handler = ChannelMessageHandler::make_for_setup(&session, self.upstream).await?;
-        self.handler = Some(setup_handler);
 
         self.upstream
             .worker()
-            .ok_or_else(|| Error::InvalidState("Worker not available!".to_string()))
-            .unwrap()
+            .ok_or_else(|| Error::InvalidState("Worker not available!".to_string()))?
             .session_started(&session)
             .await?;
 
@@ -281,46 +261,42 @@ where
             .with_cmd(Some(smb_msg::Command::SessionSetup))
             .with_msg_id(for_msg_id);
 
-        let channel_set_up = self.session_state.is_some()
-            && self
-                .session_state
-                .as_ref()
-                .unwrap()
-                .read()
-                .await?
-                .channel
-                .is_some();
-        let skip_security_validation =
-            expected_status == Status::MoreProcessingRequired && !channel_set_up;
-        if let Some(handler) = &self.handler {
-            log::trace!(
-                "setup loop: receiving with channel handler; skip_security_validation={skip_security_validation}"
-            );
-            handler
-                .recvo_session_setup(roptions, skip_security_validation)
-                .await
-        } else {
-            if !skip_security_validation {
-                return Err(Error::InvalidState(
-                    "Cannot validate session setup success without a channel handler.".into(),
-                ));
+        let incoming = self
+            .upstream
+            .recvo(roptions.clone().with_skip_status_check(true))
+            .await?;
+        let status = incoming.message.header.status;
+        if let Some(state) = &self.session_state {
+            let expected = state.read().await?.session_id;
+            incoming.check_session_id(expected)?;
+            if status == Status::NetworkSessionExpired as u32
+                || status == Status::UserSessionDeleted as u32
+            {
+                return Err(incoming.into_status_error());
             }
-            log::trace!("setup loop: receiving with upstream handler");
-            self.upstream.handler.recvo(roptions).await
         }
+        if T::BINDING && !incoming.form.signed {
+            return Err(SecurityViolation::SignatureRequired.into());
+        }
+        if !T::BINDING
+            && expected_status == Status::Success
+            && status != Status::Success as u32
+            && (self.conn_info.config.signing_mode == SigningMode::Required
+                || self.conn_info.negotiation.server_requires_signing)
+            && !incoming.form.signed_or_encrypted()
+        {
+            return Err(SecurityViolation::IntegrityRequired.into());
+        }
+        incoming.check_status(&roptions)
     }
 
     async fn send_setup_request(&mut self, buf: Vec<u8>) -> crate::Result<SendMessageResult> {
         // Include each request before deriving the keys that validate its response.
-        let request = T::make_request(self, buf).await?;
-
-        let send_result = if let Some(handler) = self.handler.as_ref() {
-            log::trace!("setup loop: sending with channel handler");
-            handler.sendo(request).await?
-        } else {
-            log::trace!("setup loop: sending with upstream handler");
-            self.upstream.sendo(request).await?
-        };
+        let mut request = T::make_request(self, buf).await?;
+        if let Some(state) = &self.session_state {
+            request.message.header.session_id = state.read().await?.session_id;
+        }
+        let send_result = self.upstream.sendo(request).await?;
 
         self.next_preauth_hash(send_result.raw.as_ref().unwrap());
         Ok(send_result)
@@ -328,8 +304,7 @@ where
 
     /// Initializes the channel that is resulted from the current session setup.
     /// - Calls `T::on_session_key_exchanged` before setting up the channel.
-    /// - Sets `self.channel` to the instantiated channel.
-    /// - Calls `T::on_channel_set_up` after setting up the channel.
+    /// - Installs the new channel in the shared session state.
     async fn make_channel(&mut self) -> crate::Result<()> {
         T::on_session_key_exchanged(self).await?;
         log::trace!("Session keys are set.");
@@ -341,10 +316,8 @@ where
             self.conn_info,
         )?;
 
-        self.channel = Some(channel_info);
-
         let mut session_lock = self.session_state.as_ref().unwrap().write().await?;
-        session_lock.set_channel(self.channel.take().unwrap());
+        session_lock.set_channel(channel_info);
 
         log::trace!("Channel for current setup has been initialized");
         Ok(())
@@ -380,18 +353,23 @@ where
 
 #[maybe_async(AFIT)]
 pub(crate) trait SessionSetupProperties {
+    const BINDING: bool = false;
+
     /// This function is called when setup error is encountered, to perform any necessary cleanup.
     async fn error_cleanup<T>(setup: &mut SessionSetup<'_, T>) -> crate::Result<()>
     where
         T: SessionSetupProperties;
 
-    fn _make_default_request(buffer: Vec<u8>, dfs: bool) -> OutgoingMessage {
+    fn _make_default_request(buffer: Vec<u8>, conn_info: &ConnectionInfo) -> OutgoingMessage {
+        let signing_required = conn_info.config.signing_mode == crate::SigningMode::Required;
         OutgoingMessage::new(
             SessionSetupRequest::new(
                 buffer,
-                SessionSecurityMode::new().with_signing_enabled(true),
+                SessionSecurityMode::new()
+                    .with_signing_enabled(!signing_required)
+                    .with_signing_required(signing_required),
                 SetupRequestFlags::new(),
-                NegotiateCapabilities::new().with_dfs(dfs),
+                NegotiateCapabilities::new().with_dfs(conn_info.negotiation.caps.dfs()),
             )
             .into(),
         )
@@ -405,8 +383,7 @@ pub(crate) trait SessionSetupProperties {
     where
         T: SessionSetupProperties,
     {
-        let has_dfs = _setup.conn_info().negotiation.caps.dfs();
-        Ok(Self::_make_default_request(buffer, has_dfs))
+        Ok(Self::_make_default_request(buffer, _setup.conn_info()))
     }
 
     async fn init_session<T>(
@@ -433,6 +410,8 @@ pub(crate) struct SmbSessionBind;
 
 #[maybe_async(AFIT)]
 impl SessionSetupProperties for SmbSessionBind {
+    const BINDING: bool = true;
+
     async fn make_request<T>(
         _setup: &mut SessionSetup<'_, T>,
         buffer: Vec<u8>,
@@ -441,8 +420,7 @@ impl SessionSetupProperties for SmbSessionBind {
         T: SessionSetupProperties,
     {
         // TODO: what about DFS in previous session?
-        let has_dfs = _setup.conn_info().negotiation.caps.dfs();
-        let mut request = Self::_make_default_request(buffer, has_dfs);
+        let mut request = Self::_make_default_request(buffer, _setup.conn_info());
         request
             .message
             .content
@@ -450,6 +428,8 @@ impl SessionSetupProperties for SmbSessionBind {
             .unwrap()
             .flags
             .set_binding(true);
+        // MS-SMB2 3.2.5.3.1 requires signing; 3.2.4.1.8 forbids encryption.
+        request.message.header.flags.set_signed(true);
         Ok(request)
     }
 
@@ -479,10 +459,12 @@ impl SessionSetupProperties for SmbSessionBind {
         panic!("(Primary) Session should be provided in construction, rather than during setup!");
     }
 
-    async fn on_setup_success<T>(_setup: &mut SessionSetup<'_, T>) -> crate::Result<()>
+    async fn on_setup_success<T>(setup: &mut SessionSetup<'_, T>) -> crate::Result<()>
     where
         T: SessionSetupProperties,
     {
+        let mut state = setup.session_state.as_ref().unwrap().write().await?;
+        state.channel.as_mut().unwrap().finish_binding();
         Ok(())
     }
 }
@@ -542,9 +524,17 @@ impl SessionSetupProperties for SmbSessionNew {
         T: SessionSetupProperties,
     {
         log::trace!("Session setup successful");
-        let result = setup.session_state.as_ref().unwrap().read().await?;
-        let mut session = result.session.write().await?;
-        session.ready(setup.flags.unwrap(), setup.conn_info)
+        let mut result = setup.session_state.as_ref().unwrap().write().await?;
+        let flags = setup.flags.unwrap();
+        result
+            .session
+            .write()
+            .await?
+            .ready(flags, setup.conn_info)?;
+        if flags.is_guest_or_null_session() {
+            result.channel.as_mut().unwrap().clear_signing_key();
+        }
+        Ok(())
     }
 
     async fn init_session<T>(
