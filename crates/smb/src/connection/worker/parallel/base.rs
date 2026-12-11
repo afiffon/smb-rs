@@ -113,6 +113,14 @@ where
                 Some(msg_id) => (Err(crate::Error::TranformFailed(e)), msg_id),
                 None => return Err(Error::TranformFailed(e)),
             },
+            Err(
+                e @ Error::SecurityViolation(crate::SecurityViolation::EncryptedSessionIdMismatch {
+                    ..
+                }),
+            ) => {
+                self.stopped.store(true, Ordering::SeqCst);
+                return Err(e);
+            }
             Err(e) => {
                 log::error!("Failed to transform message: {e:?}");
                 return Err(e);
@@ -251,6 +259,9 @@ where
     }
 
     async fn send(&self, msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
+        if self.stopped() {
+            return Err(Error::ConnectionStopped);
+        }
         log::trace!("ParallelWorker::send({msg:?}) called");
         let return_raw_data = msg.return_raw_data;
 

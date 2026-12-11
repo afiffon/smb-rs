@@ -9,7 +9,7 @@ use crate::connection::preauth_hash::PreauthHashState;
 use crate::dialects::DialectImpl;
 use crate::session::ChannelMessageHandler;
 use crate::sync_helpers::*;
-use crate::{Error, crypto, msg_handler::*, session::Session};
+use crate::{Error, SecurityViolation, crypto, msg_handler::*, session::Session};
 use binrw::prelude::*;
 pub use config::*;
 use connection_info::{ConnectionInfo, NegotiatedProperties};
@@ -54,7 +54,7 @@ impl Connection {
         Ok(Connection {
             handler: HandlerReference::new(ConnectionMessageHandler::new(
                 client_guid,
-                config.credits_backlog,
+                config.credits_backlog(),
             )),
             config,
             server_name: server_name.to_string(),
@@ -92,6 +92,7 @@ impl Connection {
             ));
         }
 
+        self.check_session_signing_policy()?;
         primary_session
             .bind(
                 identity,
@@ -107,12 +108,15 @@ impl Connection {
             return Err(Error::InvalidState("Already connected".into()));
         }
 
-        let mut transport = make_transport(&self.config.transport, self.config.timeout())?;
+        let mut transport = make_transport(self.config.transport(), self.config.timeout())?;
 
         let mut actual_connect_address = self.server_address;
         if actual_connect_address.port() == 0 {
-            actual_connect_address
-                .set_port(self.config.port.unwrap_or_else(|| transport.default_port()));
+            actual_connect_address.set_port(
+                self.config
+                    .port()
+                    .unwrap_or_else(|| transport.default_port()),
+            );
         }
 
         log::info!(
@@ -124,7 +128,7 @@ impl Connection {
             .await?;
 
         log::info!("Connected to {}. Negotiating.", self.server_name);
-        self._negotiate(transport, self.config.smb2_only_negotiate)
+        self._negotiate(transport, self.config.smb2_only_negotiate())
             .await?;
 
         Ok(())
@@ -153,7 +157,7 @@ impl Connection {
     /// # #[tokio::main]
     /// # async fn main() -> Result<()> {
     /// let custom_tcp_transport = Box::new(TcpTransport::new(Duration::from_millis(10))); // you may also implement you own transport!
-    /// let my_connection_config = ConnectionConfig { ..Default::default() };
+    /// let my_connection_config = ConnectionConfig::default();
     /// let connection = Connection::from_transport(custom_tcp_transport, "server", Guid::generate(), my_connection_config).await?;
     /// # Ok(())}
     /// ```
@@ -164,7 +168,7 @@ impl Connection {
         config: ConnectionConfig,
     ) -> crate::Result<Self> {
         let conn = Self::build(server, transport.remote_address()?, client_guid, config)?;
-        conn._negotiate(transport, conn.config.smb2_only_negotiate)
+        conn._negotiate(transport, conn.config.smb2_only_negotiate())
             .await?;
         Ok(conn)
     }
@@ -247,8 +251,8 @@ impl Connection {
         log::debug!("Negotiating SMB2");
 
         // List possible versions to run with.
-        let min_dialect = self.config.min_dialect.unwrap_or(Dialect::MIN);
-        let max_dialect = self.config.max_dialect.unwrap_or(Dialect::MAX);
+        let min_dialect = self.config.min_dialect().unwrap_or(Dialect::MIN);
+        let max_dialect = self.config.max_dialect().unwrap_or(Dialect::MAX);
         let dialects: Vec<Dialect> = Dialect::ALL
             .iter()
             .filter(|dialect| **dialect >= min_dialect && **dialect <= max_dialect)
@@ -261,7 +265,7 @@ impl Connection {
             ));
         }
 
-        let encryption_algos = if !self.config.encryption_mode.is_disabled() {
+        let encryption_algos = if !self.config.encryption_mode().is_disabled() {
             crypto::ENCRYPTING_ALGOS.into()
         } else {
             vec![]
@@ -295,13 +299,6 @@ impl Connection {
         }
 
         let server_requires_signing = smb2_negotiate_response.security_mode.signing_required();
-        if server_requires_signing && self.config.signing_mode == SigningMode::Disabled {
-            return Err(Error::NegotiationError(
-                "The server requires signing, but signing is disabled in the connection config."
-                    .into(),
-            ));
-        }
-
         let dialect_impl = DialectImpl::new(dialect_rev);
         let mut negotiation = NegotiatedProperties {
             server_guid: smb2_negotiate_response.server_guid,
@@ -373,7 +370,7 @@ impl Connection {
         let client_guid = self.handler.client_guid;
         let client_netname = self
             .config
-            .client_name
+            .client_name()
             .clone()
             .unwrap_or_else(|| "smb-client".to_string());
         let has_signing = !signing_algorithms.is_empty();
@@ -406,7 +403,7 @@ impl Connection {
                 SigningCapabilities { signing_algorithms }.into(),
             ];
             #[cfg(feature = "posix")]
-            if self.config.posix_extension_mode != PosixExtensionMode::Disabled {
+            if self.config.posix_extension_mode() != PosixExtensionMode::Disabled {
                 ctx_list.push(
                     PosixExtensionsAvailable {
                         posix_tag: PosixExtensionsAvailable::VERSION_1,
@@ -416,7 +413,7 @@ impl Connection {
             }
             // QUIC
             #[cfg(feature = "quic")]
-            if matches!(self.config.transport, TransportConfig::Quic(_)) {
+            if matches!(self.config.transport(), TransportConfig::Quic(_)) {
                 ctx_list.push(NegotiateContext {
                     context_type: NegotiateContextType::TransportCapabilities,
                     data: NegotiateContextValue::TransportCapabilities(
@@ -448,7 +445,7 @@ impl Connection {
                 .with_dfs(true)
                 .with_leasing(true)
                 .with_large_mtu(true)
-                .with_multi_channel(self.config.multichannel.is_enabled())
+                .with_multi_channel(self.config.multichannel().is_enabled())
                 .with_persistent_handles(false)
                 .with_directory_leasing(true);
 
@@ -457,7 +454,7 @@ impl Connection {
             }
 
             // Enable notifications by client config + build config.
-            if !self.config.disable_notifications
+            if !self.config.disable_notifications()
                 && cfg!(not(feature = "single_threaded"))
                 && supported_dialects.contains(&Dialect::Smb0311)
             {
@@ -468,7 +465,7 @@ impl Connection {
 
         let security_mode = NegotiateSecurityMode::new()
             .with_signing_enabled(has_signing)
-            .with_signing_required(self.config.signing_mode == SigningMode::Required);
+            .with_signing_required(self.config.signing_mode() == SigningMode::Required);
 
         NegotiateRequest {
             security_mode,
@@ -510,7 +507,7 @@ impl Connection {
             .await;
 
         #[cfg(not(feature = "single_threaded"))]
-        if !self.config.disable_notifications && info.negotiation.caps.notifications() {
+        if !self.config.disable_notifications() && info.negotiation.caps.notifications() {
             log::debug!("Starting Notification job.");
             self.handler.handler.start_notify().await?;
             log::debug!("Notification job started.");
@@ -535,6 +532,7 @@ impl Connection {
     /// ## Notes:
     /// * Use the [`ConnectionConfig`] to configure authentication options.
     pub async fn authenticate(&self, identity: sspi::AuthIdentity) -> crate::Result<Session> {
+        self.check_session_signing_policy()?;
         let session = Session::create(
             identity,
             &self.handler,
@@ -548,6 +546,18 @@ impl Connection {
             .await?
             .insert(session.session_id(), session_handler);
         Ok(session)
+    }
+
+    fn check_session_signing_policy(&self) -> crate::Result<()> {
+        let info = self.conn_info().ok_or_else(|| {
+            Error::InvalidState("Connection must be negotiated before session setup.".into())
+        })?;
+        if info.negotiation.server_requires_signing
+            && self.config.signing_mode() == SigningMode::Disabled
+        {
+            return Err(SecurityViolation::ServerRequiresSigning.into());
+        }
+        Ok(())
     }
 
     /// Returns the connection information, if the connection has been negotiated.
@@ -603,10 +613,6 @@ impl ConnectionMessageHandler {
             stop_notifications: Default::default(),
             sessions: Mutex::new(HashMap::with_capacity(1)),
         }
-    }
-
-    pub(crate) fn conn_info(&self) -> Option<&Arc<ConnectionInfo>> {
-        self.conn_info.get()
     }
 
     pub fn worker(&self) -> Option<&Arc<WorkerImpl>> {

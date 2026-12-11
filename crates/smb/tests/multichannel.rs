@@ -4,7 +4,7 @@ mod common;
 use common::*;
 use serial_test::serial;
 use smb::connection::MultiChannelConfig;
-use smb::{Connection, Error, Guid, SigningMode};
+use smb::{Connection, Error, Guid, SecurityViolation, SigningMode};
 use std::net::ToSocketAddrs;
 
 /// This test is a bit special.
@@ -21,8 +21,7 @@ use std::net::ToSocketAddrs;
 ))]
 #[serial]
 async fn test_multichannel_connection() -> Result<(), Box<dyn std::error::Error>> {
-    let mut config = default_connection_config();
-    config.multichannel = MultiChannelConfig::Always;
+    let config = default_connection_config().with_multichannel(MultiChannelConfig::Always);
     let (client, share_path) =
         make_server_connection(TestConstants::DEFAULT_SHARE, Some(config)).await?;
 
@@ -33,6 +32,25 @@ async fn test_multichannel_connection() -> Result<(), Box<dyn std::error::Error>
         channels.len()
     );
 
+    Ok(())
+}
+
+#[test_log::test(maybe_async::test(
+    not(feature = "async"),
+    async(feature = "async", tokio::test(flavor = "multi_thread"))
+))]
+#[serial]
+async fn test_multichannel_primary_only() -> smb::Result<()> {
+    for mode in [
+        MultiChannelConfig::Disabled,
+        #[cfg(feature = "rdma")]
+        MultiChannelConfig::RdmaOnly,
+    ] {
+        let config = default_connection_config().with_multichannel(mode);
+        let (client, path) =
+            make_server_connection(TestConstants::DEFAULT_SHARE, Some(config)).await?;
+        assert_eq!(client.get_channels(&path).await?.len(), 1);
+    }
     Ok(())
 }
 
@@ -70,9 +88,12 @@ async fn test_multichannel_optional_signing() -> Result<(), Box<dyn std::error::
     strict.connect().await?;
     assert!(matches!(
         strict.bind_session(&session, identity.clone()).await,
-        Err(Error::InvalidState(message)) if message.contains("signing policy")
+        Err(Error::SecurityViolation(
+            SecurityViolation::ChannelSigningPolicyMismatch
+        ))
     ));
 
+    strict.close().await?;
     let alternate = Connection::build(&server, address, client_guid, config)?;
     alternate.connect().await?;
     let channel_id = alternate.bind_session(&session, identity).await?;
@@ -80,7 +101,6 @@ async fn test_multichannel_optional_signing() -> Result<(), Box<dyn std::error::
 
     session.logoff().await?;
     alternate.close().await?;
-    strict.close().await?;
     primary.close().await?;
     Ok(())
 }

@@ -36,6 +36,15 @@ impl AsyncBackend {
                     self_ref.token.cancel();
                     break;
                 }
+                Err(
+                    e @ Error::SecurityViolation(
+                        crate::SecurityViolation::EncryptedSessionIdMismatch { .. },
+                    ),
+                ) => {
+                    log::error!("Disconnecting: {e}");
+                    self_ref.token.cancel();
+                    break;
+                }
                 Err(Error::ConnectionStopped) => {
                     break;
                 }

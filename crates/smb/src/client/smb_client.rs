@@ -1,4 +1,3 @@
-use crate::ConnectionConfig;
 use crate::{Connection, Error, FileCreateArgs, Pipe, Resource, Session, Tree, sync_helpers::*};
 use maybe_async::maybe_async;
 use smb_msg::{NetworkInterfaceInfo, ReferralEntry, ReferralEntryValue, Status};
@@ -400,15 +399,12 @@ impl Client {
         log::debug!("Creating new connection to {server}",);
 
         let config = if let Some(transport) = transport {
-            ConnectionConfig {
-                transport,
-                ..self.config.connection.clone()
-            }
+            self.config.connection().clone().with_transport(transport)
         } else {
-            self.config.connection.clone()
+            self.config.connection().clone()
         };
 
-        let conn = Connection::build(server, server_address, self.config.client_guid, config)?;
+        let conn = Connection::build(server, server_address, self.config.client_guid(), config)?;
 
         let conn = Arc::new(conn);
 
@@ -570,7 +566,7 @@ impl Client {
         let resource = match file_result {
             Ok(file) => Ok(file),
             Err(Error::ReceivedErrorMessage(Status::U32_PATH_NOT_COVERED, _)) => {
-                if self.config.dfs {
+                if self.config.dfs() {
                     DfsResolver::new(self).resolve_to_dfs_file(path, args).await
                 } else {
                     Err(Error::UnsupportedOperation(
@@ -652,7 +648,7 @@ impl Client {
             ));
         }
 
-        if !self.config.connection.multichannel.is_enabled() {
+        if !self.config.connection().multichannel().is_enabled() {
             log::debug!("Multi-channel is not enabled in client configuration. Skipping setup.");
             return Ok(None);
         }
@@ -690,7 +686,7 @@ impl Client {
         let other_interfaces = MultiChannelUtils::get_alt_interface_addresses(
             &network_interfaces,
             primary_conn_info.server_address.ip(),
-            self.config.connection.multichannel.is_rdma_only(),
+            self.config.connection().multichannel().is_rdma_only(),
         )?;
 
         if other_interfaces.is_empty() {
@@ -714,7 +710,7 @@ impl Client {
                         address,
                         #[cfg(feature = "rdma")]
                         Some(TransportConfig::Rdma(crate::transport::RdmaConfig {
-                            rdma_type: self.config.rdma_type.ok_or_else(|| {
+                            rdma_type: self.config.rdma_type().ok_or_else(|| {
                                 Error::InvalidConfiguration(
                                     "RDMA transport type is not specified in client configuration."
                                         .to_string(),

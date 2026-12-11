@@ -20,9 +20,9 @@ pub enum EncryptionMode {
 
 /// Controls signing for ordinary SMB session traffic. Protocol operations that
 /// explicitly require signing still use it in every mode.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SigningMode {
-    /// Send ordinary requests unsigned and reject servers that require signing.
+    /// Send ordinary requests unsigned and decline session setup when the server requires signing.
     Disabled,
     /// Allow unsigned traffic for any session if the server does not require signing.
     AllowUnsigned,
@@ -36,7 +36,7 @@ pub enum SigningMode {
 
 impl SigningMode {
     pub(crate) fn requires_signing_for_named_sessions(self) -> bool {
-        matches!(self, Self::Required | Self::AllowUnsignedGuestOrNull)
+        self >= Self::AllowUnsignedGuestOrNull
     }
 }
 
@@ -105,12 +105,12 @@ impl EncryptionMode {
 pub struct AuthMethodsConfig {
     /// Whether to try using NTLM authentication.
     /// This is enabled by default.
-    pub ntlm: bool,
+    ntlm: bool,
 
     /// Whether to try using Kerberos authentication.
     /// This is supported only if the `kerberos` feature is enabled,
     /// and if so, enabled by default.
-    pub kerberos: bool,
+    kerberos: bool,
 }
 
 impl Default for AuthMethodsConfig {
@@ -124,69 +124,90 @@ impl Default for AuthMethodsConfig {
 
 /// Specifies the configuration for a connection.
 #[derive(
-    Debug, Default, Clone, PartialEq, Eq, getset::Getters, getset::Setters, getset::WithSetters,
+    Debug,
+    Default,
+    Clone,
+    PartialEq,
+    Eq,
+    getset::Getters,
+    getset::CopyGetters,
+    getset::Setters,
+    getset::WithSetters,
 )]
-#[getset(get = "pub", set = "pub", set_with = "pub")]
+#[getset(set = "pub", set_with = "pub")]
 pub struct ConnectionConfig {
     /// Specifies the server port to connect to.
     /// If unset, defaults to the default port for the selected transport protocol.
-    pub port: Option<u16>,
+    #[getset(get_copy = "pub")]
+    port: Option<u16>,
 
     /// Specifies the timeout for the connection.
     /// If unset, defaults to [`ConnectionConfig::DEFAULT_TIMEOUT`].
     /// 0 means wait forever.
     /// Access the timeout using the [`ConnectionConfig::timeout()`] method.
     #[getset(get = "pub with_prefix")]
-    pub timeout: Option<Duration>,
+    timeout: Option<Duration>,
 
     /// Specifies the minimum and maximum dialects to be used in the connection.
     ///
     /// Note, that if set, the minimum dialect must be less than or equal to the maximum dialect.
-    pub min_dialect: Option<Dialect>,
+    #[getset(get_copy = "pub")]
+    min_dialect: Option<Dialect>,
 
     /// Specifies the minimum and maximum dialects to be used in the connection.
     ///
     /// Note, that if set, the minimum dialect must be less than or equal to the maximum dialect.
-    pub max_dialect: Option<Dialect>,
+    #[getset(get_copy = "pub")]
+    max_dialect: Option<Dialect>,
 
     /// Sets the encryption mode for the connection.
     /// See [EncryptionMode] for more information.
-    pub encryption_mode: EncryptionMode,
+    #[getset(get_copy = "pub")]
+    encryption_mode: EncryptionMode,
 
     /// Sets the signing policy for SMB sessions on this connection.
-    pub signing_mode: SigningMode,
+    #[getset(get_copy = "pub")]
+    signing_mode: SigningMode,
 
     /// Whether to enable compression, if supported by the server and specified connection dialects.
     ///
     /// Note: you must also have compression features enabled when building the crate, otherwise compression
     /// would not be available. *The compression feature is enabled by default.*
-    pub compression_enabled: bool,
+    #[getset(get_copy = "pub")]
+    compression_enabled: bool,
 
     /// Controls POSIX negotiation; disabled by default. Requires the `posix` feature.
     #[cfg(feature = "posix")]
-    pub posix_extension_mode: PosixExtensionMode,
+    #[getset(get_copy = "pub")]
+    posix_extension_mode: PosixExtensionMode,
 
     /// Multi-channel configuration
-    pub multichannel: MultiChannelConfig,
+    #[getset(get = "pub")]
+    multichannel: MultiChannelConfig,
 
     /// Specifies the client host name to be used in the SMB2 negotiation & session setup.
-    pub client_name: Option<String>,
+    #[getset(get = "pub")]
+    client_name: Option<String>,
 
     /// Specifies whether to disable support for Server-to-client notifications.
     /// If set to true, the client will NOT support notifications.
-    pub disable_notifications: bool,
+    #[getset(get_copy = "pub")]
+    disable_notifications: bool,
 
     /// Whether to avoid multi-protocol negotiation,
     /// and perform smb2-only negotiation. This results in a
     /// faster negotiation process, but it might fail with some servers,
-    pub smb2_only_negotiate: bool,
+    #[getset(get_copy = "pub")]
+    smb2_only_negotiate: bool,
 
     /// Specifies the transport protocol to be used for the connection.
-    pub transport: TransportConfig,
+    #[getset(get = "pub")]
+    transport: TransportConfig,
 
     /// Configures valid authentication methods (SSPs) for the connection.
     /// See [`AuthMethodsConfig`] for more information.
-    pub auth_methods: AuthMethodsConfig,
+    #[getset(get = "pub")]
+    auth_methods: AuthMethodsConfig,
 
     /// The number of SMB2 credits to request for the connection.
     /// If not configured, uses a default value.
@@ -196,7 +217,8 @@ pub struct ConnectionConfig {
     ///
     /// This is the somewhat similar to the [`-Smb2MaxCredits`](<https://learn.microsoft.com/en-us/powershell/module/smbshare/set-smbserverconfiguration?view=windowsserver2025-ps#-smb2creditsmax>)
     /// parameter in the `Set-SmbServerConfiguration` PowerShell cmdlet, but from the client's side.
-    pub credits_backlog: Option<u16>,
+    #[getset(get_copy = "pub")]
+    credits_backlog: Option<u16>,
 
     /// The default size, in bytes, of the buffer that can be used for
     /// [`ResourceHandle::query_info`][crate::ResourceHandle::query_info], [`ResourceHandle::query_fs_info`][crate::ResourceHandle::query_fs_info],
@@ -204,7 +226,7 @@ pub struct ConnectionConfig {
     /// their respective `set_*_info` counterparts (such as [`ResourceHandle::set_info`][crate::ResourceHandle::set_info]),
     /// [`Directory::query`][crate::Directory::query] and [`Directory::watch`][crate::Directory::watch] operations.
     #[getset(get = "pub with_prefix")]
-    pub default_transaction_size: Option<u32>,
+    default_transaction_size: Option<u32>,
 }
 
 impl ConnectionConfig {

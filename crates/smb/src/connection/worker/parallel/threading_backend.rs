@@ -43,6 +43,17 @@ impl ThreadingBackend {
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                     break;
                 }
+                Err(
+                    e @ Error::SecurityViolation(
+                        crate::SecurityViolation::EncryptedSessionIdMismatch { .. },
+                    ),
+                ) => {
+                    log::error!("Disconnecting: {e}");
+                    self.stopped
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = self.worker.sender.send(None);
+                    break;
+                }
                 Err(Error::ConnectionStopped) => {
                     break;
                 }
@@ -65,7 +76,11 @@ impl ThreadingBackend {
         send_channel: mpsc::Receiver<Option<IoVec>>,
     ) {
         loop {
-            match self.loop_send_next(send_channel.recv(), wtransport.as_mut()) {
+            let message = send_channel.recv();
+            if self.is_cancelled() {
+                break;
+            }
+            match self.loop_send_next(message, wtransport.as_mut()) {
                 Ok(_) => {}
                 Err(Error::TransportError(TransportError::NotConnected)) => {
                     log::error!("Connection closed.");
@@ -149,7 +164,7 @@ impl MultiWorkerBackend for ThreadingBackend {
             .ok_or(Error::ConnectionStopped)?;
 
         // wake up the sender to stop the loop.
-        self.worker.sender.send(None).unwrap();
+        let _ = self.worker.sender.send(None);
 
         // Join the threads.
         handles

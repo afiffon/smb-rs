@@ -32,7 +32,7 @@ pub mod tree;
 
 pub use client::{Client, ClientConfig, UncPath};
 pub use connection::{Connection, ConnectionConfig, SigningMode};
-pub use error::Error;
+pub use error::{Error, SecurityViolation};
 pub use resource::{
     Directory, File, FileCreateArgs, GetLen, Pipe, PipeRpcConnection, ReadAt, ReadAtChannel,
     Resource, ResourceHandle, WriteAt, WriteAtChannel,

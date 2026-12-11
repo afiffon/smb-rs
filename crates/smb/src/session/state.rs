@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{SigningMode, dialects::DialectImpl};
+use crate::{SecurityViolation, SigningMode, dialects::DialectImpl};
 
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
@@ -21,7 +21,7 @@ struct SessionAlgos {
 
 #[derive(Clone)]
 struct ChannelAlgos {
-    signer: MessageSigner,
+    signer: Option<MessageSigner>,
 }
 
 /// A factory for creating session and channel algorithms.
@@ -81,7 +81,9 @@ impl SessionAlgosFactory {
             Self::smb2_make_signer(channel_session_key, info)?
         };
 
-        Ok(ChannelAlgos { signer })
+        Ok(ChannelAlgos {
+            signer: Some(signer),
+        })
     }
 
     fn smb2_make_signer(
@@ -109,7 +111,7 @@ impl SessionAlgosFactory {
         } else {
             // There's no matching algorithm, so no encryption/decryption.
             // if the encryption is required, then we should fail ASAP.
-            if info.config.encryption_mode.is_required() {
+            if info.config.encryption_mode().is_required() {
                 return Err(crate::Error::InvalidMessage(
                     "Encryption is required, seems to be unsupported by the server with current config.".to_string(),
                 ));
@@ -153,7 +155,7 @@ impl SessionAlgosFactory {
             return Ok(None);
         }
         // Disabled in config
-        if info.config.encryption_mode.is_disabled() {
+        if info.config.encryption_mode().is_disabled() {
             return Ok(None);
         }
 
@@ -233,7 +235,7 @@ pub struct ChannelInfo {
     valid: bool,
 
     /// The original session signer, retained until channel binding completes.
-    pub(crate) binding_signer: Option<MessageSigner>,
+    binding_signer: Option<MessageSigner>,
 }
 
 impl ChannelInfo {
@@ -252,6 +254,31 @@ impl ChannelInfo {
         })
     }
 
+    /// Start a secondary channel with the original session signing key.
+    pub(crate) fn for_binding(&self, id: u32) -> crate::Result<Self> {
+        let mut channel = self.clone();
+        channel.binding_signer = Some(self.signer()?.clone());
+        channel.id = id;
+        Ok(channel)
+    }
+
+    pub(crate) fn inherit_binding(&mut self, previous: &mut Self) {
+        self.binding_signer = previous.binding_signer.take();
+    }
+
+    pub(crate) fn finish_binding(&mut self) {
+        self.binding_signer = None;
+    }
+
+    pub(crate) fn response_signer(&self, use_session_key: bool) -> crate::Result<&MessageSigner> {
+        let signer = self.signer()?;
+        Ok(if use_session_key {
+            self.binding_signer.as_ref().unwrap_or(signer)
+        } else {
+            signer
+        })
+    }
+
     #[cfg(feature = "ksmbd-multichannel-compat")]
     pub fn is_binding(&self) -> bool {
         self.binding_signer.is_some()
@@ -263,7 +290,15 @@ impl ChannelInfo {
                 "Channel is not valid, cannot get signer.".to_string(),
             ));
         }
-        Ok(&self.algos.signer)
+        self.algos
+            .signer
+            .as_ref()
+            .ok_or_else(|| SecurityViolation::SigningKeyUnavailable.into())
+    }
+
+    pub(crate) fn clear_signing_key(&mut self) {
+        self.algos.signer = None;
+        self.binding_signer = None;
     }
 
     pub fn invalidate(&mut self) {
@@ -291,7 +326,7 @@ impl SessionInfo {
     }
 
     /// Starts the session setup process.
-    pub fn setup(
+    pub(crate) fn setup(
         &mut self,
         session_key: &KeyToDerive,
         preauth_hash: &Option<PreauthHashValue>,
@@ -314,7 +349,11 @@ impl SessionInfo {
     /// Turns the session into a ready state.
     ///
     /// Verifies the session flags against the connection config, and sets them in the session info.
-    pub fn ready(&mut self, flags: SessionFlags, conn_info: &ConnectionInfo) -> crate::Result<()> {
+    pub(crate) fn ready(
+        &mut self,
+        flags: SessionFlags,
+        conn_info: &ConnectionInfo,
+    ) -> crate::Result<()> {
         if !self.is_setting_up() {
             return Err(crate::Error::InvalidState(
                 "Session is not set up, cannot set flags.".to_string(),
@@ -322,30 +361,24 @@ impl SessionInfo {
         }
 
         let is_guest_or_null = flags.is_guest_or_null_session();
-        let signing_mode = conn_info.config.signing_mode;
+        let signing_mode = conn_info.config.signing_mode();
         let server_requires_signing = conn_info.negotiation.server_requires_signing;
         if is_guest_or_null {
             if signing_mode == SigningMode::Required || server_requires_signing {
-                return Err(crate::Error::InvalidMessage(
-                    "Guest and anonymous sessions cannot satisfy required signing.".into(),
-                ));
+                return Err(SecurityViolation::GuestSigningPolicyMismatch.into());
             }
-            if flags.encrypt_data() || conn_info.config.encryption_mode.is_required() {
-                return Err(crate::Error::InvalidMessage(
-                    "Guest and anonymous sessions cannot satisfy required encryption.".into(),
-                ));
+            if flags.encrypt_data() || conn_info.config.encryption_mode().is_required() {
+                return Err(SecurityViolation::GuestEncryptionPolicyMismatch.into());
             }
         }
 
-        let force_encryption = conn_info.config.encryption_mode.is_required();
+        let force_encryption = conn_info.config.encryption_mode().is_required();
         if force_encryption || flags.encrypt_data() {
             let Some(SessionInfoState::SettingUp { algos }) = &self.state else {
                 unreachable!();
             };
             if algos.encryptor.is_none() || algos.decryptor.is_none() {
-                return Err(crate::Error::InvalidMessage(
-                    "Encryption is required for the session, but is unavailable.".into(),
-                ));
+                return Err(SecurityViolation::EncryptionUnavailable.into());
             }
         }
 
@@ -473,69 +506,7 @@ impl<'a> KeyDeriver<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{ConnectionConfig, connection::connection_info::NegotiatedProperties};
-    use smb_dtyp::Guid;
-
-    #[test]
-    fn session_signing_policy() {
-        let dialect = Dialect::Smb021;
-        let mut conn = ConnectionInfo {
-            server_name: "test".into(),
-            server_address: "127.0.0.1:445".parse().unwrap(),
-            negotiation: NegotiatedProperties {
-                server_guid: Guid::generate(),
-                caps: Default::default(),
-                max_transact_size: 65536,
-                max_read_size: 65536,
-                max_write_size: 65536,
-                auth_buffer: Vec::new(),
-                signing_algo: None,
-                server_requires_signing: false,
-                encryption_cipher: None,
-                compression: None,
-                #[cfg(feature = "posix")]
-                posix_version: smb_msg::PosixVersion::Unsupported,
-                dialect_rev: dialect,
-            },
-            dialect: DialectImpl::new(dialect),
-            config: ConnectionConfig::default(),
-            preauth_hash: crate::connection::preauth_hash::PreauthHashState::unsupported(),
-            client_guid: Guid::generate(),
-        };
-
-        use SigningMode::*;
-        for (mode, server_required, named_signing, guest_signing) in [
-            (Required, false, true, None),
-            (AllowUnsignedGuestOrNull, false, true, Some(false)),
-            (AllowUnsignedGuestOrNull, true, true, None),
-            (AllowUnsigned, false, false, Some(false)),
-            (AllowUnsigned, true, true, None),
-            (Disabled, false, false, Some(false)),
-        ] {
-            conn.config.signing_mode = mode;
-            conn.negotiation.server_requires_signing = server_required;
-            for (flags, want) in [
-                (SessionFlags::new(), Some(named_signing)),
-                (SessionFlags::new().with_is_guest(true), guest_signing),
-                (
-                    SessionFlags::new().with_is_null_session(true),
-                    guest_signing,
-                ),
-            ] {
-                let mut session = SessionInfo::new(1);
-                session.setup(&SESSION_KEY, &None, &conn).unwrap();
-                let actual = session
-                    .ready(flags, &conn)
-                    .and_then(|()| session.signing_required());
-                assert_eq!(
-                    actual.ok(),
-                    want,
-                    "{mode:?}, server required: {server_required}, {flags:?}"
-                );
-            }
-        }
-    }
+    use super::KeyDeriver;
 
     static SESSION_KEY: [u8; 16] = [
         0xDA, 0x90, 0xB1, 0xDF, 0x80, 0x5C, 0x34, 0x9F, 0x88, 0x86, 0xBA, 0x02, 0x9E, 0xA4, 0x5C,

@@ -1,5 +1,4 @@
 use super::*;
-use smb_msg::Command;
 
 pub(crate) type ChannelUpstream = HandlerReference<ConnectionMessageHandler>;
 
@@ -77,19 +76,6 @@ impl ChannelMessageHandler {
         })
     }
 
-    pub(crate) async fn make_for_setup(
-        setup_result: &Arc<RwLock<SessionAndChannel>>,
-        upstream: &ChannelUpstream,
-    ) -> crate::Result<Self> {
-        let session_id = setup_result.read().await?.session.read().await?.id();
-        Ok(Self {
-            session_id,
-            channel_id: u32::MAX,
-            upstream: upstream.clone(),
-            session_state: setup_result.clone(),
-        })
-    }
-
     /// (Internal)
     ///
     /// Verifies an [`IncomingMessage`] for the current session.
@@ -107,124 +93,31 @@ impl ChannelMessageHandler {
         let session = self.session_state.read().await?;
         let session = session.session.read().await?;
         if session.should_encrypt()? && !incoming.form.encrypted {
-            return Err(Error::InvalidMessage(
-                "Message not encrypted, but encryption is required for the session!".into(),
-            ));
+            return Err(SecurityViolation::EncryptionRequired.into());
         }
 
-        // STATUS_PENDING is exempt from signature verification (MS-SMB2 3.2.5.1.3).
-        let status = incoming.message.header.status;
-        if status != Status::Pending as u32 {
-            // SMB 3.x shares advertise their encryption requirements in this reply.
-            // Require integrity before the tree handler relies on those flags.
-            let protect_tree_connect = status == Status::Success as u32
-                && self.tree_connect_needs_integrity(incoming.message.header.command, &session)?;
-            if session.signing_required()? || protect_tree_connect {
-                Self::_require_integrity(incoming)?;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn tree_connect_needs_integrity(
-        &self,
-        command: Command,
-        session: &SessionInfo,
-    ) -> crate::Result<bool> {
-        // Signing is mandatory in SMB 3.1.1. Also sign on older SMB 3.x
-        // dialects so the server can authenticate the share flags in its reply.
-        Ok(command == Command::TreeConnect
-            && self.conn_info()?.negotiation.dialect_rev.is_smb3()
-            && !session.is_guest_or_null()?)
-    }
-
-    fn _require_integrity(incoming: &IncomingMessage) -> crate::Result<()> {
-        if !incoming.form.signed_or_encrypted() {
-            return Err(Error::InvalidMessage(
-                "Message not signed or encrypted, but signing is required for the session!".into(),
-            ));
+        // MS-SMB2 3.2.5.1.3 excludes interim and unsolicited messages.
+        let header = &incoming.message.header;
+        if session.signing_required()?
+            && header.status != Status::Pending as u32
+            && header.message_id != u64::MAX
+            && !incoming.form.signed_or_encrypted()
+        {
+            return Err(SecurityViolation::IntegrityRequired.into());
         }
         Ok(())
     }
 
     fn _verify_session_id(&self, incoming: &IncomingMessage) -> crate::Result<()> {
-        // Make sure that it's our session.
-        if incoming.message.header.session_id == 0 {
-            return Err(Error::InvalidMessage(
-                "No session ID in message that got to session!".to_string(),
-            ));
-        }
-        if incoming.message.header.session_id != self.session_id {
-            return Err(Error::InvalidMessage(
-                "Message not for this session!".to_string(),
-            ));
+        let actual = incoming.message.header.session_id;
+        if actual == 0 || actual != self.session_id {
+            return Err(SecurityViolation::UnexpectedSessionId {
+                expected: self.session_id,
+                actual,
+            }
+            .into());
         }
         Ok(())
-    }
-
-    /// **Insecure! Insecure! Insecure!**
-    ///
-    /// Receives a SESSION_SETUP response while authentication is being established.
-    /// Security validation may only be skipped before the session has keys.
-    /// # Arguments
-    /// * `options` - The options for receiving the message.
-    /// * `skip_security_validation` - Whether to skip security validation of the incoming message.
-    ///   This shall only be used when authentication is still being set up.
-    /// # Returns
-    /// An [`IncomingMessage`] if the message is valid, or an error if the message is invalid.
-    #[maybe_async]
-    pub(crate) async fn recvo_session_setup(
-        &self,
-        options: ReceiveOptions<'_>,
-        skip_security_validation: bool,
-    ) -> crate::Result<IncomingMessage> {
-        assert_eq!(
-            options.cmd,
-            Some(smb_msg::Command::SessionSetup),
-            "Session setup receive requires a SESSION_SETUP command filter"
-        );
-        let incoming = self._recv_upstream(&options).await?;
-
-        if !skip_security_validation {
-            self._verify_session_id(&incoming)?;
-            let session = self.session_state.read().await?;
-            let session = session.session.read().await?;
-            if session.is_ready() {
-                // Channel binding uses the existing session signing key, even when
-                // ordinary traffic can be unsigned or must be encrypted.
-                if !incoming.form.signed {
-                    return Err(Error::InvalidMessage(
-                        "Expected a signed channel binding response.".into(),
-                    ));
-                }
-            } else {
-                if !session.is_setting_up() {
-                    return Err(Error::InvalidState("Session has no setup keys.".into()));
-                }
-                // Successful new sessions are checked in validate_setup_response,
-                // which can distinguish named sessions from guest and null sessions.
-                let conn_info = self.conn_info()?;
-                if incoming.message.header.status != Status::Success as u32
-                    && (conn_info.config.signing_mode == crate::SigningMode::Required
-                        || conn_info.negotiation.server_requires_signing)
-                {
-                    Self::_require_integrity(&incoming)?;
-                }
-            }
-        } else {
-            // Note: this is performed here for extra security,
-            // while we could have just checked the session state, let's require
-            // the caller to explicitly state that it is okay to skip security validation.
-            let session = self.session_state.read().await?;
-            let session = session.session.read().await?;
-            assert!(
-                session.is_initial(),
-                "Incorrect internal state: security checks are never skipped, unless the session is still being set up!"
-            );
-        }
-
-        incoming.check_status(&options)
     }
 
     async fn _recv_upstream(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
@@ -258,19 +151,18 @@ impl ChannelMessageHandler {
     ///
     /// Assures the sessions may not be used anymore.
     async fn _invalidate(&self) -> crate::Result<()> {
+        self.session_state
+            .read()
+            .await?
+            .session
+            .write()
+            .await?
+            .invalidate();
         self.upstream
             .worker()
             .ok_or_else(|| Error::InvalidState("Worker not available!".to_string()))?
             .session_ended(&self.session_state)
             .await
-    }
-
-    fn conn_info(&self) -> crate::Result<&ConnectionInfo> {
-        self.upstream
-            .handler
-            .conn_info()
-            .map(Arc::as_ref)
-            .ok_or_else(|| Error::InvalidState("Connection has not negotiated SMB.".into()))
     }
 
     pub fn session_id(&self) -> u64 {
@@ -296,26 +188,10 @@ impl MessageHandler for ChannelMessageHandler {
                 return Err(Error::InvalidState("Session is invalid".to_string()));
             }
 
-            let binding = msg
-                .message
-                .content
-                .as_sessionsetup()
-                .is_ok_and(|setup| setup.flags.binding());
-            if binding {
-                if !session.is_ready() || session.is_guest_or_null()? {
-                    return Err(Error::InvalidState(
-                        "Channel binding requires an established authenticated session.".into(),
-                    ));
-                }
-                // MS-SMB2 3.2.5.3.1 requires signing, and 3.2.4.1.4 forbids encryption.
-                msg.encrypt = false;
-                msg.message.header.flags.set_signed(true);
-            } else if session.is_ready() {
+            if session.is_ready() {
                 msg.encrypt |= session.should_encrypt()?;
                 let sign = !msg.encrypt
-                    && (session.signing_required()?
-                        || self
-                            .tree_connect_needs_integrity(msg.message.header.command, &session)?);
+                    && (session.signing_required()? || msg.message.header.flags.signed());
                 msg.message.header.flags.set_signed(sign);
             } else if msg.encrypt || msg.message.header.flags.signed() {
                 return Err(Error::InvalidState(
@@ -337,9 +213,6 @@ impl MessageHandler for ChannelMessageHandler {
 
     async fn notify(&self, msg: IncomingMessage) -> crate::Result<()> {
         self._verify_incoming(&msg).await?;
-        // This notification can invalidate a session. Require authenticated
-        // transport even when signing is optional for ordinary replies.
-        Self::_require_integrity(&msg)?;
 
         match &msg.message.content {
             ResponseContent::ServerToClientNotification(s2c_notification) => {

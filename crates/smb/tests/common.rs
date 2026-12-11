@@ -23,11 +23,9 @@ impl TestConstants {
 }
 
 pub fn default_connection_config() -> ConnectionConfig {
-    let mut conn_config = ConnectionConfig::default();
-    conn_config.timeout = Some(std::time::Duration::from_secs(10));
-    conn_config.auth_methods.kerberos = false;
-    conn_config.auth_methods.ntlm = true;
-    conn_config
+    ConnectionConfig::default()
+        .with_timeout(Some(std::time::Duration::from_secs(10)))
+        .with_auth_methods(smb::connection::AuthMethodsConfig::default().with_kerberos(false))
 }
 
 /// Creates a new SMB client and connects to the specified share on the server.
@@ -39,10 +37,7 @@ pub async fn make_server_connection(
 ) -> smb::Result<(Client, UncPath)> {
     make_server_connection_ex(
         share,
-        ClientConfig {
-            connection: config.unwrap_or(default_connection_config()),
-            ..Default::default()
-        },
+        ClientConfig::default().with_connection(config.unwrap_or(default_connection_config())),
     )
     .await
 }

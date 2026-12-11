@@ -8,7 +8,7 @@ use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::{PreauthHashState, PreauthHashValue};
 use crate::connection::worker::Worker;
 use crate::{
-    Error,
+    Error, SecurityViolation, SigningMode,
     connection::ConnectionMessageHandler,
     crypto::KeyToDerive,
     msg_handler::{
@@ -114,24 +114,23 @@ impl Session {
                 ));
             }
             if session.is_guest_or_null()? {
-                return Err(Error::InvalidState(
-                    "Cannot bind a guest or anonymous session.".into(),
-                ));
+                // MS-SMB2 3.3.5.5 requires the server to reject guest and anonymous binding.
+                return Err(SecurityViolation::GuestChannelBinding.into());
             }
+            // Binding itself is signed and unencrypted. Session encryption
+            // protects ordinary traffic on every channel.
             if !session.should_encrypt()? {
                 let channel_requires_signing = conn_info.negotiation.server_requires_signing
                     || conn_info
                         .config
-                        .signing_mode
+                        .signing_mode()
                         .requires_signing_for_named_sessions();
                 let session_requires_signing = session.signing_required()?;
                 if (channel_requires_signing && !session_requires_signing)
-                    || (conn_info.config.signing_mode == crate::SigningMode::Disabled
+                    || (conn_info.config.signing_mode() == SigningMode::Disabled
                         && session_requires_signing)
                 {
-                    return Err(Error::InvalidState(
-                        "The connection signing policy is incompatible with the session.".into(),
-                    ));
+                    return Err(SecurityViolation::ChannelSigningPolicyMismatch.into());
                 }
             }
         }
@@ -196,7 +195,17 @@ impl Session {
     /// * `name` - The name of the tree to connect to.
     pub async fn tree_connect(&self, name: &UncPath) -> crate::Result<Tree> {
         let name = name.clone().with_no_path().to_string();
-        let tree = Tree::connect(&name, &self.session_handler, &self.conn_info).await?;
+        let is_guest_or_null = {
+            let channel = self.primary_channel.handler.session_state().read().await?;
+            channel.session.read().await?.is_guest_or_null()?
+        };
+        let tree = Tree::connect(
+            &name,
+            &self.session_handler,
+            &self.conn_info,
+            is_guest_or_null,
+        )
+        .await?;
         Ok(tree)
     }
 
@@ -234,7 +243,10 @@ impl SessionAndChannel {
         }
     }
 
-    pub fn set_channel(&mut self, channel: ChannelInfo) {
+    pub(crate) fn set_channel(&mut self, mut channel: ChannelInfo) {
+        if let Some(previous) = &mut self.channel {
+            channel.inherit_binding(previous);
+        }
         self.channel = Some(channel);
     }
 }

@@ -1,3 +1,4 @@
+use crate::SecurityViolation;
 use crate::session::{SessionAndChannel, SessionInfo};
 use crate::sync_helpers::*;
 use crate::{compression::*, msg_handler::*};
@@ -46,7 +47,7 @@ impl Transformer {
         }
 
         let mut config = self.config.write().await?;
-        if neg_info.dialect.supports_compression() && neg_info.config.compression_enabled {
+        if neg_info.dialect.supports_compression() && neg_info.config.compression_enabled() {
             let compress = neg_info
                 .negotiation
                 .compression
@@ -320,14 +321,16 @@ impl Transformer {
         };
 
         let iovec = IoVec::from(raw);
-        if encrypted_session_id.is_some_and(|id| id != message.header.session_id) {
-            return Err(crate::Error::TranformFailed(TransformError {
-                outgoing: false,
-                phase: TransformPhase::EncryptDecrypt,
-                session_id: encrypted_session_id,
-                why: "Encrypted and decrypted session IDs differ.",
-                msg_id: Some(message.header.message_id),
-            }));
+        // MS-SMB2 3.2.5.1.1.1 requires disconnecting on a session ID mismatch
+        // in a non-compounded response, including after decompression.
+        if let Some(outer) = encrypted_session_id
+            && outer != message.header.session_id
+        {
+            return Err(SecurityViolation::EncryptedSessionIdMismatch {
+                outer,
+                inner: message.header.session_id,
+            }
+            .into());
         }
         // If fails, return TranformFailed, with message id.
         // this allows to notify the error to the task that was waiting for this message.
@@ -387,17 +390,14 @@ impl Transformer {
                         msg_id: Some(message.header.message_id),
                     }))?;
 
-                let signer = channel_info.signer()?;
-                let signer = if message.header.command == Command::SessionSetup
-                    && message.header.status != Status::Success as u32
-                {
-                    // A non-successful SMB 3.x SESSION_SETUP response is signed
-                    // with the session signing key, even after deriving a new channel key.
-                    channel_info.binding_signer.as_ref().unwrap_or(signer)
-                } else {
-                    signer
-                };
-                Ok(signer.clone())
+                // MS-SMB2 3.2.5.1.3 uses Session.SigningKey for non-success
+                // SESSION_SETUP responses and the channel key for success.
+                Ok(channel_info
+                    .response_signer(
+                        message.header.command == Command::SessionSetup
+                            && message.header.status != Status::Success as u32,
+                    )?
+                    .clone())
             })
             .await?;
 

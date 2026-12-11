@@ -39,10 +39,7 @@ async fn _do_minimal_connection_test(
 async fn _test_basic_integration(
     transport: TransportConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let conn_config = ConnectionConfig {
-        transport,
-        ..Default::default()
-    };
+    let conn_config = ConnectionConfig::default().with_transport(transport);
     Ok(_do_minimal_connection_test(Some(conn_config), None).await?)
 }
 
@@ -58,11 +55,9 @@ async fn test_basic_guest() -> smb::Result<()> {
             (TestEnv::PASSWORD, Some(TestEnv::GUEST_PASSWORD.to_string())),
         ],
         _do_minimal_connection_test(
-            ConnectionConfig {
-                signing_mode: SigningMode::AllowUnsignedGuestOrNull,
-                ..Default::default()
-            }
-            .into(),
+            ConnectionConfig::default()
+                .with_signing_mode(SigningMode::AllowUnsignedGuestOrNull)
+                .into(),
             Some(TestConstants::PUBLIC_GUEST_SHARE)
         )
     )
@@ -114,9 +109,7 @@ async fn do_test_basic_auth_fail() -> smb::Result<()> {
         // Samba can reject the final setup exchange without signing its reply.
         // Signing is required here, so we must reject that unauthenticated reply
         // rather than trust its claimed LogonFailure status (MS-SMB2 3.2.5.1.3).
-        smb::Error::InvalidMessage(message)
-            if message
-                == "Message not signed or encrypted, but signing is required for the session!" => {}
+        smb::Error::SecurityViolation(smb::SecurityViolation::IntegrityRequired) => {}
         error => {
             panic!("Expected LogonFailure or an unauthenticated reply rejection, got {error:?}")
         }
@@ -131,14 +124,13 @@ async fn _test_connection_timeout_fail(
     use std::time::Instant;
 
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-    let client = Client::new(ClientConfig {
-        connection: ConnectionConfig {
-            timeout: Some(CONNECT_TIMEOUT),
-            transport: transport_config,
-            ..Default::default()
-        },
-        ..Default::default()
-    });
+    let client = Client::new(
+        ClientConfig::default().with_connection(
+            ConnectionConfig::default()
+                .with_timeout(Some(CONNECT_TIMEOUT))
+                .with_transport(transport_config),
+        ),
+    );
 
     const UNRESPONSIVE_SMB_HOST: &str = "8.8.8.8"; // unless Google decides they like Microsoft...
     let time_before = Instant::now();

@@ -92,7 +92,7 @@ impl File {
         );
 
         let mut flags = ReadFlags::new();
-        if self.handle.conn_info.config.compression_enabled
+        if self.handle.conn_info.config.compression_enabled()
             && self.handle.conn_info.dialect.supports_compression()
         {
             flags.set_read_compressed(true);

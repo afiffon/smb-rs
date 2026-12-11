@@ -11,8 +11,41 @@ pub enum TimedOutTask {
     ReceiveNextMessage,
 }
 
+/// A violation of the protocol or local SMB security policy.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityViolation {
+    #[error("the server requires signing")]
+    ServerRequiresSigning,
+    #[error("the connection and session signing policies are incompatible")]
+    ChannelSigningPolicyMismatch,
+    #[error("guest or anonymous session cannot satisfy signing policy")]
+    GuestSigningPolicyMismatch,
+    #[error("guest or anonymous session cannot satisfy encryption policy")]
+    GuestEncryptionPolicyMismatch,
+    #[error("guest or anonymous session cannot be bound to another channel")]
+    GuestChannelBinding,
+    #[error("required session encryption is unavailable")]
+    EncryptionUnavailable,
+    #[error("required signing or encryption is missing on the response")]
+    IntegrityRequired,
+    #[error("the channel has no signing key")]
+    SigningKeyUnavailable,
+    #[error("required signature is missing on the response")]
+    SignatureRequired,
+    #[error("required encryption is missing on the response")]
+    EncryptionRequired,
+    #[error("unexpected response session ID {actual:#x}, expected {expected:#x}")]
+    UnexpectedSessionId { expected: u64, actual: u64 },
+    #[error(
+        "decrypted response session ID {inner:#x} differs from its transform session ID {outer:#x}"
+    )]
+    EncryptedSessionIdMismatch { outer: u64, inner: u64 },
+}
+
 #[derive(Error, Debug)]
 pub enum Error {
+    #[error("SMB security violation: {0}")]
+    SecurityViolation(#[from] SecurityViolation),
     #[error("Unexpected Message, {0}")]
     InvalidMessage(String),
     #[error("IO Error: {0}")]
@@ -158,6 +191,7 @@ impl From<Error> for std::io::Error {
                 ErrorKind::TimedOut
             }
             Error::InvalidMessage(_)
+            | Error::SecurityViolation(_)
             | Error::BinRWError(_)
             | Error::SmbMessageError(_)
             | Error::UnexpectedMessageCommand(_)
