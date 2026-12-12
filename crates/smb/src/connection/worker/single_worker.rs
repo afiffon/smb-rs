@@ -47,9 +47,11 @@ impl Worker for SingleWorker {
         let msg_to_send = self.transformer.transform_outgoing(msg)?;
 
         let mut t = self.transport.lock()?;
-        t.get_mut()
+        let result = t
+            .get_mut()
             .ok_or(crate::Error::ConnectionStopped)?
-            .send(&msg_to_send)?;
+            .send(&msg_to_send);
+        result.map_err(|e| Self::connection_error(&mut t, e))?;
 
         let raw_msg = if return_raw_data {
             Some(msg_to_send)
@@ -78,8 +80,7 @@ impl Worker for SingleWorker {
                     .map(|v| v.unwrap_or(Duration::ZERO))
                     .unwrap_or(Duration::MAX),
             ),
-            TransportError::IoError(ioe) => crate::Error::IoError(ioe),
-            _ => e.into(),
+            e => Self::connection_error(&mut self_mut, e),
         })?;
         // Transform the message
         let im = self.transformer.transform_incoming(msg)?;
@@ -96,6 +97,27 @@ impl Worker for SingleWorker {
 
     fn transformer(&self) -> &Transformer {
         &self.transformer
+    }
+}
+
+impl SingleWorker {
+    /// Maps a transport error to the error returned to callers.
+    ///
+    /// A closed connection is reported as [`Error::ConnectionStopped`], as in the parallel
+    /// workers, and the transport is dropped so later calls fail at once.
+    fn connection_error(
+        transport: &mut OnceLock<Box<dyn SmbTransport>>,
+        e: TransportError,
+    ) -> Error {
+        match e {
+            TransportError::NotConnected => {
+                log::error!("Connection closed.");
+                transport.take();
+                Error::ConnectionStopped
+            }
+            TransportError::IoError(ioe) => Error::IoError(ioe),
+            e => e.into(),
+        }
     }
 }
 

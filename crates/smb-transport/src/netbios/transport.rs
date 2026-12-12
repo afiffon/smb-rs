@@ -143,4 +143,9 @@ impl SmbTransportWrite for NetBiosTransport {
     fn send_raw(&mut self, buf: &[u8]) -> Result<()> {
         self.tcp.send_raw(buf)
     }
+
+    #[cfg(not(feature = "async"))]
+    fn shutdown(&mut self) -> Result<()> {
+        self.tcp.shutdown()
+    }
 }

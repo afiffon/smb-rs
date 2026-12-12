@@ -17,7 +17,6 @@ pub enum TransportError {
     Timeout(std::time::Duration),
     /// No data arrived within the socket read timeout set with
     /// [`SmbTransportRead::set_read_timeout`][crate::SmbTransportRead] (sync only).
-    /// A partly received message is kept, so receiving again is safe.
     #[error("Read timed out")]
     ReadTimeout,
     #[error("Invalid address: {0}")]
@@ -36,7 +35,6 @@ pub enum TransportError {
 
 /// Whether an I/O error kind is a socket read timeout: [`std::io::ErrorKind::WouldBlock`]
 /// on Unix, [`std::io::ErrorKind::TimedOut`] on Windows.
-#[cfg(not(feature = "async"))]
 pub(crate) fn is_read_timeout_kind(kind: std::io::ErrorKind) -> bool {
     matches!(
         kind,

@@ -24,17 +24,18 @@ impl ThreadingBackend {
 }
 
 impl ThreadingBackend {
-    const READ_POLL_TIMEOUT: Duration = Duration::from_millis(100);
-
+    /// Receives messages until the connection closes or the backend is stopped.
+    ///
+    /// `receive()` blocks with no read timeout, like the async backend's receive task.
+    /// The send loop wakes it on stop by shutting the connection down (see [`Self::loop_send`]).
     fn loop_receive(&self, mut rtransport: Box<dyn SmbTransportRead>) {
         while !self.is_cancelled() {
             let next = rtransport.receive();
-            // Nothing arrived within the poll timeout: check for cancellation and poll again.
-            if let Err(TransportError::ReadTimeout) = next {
-                continue;
-            }
             match self.worker.incoming_data_callback(next) {
                 Ok(_) => {}
+                Err(Error::TransportError(TransportError::NotConnected)) if self.is_cancelled() => {
+                    break;
+                }
                 Err(Error::TransportError(TransportError::NotConnected)) => {
                     log::error!("Connection closed.");
                     self.stopped
@@ -75,6 +76,10 @@ impl ThreadingBackend {
                 }
             }
         }
+        // Wake the receive thread, which is blocked reading the same connection.
+        if let Err(e) = wtransport.shutdown() {
+            log::debug!("Failed to shut down the connection: {e}");
+        }
         log::debug!("Send loop finished.");
     }
 
@@ -113,8 +118,6 @@ impl MultiWorkerBackend for ThreadingBackend {
         let backend_receive = backend.clone();
         let (rtransport, wtransport) = transport.split()?;
         let backend_send = backend.clone();
-
-        rtransport.set_read_timeout(Self::READ_POLL_TIMEOUT)?;
 
         let handle1 = std::thread::spawn(move || backend_receive.loop_receive(rtransport));
         let handle2 =

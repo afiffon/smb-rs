@@ -22,9 +22,11 @@ pub enum Error {
     #[error("Int parsing Error: {0}")]
     ParsingError(#[from] TryFromIntError),
 
-    /// Indicates connection stopped - due to error or closed by user.
-    /// See [`TransportError::NotConnected`] for transport-level disconnection.
-    /// Usually, this is the actual error returned when trying to use a stopped connection, anyway.
+    /// The connection is gone: stopped by the user, or closed by the server.
+    ///
+    /// Every threading model reports a dead connection this way. The transport-level
+    /// [`TransportError::NotConnected`] is handled by the connection worker and is not
+    /// returned for it.
     #[error("Client connection is stopped")]
     ConnectionStopped,
 
