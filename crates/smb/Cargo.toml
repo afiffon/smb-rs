@@ -64,6 +64,8 @@ lz4_flex = { version = "0.11", default-features = false, features = [
 
 # Dev - Tests
 [dev-dependencies]
+# Loopback peers decode SMB requests and encode responses.
+smb-msg = { workspace = true, features = ["server"] }
 test-log = "0.2"
 serial_test = "3.2"
 temp-env = { version = "0.3.6", features = ["async_closure"] }

@@ -1,25 +1,25 @@
 use crate::{error::*, sync_helpers::*};
-use smb_transport::{IoVec, SmbTransport, SmbTransportRead, SmbTransportWrite, TransportError};
+use smb_transport::{
+    IoVec, ShutdownHandle, SmbTransport, SmbTransportRead, SmbTransportWrite, TransportError,
+};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::{Error, msg_handler::IncomingMessage};
 
 use super::{backend_trait::MultiWorkerBackend, base::ParallelWorker};
 
-#[derive(Debug)]
 pub struct ThreadingBackend {
     worker: Arc<ParallelWorker<Self>>,
 
     /// The loops' handles for the worker.
     loop_handles: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
-    stopped: AtomicBool,
+    shutdown_transport: Option<ShutdownHandle>,
 }
 
-impl ThreadingBackend {
-    fn is_cancelled(&self) -> bool {
-        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+impl std::fmt::Debug for ThreadingBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThreadingBackend").finish_non_exhaustive()
     }
 }
 
@@ -27,23 +27,24 @@ impl ThreadingBackend {
     const READ_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 
     fn loop_receive(&self, mut rtransport: Box<dyn SmbTransportRead>) {
-        while !self.is_cancelled() {
+        while !self.worker.stopped() {
             let next = rtransport.receive();
             // Handle polling fail
             if let Err(TransportError::IoError(ref e)) = next
-                && e.kind() == std::io::ErrorKind::WouldBlock
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
             {
                 continue;
             }
             match self.worker.incoming_data_callback(next) {
                 Ok(_) => {}
-                Err(Error::TransportError(TransportError::NotConnected)) => {
-                    log::error!("Connection closed.");
-                    self.stopped
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    break;
-                }
-                Err(Error::ConnectionStopped) => {
+                Err(
+                    Error::TransportError(TransportError::NotConnected) | Error::ConnectionStopped,
+                ) => break,
+                Err(Error::TransportError(TransportError::IoError(e))) => {
+                    log::error!("Transport read failed: {e}");
                     break;
                 }
                 Err(e) => {
@@ -51,12 +52,8 @@ impl ThreadingBackend {
                 }
             }
         }
-        log::debug!("Receive loop finished. Cleaning up.");
-        if let Ok(mut state) = self.worker.state.lock() {
-            for (_, tx) in state.awaiting.drain() {
-                let _notify_result = tx.send(Err(Error::ConnectionStopped));
-            }
-        }
+        self.begin_shutdown();
+        log::debug!("Receive loop finished.");
     }
 
     fn loop_send(
@@ -64,16 +61,21 @@ impl ThreadingBackend {
         mut wtransport: Box<dyn SmbTransportWrite>,
         send_channel: mpsc::Receiver<Option<IoVec>>,
     ) {
-        loop {
-            match self.loop_send_next(send_channel.recv(), wtransport.as_mut()) {
+        while let Ok(message) = send_channel.recv() {
+            if self.worker.stopped() {
+                break;
+            }
+            match self
+                .worker
+                .outgoing_data_callback(message, wtransport.as_mut())
+            {
                 Ok(_) => {}
-                Err(Error::TransportError(TransportError::NotConnected)) => {
-                    log::error!("Connection closed.");
-                    self.stopped
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    break;
-                }
-                Err(Error::ConnectionStopped) => {
+                Err(
+                    Error::TransportError(TransportError::NotConnected) | Error::ConnectionStopped,
+                ) => break,
+                Err(Error::TransportError(TransportError::IoError(e))) => {
+                    // A failed write may have sent part of the frame.
+                    log::error!("Transport write failed: {e}");
                     break;
                 }
                 Err(e) => {
@@ -81,16 +83,20 @@ impl ThreadingBackend {
                 }
             }
         }
+        self.begin_shutdown();
         log::debug!("Send loop finished.");
     }
 
-    #[inline]
-    fn loop_send_next(
-        &self,
-        message: Result<Option<IoVec>, mpsc::RecvError>,
-        wtransport: &mut dyn SmbTransportWrite,
-    ) -> crate::Result<()> {
-        self.worker.outgoing_data_callback(message?, wtransport)
+    fn begin_shutdown(&self) {
+        if self.worker.stop_threaded_connection() {
+            // Interrupt transport I/O and wake an idle sender.
+            if let Some(shutdown) = &self.shutdown_transport
+                && let Err(e) = shutdown()
+            {
+                log::debug!("Transport shutdown failed: {e}");
+            }
+            let _ = self.worker.sender.send(None);
+        }
     }
 }
 
@@ -109,28 +115,21 @@ impl MultiWorkerBackend for ThreadingBackend {
         Self: std::fmt::Debug,
         Self::AwaitingNotifier: std::fmt::Debug,
     {
+        let (rtransport, wtransport) = transport.split()?;
+        rtransport.set_read_timeout(Self::READ_POLL_TIMEOUT)?;
         let backend = Arc::new(Self {
             worker,
             loop_handles: Mutex::new(None),
-            stopped: AtomicBool::new(false),
+            shutdown_transport: rtransport.shutdown_handle()?,
         });
 
-        // Start the worker loops - send and receive.
         let backend_receive = backend.clone();
-        let (rtransport, wtransport) = transport.split()?;
         let backend_send = backend.clone();
-
-        rtransport.set_read_timeout(Self::READ_POLL_TIMEOUT)?;
-
         let handle1 = std::thread::spawn(move || backend_receive.loop_receive(rtransport));
         let handle2 =
             std::thread::spawn(move || backend_send.loop_send(wtransport, send_channel_recv));
 
-        backend
-            .loop_handles
-            .lock()
-            .unwrap()
-            .replace((handle1, handle2));
+        backend.loop_handles.lock()?.replace((handle1, handle2));
 
         Ok(backend)
     }
@@ -138,30 +137,16 @@ impl MultiWorkerBackend for ThreadingBackend {
     fn stop(&self) -> crate::Result<()> {
         log::debug!("Stopping worker.");
 
-        self.stopped
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.begin_shutdown();
 
-        let handles = self
-            .loop_handles
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or(Error::ConnectionStopped)?;
+        let Some((receiver, sender)) = self.loop_handles.lock()?.take() else {
+            return Ok(());
+        };
 
-        // wake up the sender to stop the loop.
-        self.worker.sender.send(None).unwrap();
-
-        // Join the threads.
-        handles
-            .0
-            .join()
-            .map_err(|_| Error::JoinError("Error stopping receivedr".to_string()))?;
-
-        handles
-            .1
-            .join()
-            .map_err(|_| Error::JoinError("Error stopping sender".to_string()))?;
-
+        let receive_result = receiver.join();
+        let send_result = sender.join();
+        receive_result.map_err(|_| Error::JoinError("Error stopping receiver".into()))?;
+        send_result.map_err(|_| Error::JoinError("Error stopping sender".into()))?;
         Ok(())
     }
 
@@ -209,6 +194,85 @@ impl MultiWorkerBackend for ThreadingBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::{
+        connection::worker::Worker,
+        msg_handler::{OutgoingMessage, ReceiveOptions},
+    };
+    use std::net::SocketAddr;
+
+    // Isolate a write-side disconnect from EOF on the reader. The read side
+    // continues to return ordinary polling timeouts until the worker stops it.
+    struct DisconnectOnWrite(Option<mpsc::Sender<()>>);
+
+    impl Drop for DisconnectOnWrite {
+        fn drop(&mut self) {
+            if let Some(writer_dropped) = self.0.take() {
+                let _ = writer_dropped.send(());
+            }
+        }
+    }
+
+    impl SmbTransport for DisconnectOnWrite {
+        fn connect(&mut self, _: &str, _: SocketAddr) -> smb_transport::error::Result<()> {
+            unreachable!("The test transport is already connected");
+        }
+
+        fn default_port(&self) -> u16 {
+            445
+        }
+
+        fn remote_address(&self) -> smb_transport::error::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 445)))
+        }
+
+        fn split(
+            self: Box<Self>,
+        ) -> smb_transport::error::Result<(Box<dyn SmbTransportRead>, Box<dyn SmbTransportWrite>)>
+        {
+            Ok((Box::new(Self(None)), self))
+        }
+    }
+
+    impl SmbTransportWrite for DisconnectOnWrite {
+        fn send_raw(&mut self, _: &[u8]) -> smb_transport::error::Result<()> {
+            Err(TransportError::NotConnected)
+        }
+    }
+
+    impl SmbTransportRead for DisconnectOnWrite {
+        fn receive_exact(&mut self, _: &mut [u8]) -> smb_transport::error::Result<()> {
+            std::thread::sleep(Duration::from_millis(10));
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into())
+        }
+
+        fn set_read_timeout(&self, _: Duration) -> smb_transport::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_write_stops_the_worker_and_allows_close() {
+        let (writer_dropped, dropped) = mpsc::channel();
+        let worker = ParallelWorker::<ThreadingBackend>::start(
+            Box::new(DisconnectOnWrite(Some(writer_dropped))),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        let mut request = OutgoingMessage::new(smb_msg::EchoRequest::default().into());
+        request.message.header.message_id = 1;
+        let sent = worker.send(request).unwrap();
+        dropped.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let received = worker.receive(&ReceiveOptions::default().with_msg_id(sent.msg_id));
+        worker.stop().unwrap();
+        assert!(
+            matches!(received, Err(Error::ConnectionStopped)),
+            "unexpected receive result: {received:?}"
+        );
+        worker.stop().unwrap();
+    }
 
     #[test]
     fn closed_response_channel_is_a_typed_disconnect() {

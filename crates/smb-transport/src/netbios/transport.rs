@@ -130,6 +130,16 @@ impl SmbTransportRead for NetBiosTransport {
     }
 
     #[cfg(not(feature = "async"))]
+    fn receive(&mut self) -> Result<Vec<u8>> {
+        self.tcp.receive()
+    }
+
+    #[cfg(not(feature = "async"))]
+    fn shutdown_handle(&self) -> Result<Option<ShutdownHandle>> {
+        self.tcp.shutdown_handle()
+    }
+
+    #[cfg(not(feature = "async"))]
     fn set_read_timeout(&self, timeout: std::time::Duration) -> Result<()> {
         self.tcp.set_read_timeout(timeout)
     }

@@ -39,6 +39,9 @@ where
 
     /// A channel that is being used to pass on messages that are being received from the server with
     /// no associated message ID (message id -1 - oplock break/server to client notification).
+    #[cfg(feature = "multi_threaded")]
+    notify_messages_channel: Mutex<Option<mpsc::Sender<IncomingMessage>>>,
+    #[cfg(feature = "async")]
     notify_messages_channel: OnceCell<mpsc::Sender<IncomingMessage>>,
 
     /// The channel that is being used to pass on messages that are being sent to the server,
@@ -47,6 +50,8 @@ where
 
     /// A flag that indicates whether the worker is stopped.
     stopped: AtomicBool,
+    #[cfg(feature = "multi_threaded")]
+    credits: Semaphore,
     /// The current timeout configured for the worker.
     timeout: AtomicU64,
 }
@@ -138,7 +143,11 @@ where
                 ));
             }
 
-            if let Some(s2c_channel) = self.notify_messages_channel.get() {
+            #[cfg(feature = "multi_threaded")]
+            let s2c_channel = self.notify_messages_channel.lock()?.clone();
+            #[cfg(feature = "async")]
+            let s2c_channel = self.notify_messages_channel.get();
+            if let Some(s2c_channel) = s2c_channel {
                 log::trace!("Sending notification message to notify channel.");
                 s2c_channel.send(msg).await.map_err(|_| {
                     Error::MessageProcessingError(
@@ -153,6 +162,10 @@ where
 
         // Update the state: If awaited, wake up the task. Else, store it.
         let mut state = self.state.lock().await?;
+        #[cfg(feature = "multi_threaded")]
+        if self.stopped() {
+            return Err(Error::ConnectionStopped);
+        }
         let message_waiter = state.awaiting.remove(&msg_id);
         match message_waiter {
             Some(tx) => {
@@ -167,11 +180,49 @@ where
         Ok(())
     }
 
+    #[cfg(feature = "multi_threaded")]
+    pub(crate) fn credits(&self) -> &Semaphore {
+        &self.credits
+    }
+
+    /// Mark a threaded connection as stopped and wake its response and credit waiters.
+    #[cfg(feature = "multi_threaded")]
+    pub(super) fn stop_threaded_connection(&self) -> bool {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+
+        self.credits.close();
+        if let Ok(mut state) = self.state.lock() {
+            for (_, tx) in state.awaiting.drain() {
+                let _ = T::send_notify(tx, Err(Error::ConnectionStopped));
+            }
+        }
+        if let Ok(mut channel) = self.notify_messages_channel.lock() {
+            channel.take();
+        }
+        true
+    }
+
     /// This function is used to set the notify channel for the worker.
     pub fn start_notify_channel(
         self: &Arc<Self>,
         notify_channel: mpsc::Sender<IncomingMessage>,
     ) -> crate::Result<()> {
+        #[cfg(feature = "multi_threaded")]
+        {
+            let mut channel = self.notify_messages_channel.lock()?;
+            if self.stopped() {
+                return Err(Error::ConnectionStopped);
+            }
+            if channel.is_some() {
+                return Err(Error::InvalidState(
+                    "Notify channel is already set.".to_string(),
+                ));
+            }
+            *channel = Some(notify_channel);
+        }
+        #[cfg(feature = "async")]
         self.notify_messages_channel
             .set(notify_channel)
             .map_err(|_| Error::InvalidState("Notify channel is already set.".to_string()))?;
@@ -222,6 +273,8 @@ where
             notify_messages_channel: Default::default(),
             sender: tx,
             stopped: AtomicBool::new(false),
+            #[cfg(feature = "multi_threaded")]
+            credits: Semaphore::new(1),
             timeout: AtomicU64::new(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
         });
 
@@ -235,22 +288,29 @@ where
     }
 
     async fn stop(&self) -> crate::Result<()> {
-        self.stopped
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        {
-            self.backend_impl
-                .lock()
-                .await?
-                .take()
-                .ok_or(Error::InvalidState(
-                    "No backend present for worker.".to_string(),
-                ))?
+        #[cfg(feature = "async")]
+        self.stopped.store(true, Ordering::SeqCst);
+
+        let mut backend_guard = self.backend_impl.lock().await?;
+        let backend = backend_guard.take();
+        // Threaded stop holds the lock until both threads have been joined.
+        #[cfg(feature = "async")]
+        drop(backend_guard);
+        match backend {
+            Some(backend) => backend.stop().await,
+            #[cfg(feature = "multi_threaded")]
+            None => Ok(()),
+            #[cfg(feature = "async")]
+            None => Err(Error::InvalidState("No backend present for worker.".into())),
         }
-        .stop()
-        .await
     }
 
     async fn send(&self, msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
+        #[cfg(feature = "multi_threaded")]
+        if self.stopped() {
+            return Err(Error::ConnectionStopped);
+        }
+
         log::trace!("ParallelWorker::send({msg:?}) called");
         let return_raw_data = msg.return_raw_data;
 
@@ -278,19 +338,19 @@ where
     async fn receive_next(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
         let wait_for_receive = {
             let mut state = self.state.lock().await?;
+            #[cfg(feature = "async")]
             if self.stopped() {
-                log::trace!("Connection is closed, avoid receiving.");
                 return Err(Error::ConnectionStopped);
             }
-            if state.pending.contains_key(&options.msg_id) {
-                log::trace!(
-                    "Message with ID {} is already received, remove from pending.",
-                    options.msg_id
-                );
-                let data = state.pending.remove(&options.msg_id).ok_or_else(|| {
-                    Error::InvalidState("Message ID not found in pending messages.".to_string())
-                })?;
+            // A threaded peer may close immediately after sending a complete response.
+            // Deliver replies already dispatched before reporting the disconnect.
+            if let Some(data) = state.pending.remove(&options.msg_id) {
+                log::trace!("Message with ID {} is already received.", options.msg_id);
                 return data;
+            }
+            #[cfg(feature = "multi_threaded")]
+            if self.stopped() {
+                return Err(Error::ConnectionStopped);
             }
 
             log::trace!(
@@ -360,6 +420,8 @@ mod tests {
             notify_messages_channel: Default::default(),
             sender,
             stopped: AtomicBool::new(false),
+            #[cfg(feature = "multi_threaded")]
+            credits: crate::sync_helpers::Semaphore::new(1),
             timeout: AtomicU64::new(0),
         };
         let result = worker

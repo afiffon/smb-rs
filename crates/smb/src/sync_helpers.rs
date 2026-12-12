@@ -75,7 +75,7 @@ impl<T> Mutex<T> {
 
 #[cfg(not(feature = "async"))]
 pub struct Semaphore {
-    inner: std::sync::Mutex<u32>,
+    inner: std::sync::Mutex<Option<u32>>,
     condvar: std::sync::Condvar,
 }
 
@@ -96,38 +96,43 @@ impl std::fmt::Display for AcquireError {
 impl Semaphore {
     pub fn new(value: u32) -> Self {
         Self {
-            inner: std::sync::Mutex::new(value),
+            inner: std::sync::Mutex::new(Some(value)),
             condvar: std::sync::Condvar::new(),
         }
     }
 
     pub fn acquire(&self) -> Result<SemaphorePermit<'_>, AcquireError> {
-        let mut guard = self.inner.lock().unwrap();
-        while *guard == 0 {
-            guard = self.condvar.wait(guard).unwrap();
-        }
-        *guard -= 1;
-        Ok(SemaphorePermit {
-            sem: self,
-            count: 1,
-        })
+        self.acquire_many(1)
     }
 
     pub fn acquire_many(&self, count: u32) -> Result<SemaphorePermit<'_>, AcquireError> {
         let guard = self.inner.lock().unwrap();
-        let mut guard = self.condvar.wait_while(guard, |c| *c < count).unwrap();
-        *guard -= count;
+        let mut guard = self
+            .condvar
+            .wait_while(guard, |permits| {
+                permits.is_some_and(|permits| permits < count)
+            })
+            .unwrap();
+        *guard.as_mut().ok_or(AcquireError)? -= count;
         Ok(SemaphorePermit { sem: self, count })
     }
 
     pub fn add_permits(&self, count: usize) {
         let mut guard = self.inner.lock().unwrap();
-        *guard += count as u32;
-        self.condvar.notify_all();
+        if let Some(permits) = guard.as_mut() {
+            *permits += count as u32;
+            self.condvar.notify_all();
+        }
     }
 
     pub fn available_permits(&self) -> usize {
-        *self.inner.lock().unwrap() as usize
+        self.inner.lock().unwrap().unwrap_or(0) as usize
+    }
+
+    #[cfg(feature = "multi_threaded")]
+    pub fn close(&self) {
+        *self.inner.lock().unwrap() = None;
+        self.condvar.notify_all();
     }
 }
 

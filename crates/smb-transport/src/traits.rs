@@ -7,6 +7,10 @@ use std::{io::Cursor, net::SocketAddr};
 
 use crate::{IoVec, SmbTcpMessageHeader, error::Result};
 
+/// A thread-safe callback that interrupts blocking I/O on a connection.
+#[cfg(not(feature = "async"))]
+pub type ShutdownHandle = Box<dyn Fn() -> Result<()> + Send + Sync>;
+
 #[allow(async_fn_in_trait)]
 pub trait SmbTransport: Send + SmbTransportRead + SmbTransportWrite {
     #[cfg(feature = "async")]
@@ -131,6 +135,13 @@ pub trait SmbTransportRead: Send {
         );
 
         Ok(data)
+    }
+
+    /// Returns a handle that can interrupt reads and writes on the underlying
+    /// connection from another thread. The default uses read-timeout polling.
+    #[cfg(not(feature = "async"))]
+    fn shutdown_handle(&self) -> Result<Option<ShutdownHandle>> {
+        Ok(None)
     }
 
     /// For synchronous implementations, sets the read timeout for the connection.

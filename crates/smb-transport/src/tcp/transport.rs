@@ -1,4 +1,6 @@
 use crate::error::*;
+#[cfg(not(feature = "async"))]
+use crate::{ShutdownHandle, SmbTcpMessageHeader};
 use crate::{SmbTransport, SmbTransportRead, SmbTransportWrite};
 
 #[cfg(feature = "async")]
@@ -12,7 +14,8 @@ use futures_util::FutureExt;
 #[cfg(not(feature = "async"))]
 use std::{
     io::{self, Read, Write},
-    net::TcpStream,
+    net::{Shutdown, TcpStream},
+    sync::Arc,
 };
 #[cfg(feature = "async")]
 use tokio::{
@@ -29,13 +32,58 @@ type TcpRead = tcp::OwnedReadHalf;
 type TcpWrite = tcp::OwnedWriteHalf;
 
 #[cfg(not(feature = "async"))]
-type TcpRead = TcpStream;
+type TcpRead = Arc<TcpStream>;
 #[cfg(not(feature = "async"))]
-type TcpWrite = TcpStream;
+type TcpWrite = Arc<TcpStream>;
 pub struct TcpTransport {
     reader: Option<TcpRead>,
     writer: Option<TcpWrite>,
     timeout: Duration,
+    #[cfg(not(feature = "async"))]
+    receive_frame: ReceiveFrame,
+}
+
+/// Keeps the current transport frame intact across socket read timeouts.
+#[cfg(not(feature = "async"))]
+#[derive(Default)]
+struct ReceiveFrame {
+    header: [u8; SmbTcpMessageHeader::SIZE],
+    body: Option<Vec<u8>>,
+    // Offset into the header until it has been parsed, then into the body.
+    offset: usize,
+}
+
+#[cfg(not(feature = "async"))]
+impl ReceiveFrame {
+    fn read(&mut self, reader: &TcpStream) -> Result<Vec<u8>> {
+        let body = match &mut self.body {
+            Some(body) => body,
+            slot => {
+                Self::read_part(reader, &mut self.header, &mut self.offset)?;
+                self.offset = 0;
+                let header = SmbTcpMessageHeader::read(&mut io::Cursor::new(self.header))?;
+                slot.insert(vec![0; header.stream_protocol_length as usize])
+            }
+        };
+
+        Self::read_part(reader, body, &mut self.offset)?;
+        let data = std::mem::take(body);
+        self.body = None;
+        self.offset = 0;
+        Ok(data)
+    }
+
+    fn read_part(mut reader: &TcpStream, buffer: &mut [u8], offset: &mut usize) -> Result<()> {
+        while *offset < buffer.len() {
+            match reader.read(&mut buffer[*offset..]) {
+                Ok(0) => return Err(TransportError::NotConnected),
+                Ok(bytes_read) => *offset += bytes_read,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(TcpTransport::map_tcp_error(e)),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl TcpTransport {
@@ -46,6 +94,8 @@ impl TcpTransport {
             reader: None,
             writer: None,
             timeout,
+            #[cfg(not(feature = "async"))]
+            receive_frame: ReceiveFrame::default(),
         }
     }
 
@@ -101,10 +151,8 @@ impl TcpTransport {
     /// Sync implementation of split socket to read and write halves.
     #[cfg(not(feature = "async"))]
     fn split_socket(socket: TcpStream) -> (TcpRead, TcpWrite) {
-        let rsocket = socket.try_clone().unwrap();
-        let wsocket = socket;
-
-        (rsocket, wsocket)
+        let socket = Arc::new(socket);
+        (socket.clone(), socket)
     }
 
     /// For synchronous implementations, gets the read timeout for the connection.
@@ -118,18 +166,29 @@ impl TcpTransport {
     }
 
     /// Maps a TCP error to a crate error.
-    /// Connection aborts and unexpected EOFs are mapped to [Error::NotConnected].
+    /// Connection failures and unexpected EOFs are mapped to [TransportError::NotConnected].
     #[inline]
     fn map_tcp_error(e: io::Error) -> TransportError {
-        if e.kind() == io::ErrorKind::ConnectionAborted || e.kind() == io::ErrorKind::UnexpectedEof
-        {
+        let kind = e.kind();
+        let disconnected = match kind {
+            io::ErrorKind::ConnectionAborted | io::ErrorKind::UnexpectedEof => true,
+            #[cfg(not(feature = "async"))]
+            io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected => true,
+            _ => false,
+        };
+        if disconnected {
             log::error!("Got IO error: {e} -- Connection Error, notify NotConnected!");
             return TransportError::NotConnected;
         }
-        if e.kind() == io::ErrorKind::WouldBlock {
-            log::trace!("Got IO error: {e} -- with ErrorKind::WouldBlock.");
+
+        if kind == io::ErrorKind::WouldBlock
+            || (cfg!(not(feature = "async")) && kind == io::ErrorKind::TimedOut)
+        {
+            log::trace!("Socket poll returned {kind:?}: {e}");
         } else {
-            log::error!("Got IO error: {e} -- Mapping to IO error.",);
+            log::error!("Got IO error: {e} -- Mapping to IO error.");
         }
         e.into()
     }
@@ -138,6 +197,8 @@ impl TcpTransport {
     #[inline]
     async fn receive_exact(&mut self, out_buf: &mut [u8]) -> Result<()> {
         let reader = self.reader.as_mut().ok_or(TransportError::NotConnected)?;
+        #[cfg(not(feature = "async"))]
+        let mut reader = reader.as_ref();
         log::trace!("Reading {} bytes.", out_buf.len());
         reader
             .read_exact(out_buf)
@@ -152,6 +213,8 @@ impl TcpTransport {
     async fn send_raw(&mut self, message: &[u8]) -> Result<()> {
         log::trace!("Sending {} bytes.", message.len());
         let writer = self.writer.as_mut().ok_or(TransportError::NotConnected)?;
+        #[cfg(not(feature = "async"))]
+        let mut writer = writer.as_ref();
         writer
             .write_all(message)
             .await
@@ -167,6 +230,10 @@ impl TcpTransport {
         let (r, w) = Self::split_socket(socket);
         self.reader = Some(r);
         self.writer = Some(w);
+        #[cfg(not(feature = "async"))]
+        {
+            self.receive_frame = ReceiveFrame::default();
+        }
         Ok(())
     }
 }
@@ -191,11 +258,13 @@ impl SmbTransport for TcpTransport {
                 reader: self.reader,
                 writer: None,
                 timeout: self.timeout,
+                #[cfg(not(feature = "async"))]
+                receive_frame: self.receive_frame,
             }),
             Box::new(Self {
                 reader: None,
                 writer: self.writer,
-                timeout: self.timeout,
+                ..Self::new(self.timeout)
             }),
         ))
     }
@@ -232,6 +301,30 @@ impl SmbTransportRead for TcpTransport {
     #[cfg(not(feature = "async"))]
     fn receive_exact(&mut self, out_buf: &mut [u8]) -> Result<()> {
         self.receive_exact(out_buf)
+    }
+
+    #[cfg(not(feature = "async"))]
+    fn receive(&mut self) -> Result<Vec<u8>> {
+        let reader = self.reader.as_ref().ok_or(TransportError::NotConnected)?;
+        let data = self.receive_frame.read(reader)?;
+        log::trace!(
+            "Received SMB message of {} bytes from server: {:?}",
+            data.len(),
+            data
+        );
+        Ok(data)
+    }
+
+    #[cfg(not(feature = "async"))]
+    fn shutdown_handle(&self) -> Result<Option<ShutdownHandle>> {
+        let socket = self.reader.as_ref().ok_or(TransportError::NotConnected)?;
+        let socket = Arc::downgrade(socket);
+        Ok(Some(Box::new(move || {
+            if let Some(socket) = socket.upgrade() {
+                socket.shutdown(Shutdown::Both)?;
+            }
+            Ok(())
+        })))
     }
 
     #[cfg(not(feature = "async"))]
