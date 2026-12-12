@@ -137,6 +137,8 @@ cargo test -p smb-msg --features both --no-default-features
 
 ## Conventions
 
+The rules for writing code are in [../conventions.md](../conventions.md). Project facts:
+
 - `#![forbid(unsafe_code)]` in `smb` and `smb-transport`.
 - Wire structures use `binrw`. Bitfields use `bitfield-struct` (through
   `smb-dtyp`'s `mbitfield` macro). Errors use `thiserror`. Logging uses `log`.
