@@ -39,9 +39,6 @@ where
 
     /// A channel that is being used to pass on messages that are being received from the server with
     /// no associated message ID (message id -1 - oplock break/server to client notification).
-    #[cfg(feature = "multi_threaded")]
-    notify_messages_channel: Mutex<Option<mpsc::Sender<IncomingMessage>>>,
-    #[cfg(feature = "async")]
     notify_messages_channel: OnceCell<mpsc::Sender<IncomingMessage>>,
 
     /// The channel that is being used to pass on messages that are being sent to the server,
@@ -143,11 +140,7 @@ where
                 ));
             }
 
-            #[cfg(feature = "multi_threaded")]
-            let s2c_channel = self.notify_messages_channel.lock()?.clone();
-            #[cfg(feature = "async")]
-            let s2c_channel = self.notify_messages_channel.get();
-            if let Some(s2c_channel) = s2c_channel {
+            if let Some(s2c_channel) = self.notify_messages_channel.get() {
                 log::trace!("Sending notification message to notify channel.");
                 s2c_channel.send(msg).await.map_err(|_| {
                     Error::MessageProcessingError(
@@ -193,15 +186,16 @@ where
         }
 
         self.credits.close();
-        if let Ok(mut state) = self.state.lock() {
+        self.fail_response_waiters();
+        true
+    }
+
+    pub(super) async fn fail_response_waiters(&self) {
+        if let Ok(mut state) = self.state.lock().await {
             for (_, tx) in state.awaiting.drain() {
                 let _ = T::send_notify(tx, Err(Error::ConnectionStopped));
             }
         }
-        if let Ok(mut channel) = self.notify_messages_channel.lock() {
-            channel.take();
-        }
-        true
     }
 
     /// This function is used to set the notify channel for the worker.
@@ -209,20 +203,6 @@ where
         self: &Arc<Self>,
         notify_channel: mpsc::Sender<IncomingMessage>,
     ) -> crate::Result<()> {
-        #[cfg(feature = "multi_threaded")]
-        {
-            let mut channel = self.notify_messages_channel.lock()?;
-            if self.stopped() {
-                return Err(Error::ConnectionStopped);
-            }
-            if channel.is_some() {
-                return Err(Error::InvalidState(
-                    "Notify channel is already set.".to_string(),
-                ));
-            }
-            *channel = Some(notify_channel);
-        }
-        #[cfg(feature = "async")]
         self.notify_messages_channel
             .set(notify_channel)
             .map_err(|_| Error::InvalidState("Notify channel is already set.".to_string()))?;

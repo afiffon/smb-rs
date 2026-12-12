@@ -757,12 +757,16 @@ impl ConnectionMessageHandler {
 
         const POLLING_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
         let stopped_ref = self.stop_notifications.clone();
-        let self_clone = self.clone();
+        let handler = Arc::downgrade(self);
+        let worker = worker.clone();
         std::thread::spawn(move || {
-            while !stopped_ref.load(Ordering::SeqCst) {
+            while !worker.stopped() && !stopped_ref.load(Ordering::SeqCst) {
                 match rx.recv_timeout(POLLING_INTERVAL) {
                     Ok(notification) => {
-                        self_clone.notify(notification).unwrap_or_else(|e| {
+                        let Some(handler) = handler.upgrade() else {
+                            break;
+                        };
+                        handler.notify(notification).unwrap_or_else(|e| {
                             log::error!("Error handling notification: {e:?}");
                         });
                     }

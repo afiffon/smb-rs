@@ -72,7 +72,7 @@ impl Worker for SingleWorker {
 
         let msg = transport.receive().map_err(|e| match e {
             TransportError::IoError(ioe) => {
-                if ioe.kind() == std::io::ErrorKind::WouldBlock {
+                if super::is_read_timeout(&ioe) {
                     Error::OperationTimeout(
                         TimedOutTask::ReceiveNextMessage,
                         self.timeout

@@ -31,10 +31,7 @@ impl ThreadingBackend {
             let next = rtransport.receive();
             // Handle polling fail
             if let Err(TransportError::IoError(ref e)) = next
-                && matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                )
+                && super::super::is_read_timeout(e)
             {
                 continue;
             }
