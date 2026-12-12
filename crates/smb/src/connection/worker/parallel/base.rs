@@ -167,20 +167,6 @@ where
         Ok(())
     }
 
-    /// Builds a worker with no backend, for unit tests of the backends.
-    #[cfg(test)]
-    pub(crate) fn new_for_test(sender: mpsc::Sender<T::SendMessage>) -> Self {
-        Self {
-            state: Mutex::new(WorkerAwaitState::new()),
-            backend_impl: Default::default(),
-            transformer: Transformer::default(),
-            notify_messages_channel: Default::default(),
-            sender,
-            stopped: AtomicBool::new(false),
-            timeout: AtomicU64::new(0),
-        }
-    }
-
     /// Called by the backend when its receive loop exits, for any reason.
     ///
     /// No response can arrive after this point, so the worker is marked as stopped and every
@@ -367,24 +353,43 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[cfg(feature = "async")]
     use super::super::async_backend::AsyncBackend as Backend;
     use super::super::backend_trait::MultiWorkerBackend;
     #[cfg(not(feature = "async"))]
     use super::super::threading_backend::ThreadingBackend as Backend;
-    use super::ParallelWorker;
+    use super::{ParallelWorker, WorkerAwaitState};
     use crate::{
         Error,
-        connection::worker::Worker,
+        connection::{transformer::Transformer, worker::Worker},
         msg_handler::{OutgoingMessage, ReceiveOptions},
+        sync_helpers::{Mutex, mpsc},
     };
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    /// Builds a worker with no backend, for unit tests of the worker and its backends.
+    pub(crate) fn worker_for_test<T>(sender: mpsc::Sender<T::SendMessage>) -> ParallelWorker<T>
+    where
+        T: MultiWorkerBackend + std::fmt::Debug,
+        T::AwaitingNotifier: std::fmt::Debug,
+    {
+        ParallelWorker {
+            state: Mutex::new(WorkerAwaitState::new()),
+            backend_impl: Default::default(),
+            transformer: Transformer::default(),
+            notify_messages_channel: Default::default(),
+            sender,
+            stopped: AtomicBool::new(false),
+            timeout: AtomicU64::new(0),
+        }
+    }
 
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn closed_send_channel_is_a_typed_disconnect() {
         let (sender, receiver) = Backend::make_send_channel_pair();
         drop(receiver);
-        let worker = ParallelWorker::<Backend>::new_for_test(sender);
+        let worker = worker_for_test::<Backend>(sender);
         let result = worker
             .send(OutgoingMessage::new(smb_msg::EchoRequest::default().into()))
             .await;
@@ -396,7 +401,7 @@ mod tests {
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn buffered_response_is_returned_after_stop() {
         let (sender, _receiver) = Backend::make_send_channel_pair();
-        let worker = ParallelWorker::<Backend>::new_for_test(sender);
+        let worker = worker_for_test::<Backend>(sender);
         // Any buffered result will do; an error is the easiest to build.
         worker
             .state

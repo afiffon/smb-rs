@@ -142,7 +142,8 @@ impl From<Error> for std::io::Error {
             Error::ConnectionStopped | Error::TransportError(TransportError::NotConnected) => {
                 ErrorKind::NotConnected
             }
-            Error::OperationTimeout(..) | Error::TransportError(TransportError::Timeout(_)) => {
+            Error::OperationTimeout(..)
+            | Error::TransportError(TransportError::Timeout(_) | TransportError::ReadTimeout) => {
                 ErrorKind::TimedOut
             }
             Error::TranformFailed(transform) if !transform.outgoing => ErrorKind::InvalidData,
@@ -196,6 +197,10 @@ mod tests {
             ),
             (
                 Error::TransportError(TransportError::Timeout(Duration::from_secs(1))),
+                ErrorKind::TimedOut,
+            ),
+            (
+                Error::TransportError(TransportError::ReadTimeout),
                 ErrorKind::TimedOut,
             ),
             (

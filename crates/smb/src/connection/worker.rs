@@ -87,5 +87,8 @@ mod tests {
         }
 
         worker.stop().await.unwrap();
+        // A second stop reports an error instead of panicking.
+        let second_stop = worker.stop().await;
+        assert!(second_stop.is_err(), "{second_stop:?}");
     }
 }

@@ -235,4 +235,23 @@ mod tests {
         let result = AsyncBackend::wait_on_waiter(rx, Duration::from_millis(1)).await;
         assert!(matches!(result, Err(Error::OperationTimeout(..))));
     }
+
+    /// Counterpart of the `multi_threaded` #208 test: stopping after both loops have
+    /// already exited (the connection died) succeeds.
+    #[tokio::test]
+    async fn stop_after_loops_exited_succeeds() {
+        let backend = AsyncBackend::default();
+        let recv_loop = tokio::spawn(async {});
+        let send_loop = tokio::spawn(async {});
+        while !(recv_loop.is_finished() && send_loop.is_finished()) {
+            tokio::task::yield_now().await;
+        }
+        backend
+            .loop_handles
+            .lock()
+            .await
+            .unwrap()
+            .replace((recv_loop, send_loop));
+        assert!(backend.stop().await.is_ok());
+    }
 }

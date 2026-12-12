@@ -71,7 +71,7 @@ impl Worker for SingleWorker {
         }
 
         let msg = transport.receive().map_err(|e| match e {
-            e if e.is_read_timeout() => Error::OperationTimeout(
+            TransportError::ReadTimeout => Error::OperationTimeout(
                 TimedOutTask::ReceiveNextMessage,
                 self.timeout
                     .lock()

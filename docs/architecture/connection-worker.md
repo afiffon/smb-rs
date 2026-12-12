@@ -170,8 +170,7 @@ parallel mode, each call registers a new waiter for the same `msg_id`.
   `transport.send()` inline.
 - `receive_next` (`:63-100`): locks the transport and calls
   `transport.receive()` inline. A read timeout
-  (`TransportError::is_read_timeout()`: `WouldBlock`, or `TimedOut` on
-  Windows) is mapped to `Error::OperationTimeout(ReceiveNextMessage, timeout)`.
+  (`TransportError::ReadTimeout`) is mapped to `Error::OperationTimeout(ReceiveNextMessage, timeout)`.
   Any other IO error becomes `Error::IoError`. The received `message_id` **must equal**
   `options.msg_id`, otherwise it returns
   `Error::UnexpectedMessageId(got, expected)` (`:93-98`). There is no
@@ -313,7 +312,7 @@ is set or the channel disconnects). The notification path does not use
   while !self.is_cancelled() {
       let next = rtransport.receive();
       // WouldBlock (Unix) or TimedOut (Windows) before any byte of a message.
-      if let Err(ref e) = next && e.is_read_timeout() { continue; }
+      if let Err(TransportError::ReadTimeout) = next { continue; }
       match self.worker.incoming_data_callback(next) {
           Ok(_) => {}
           Err(Error::TransportError(TransportError::NotConnected)) => { self.stopped = true; break; }
@@ -421,9 +420,12 @@ length, and all later messages are misparsed.
 - `map_tcp_error`: only `ConnectionAborted` and `UnexpectedEof` become
   `TransportError::NotConnected`. Everything else, including `WouldBlock`,
   `TimedOut`, `ConnectionReset`, and `BrokenPipe`, stays
-  `TransportError::IoError(e)`. Read timeouts are logged at trace level.
-- `TransportError::is_read_timeout()` (`src/error.rs`) is the one check for a
-  socket read timeout: `WouldBlock` on Unix, `TimedOut` on Windows.
+  `TransportError::IoError(e)`, except sync read timeouts (below).
+- In sync mode, `map_tcp_error` maps a socket read timeout (`WouldBlock` on
+  Unix, `TimedOut` on Windows) to the explicit `TransportError::ReadTimeout`,
+  so callers never inspect `IoError` kinds for it.
+- `do_connect` clears `partial`, so a reused transport never continues a
+  message from its previous socket.
 - `set_read_timeout` (sync, `:238-244`) calls
   `reader.set_read_timeout(Some(timeout))` on the read half. Because of
   `try_clone`, this is the same socket as the write half.
@@ -544,7 +546,7 @@ Stop caused by the connection dying (no user stop):
 - **Fix.** `TcpTransport` keeps a partly read message between `receive()`
   calls (section 7). Every poll timeout still returns to the loop, so
   `stop()` never waits for a slow message to finish. The loop and
-  `SingleWorker` use `TransportError::is_read_timeout()`, which covers both
+  `SingleWorker` match `TransportError::ReadTimeout`, which covers both
   kinds. In `single_threaded`, a receive that times out mid-message no longer
   desyncs the stream either: the next receive continues the message.
 - **Limit.** If a message stalls midway for longer than the connection
@@ -552,7 +554,7 @@ Stop caused by the connection dying (no user stop):
 - **Tests.** `smb-transport` `tcp::transport::tests` (a loopback server that
   pauses mid-header and mid-body, sync and async; a poll returns in the middle
   of a message and keeps its bytes; a stalled message gives `NotConnected`),
-  and `error::tests::read_timeout_kinds`.
+  and `read_timeout_kinds_map_to_read_timeout`.
 
 ### 11.2 Issue #208 (fixed): `ThreadingBackend::stop` panicked; waiters were not failed fast
 

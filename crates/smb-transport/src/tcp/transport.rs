@@ -173,11 +173,12 @@ impl TcpTransport {
             log::error!("Got IO error: {e} -- Connection Error, notify NotConnected!");
             return TransportError::NotConnected;
         }
+        #[cfg(not(feature = "async"))]
         if is_read_timeout_kind(e.kind()) {
             log::trace!("Got IO error: {e} -- read timeout.");
-        } else {
-            log::error!("Got IO error: {e} -- Mapping to IO error.",);
+            return TransportError::ReadTimeout;
         }
+        log::error!("Got IO error: {e} -- Mapping to IO error.",);
         e.into()
     }
 
@@ -205,7 +206,7 @@ impl TcpTransport {
         let result = self.continue_message();
         match &result {
             Ok(_) => {}
-            Err(e) if e.is_read_timeout() => {
+            Err(TransportError::ReadTimeout) => {
                 let stalled = self.partial.header_len > 0
                     && self.timeout != Duration::ZERO
                     && self
@@ -276,6 +277,11 @@ impl TcpTransport {
         let (r, w) = Self::split_socket(socket);
         self.reader = Some(r);
         self.writer = Some(w);
+        // A message partly read from a previous socket does not continue on this one.
+        #[cfg(not(feature = "async"))]
+        {
+            self.partial = PartialMessage::default();
+        }
         Ok(())
     }
 }
@@ -402,6 +408,22 @@ mod tests {
         (addr, handle)
     }
 
+    /// Unix reports a socket read timeout as `WouldBlock`, Windows as `TimedOut`.
+    #[cfg(not(feature = "async"))]
+    #[test]
+    fn read_timeout_kinds_map_to_read_timeout() {
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+            assert!(matches!(
+                TcpTransport::map_tcp_error(kind.into()),
+                TransportError::ReadTimeout
+            ));
+        }
+        assert!(matches!(
+            TcpTransport::map_tcp_error(io::ErrorKind::ConnectionReset.into()),
+            TransportError::IoError(_)
+        ));
+    }
+
     /// Two messages whose bytes arrive with pauses: in the body of the first,
     /// and in the transport header of the second.
     fn split_messages() -> (Vec<Vec<u8>>, Vec<u8>, Vec<u8>) {
@@ -435,7 +457,7 @@ mod tests {
         while received.len() < 2 {
             match SmbTransportRead::receive(&mut transport) {
                 Ok(msg) => received.push(msg),
-                Err(e) if e.is_read_timeout() => poll_timeouts += 1,
+                Err(TransportError::ReadTimeout) => poll_timeouts += 1,
                 Err(e) => panic!("unexpected error: {e}"),
             }
         }
@@ -465,16 +487,16 @@ mod tests {
         // Wait until the first part of the message has been read.
         while transport.partial.header_len == 0 {
             let result = SmbTransportRead::receive(&mut transport);
-            assert!(matches!(result, Err(ref e) if e.is_read_timeout()));
+            assert!(matches!(result, Err(TransportError::ReadTimeout)));
         }
         // The rest is still 300 ms away: the call returns a poll timeout and keeps the bytes.
         let result = SmbTransportRead::receive(&mut transport);
-        assert!(matches!(result, Err(ref e) if e.is_read_timeout()));
+        assert!(matches!(result, Err(TransportError::ReadTimeout)));
         assert_eq!(transport.partial.body_len, 16);
 
         let received = loop {
             match SmbTransportRead::receive(&mut transport) {
-                Err(e) if e.is_read_timeout() => continue,
+                Err(TransportError::ReadTimeout) => continue,
                 other => break other.unwrap(),
             }
         };
@@ -501,7 +523,7 @@ mod tests {
         let start = std::time::Instant::now();
         let result = loop {
             match SmbTransportRead::receive(&mut transport) {
-                Err(e) if e.is_read_timeout() => continue,
+                Err(TransportError::ReadTimeout) => continue,
                 other => break other,
             }
         };

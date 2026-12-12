@@ -30,9 +30,7 @@ impl ThreadingBackend {
         while !self.is_cancelled() {
             let next = rtransport.receive();
             // Nothing arrived within the poll timeout: check for cancellation and poll again.
-            if let Err(ref e) = next
-                && e.is_read_timeout()
-            {
+            if let Err(TransportError::ReadTimeout) = next {
                 continue;
             }
             match self.worker.incoming_data_callback(next) {
@@ -146,7 +144,9 @@ impl MultiWorkerBackend for ThreadingBackend {
 
         // Wake up the sender to stop the loop. If the send loop has already exited
         // (e.g. the connection was closed), the channel is closed and there is nothing to wake.
-        let _ = self.worker.sender.send(None);
+        if self.worker.sender.send(None).is_err() {
+            log::debug!("Send loop already exited; nothing to wake.");
+        }
 
         // Join the threads.
         handles
@@ -224,7 +224,7 @@ mod tests {
         let (sender, receiver) = ThreadingBackend::make_send_channel_pair();
         drop(receiver);
         let backend = ThreadingBackend {
-            worker: Arc::new(ParallelWorker::new_for_test(sender)),
+            worker: Arc::new(super::super::base::tests::worker_for_test(sender)),
             loop_handles: Mutex::new(Some((std::thread::spawn(|| {}), std::thread::spawn(|| {})))),
             stopped: AtomicBool::new(false),
         };
