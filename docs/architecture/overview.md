@@ -1,0 +1,152 @@
+# smb-rs project overview
+
+`smb-rs` is a pure-Rust SMB2/3 client library (`smb` crate) with a CLI
+(`smb-cli`). It is a Cargo workspace (`Cargo.toml`, `resolver = "2"`, edition
+2024, `rust-version = 1.93.0`). All crates share one version (currently
+`0.13.0`, pinned with `=` in `[workspace.dependencies]`).
+
+For the connection worker and transport internals, see
+[connection-worker.md](connection-worker.md).
+
+## Crates
+
+| Crate | Path | Responsibility |
+| --- | --- | --- |
+| `smb` | `crates/smb` | The client: `Client`, `Connection`, `Session`, `Tree`, and resources (`File`, `Directory`, `Pipe`). Also negotiation, authentication (NTLM/Kerberos via `sspi`), signing and encryption (`crypto/`), compression, credits and message ids, and the connection worker. Re-exports `smb-msg`, `smb-dtyp`, `smb-fscc`, and `smb_transport as transport`. |
+| `smb-transport` | `crates/smb-transport` | Byte transports: TCP (445), NetBIOS over TCP (139), QUIC (443, async only), and RDMA (async only, incomplete). Defines the `SmbTransport`, `SmbTransportRead`, and `SmbTransportWrite` traits, the 4-byte SMB TCP framing header, and `IoVec`. |
+| `smb-msg` | `crates/smb-msg` | SMB2 wire messages (header, negotiate, session setup, create, read/write, ioctl, notify, oplock, compressed and encrypted envelopes, and so on) as `binrw` structs. Features `client`, `server`, and `both` (default) select request/response directions. |
+| `smb-msg-derive` | `crates/smb-msg-derive` | Proc macros for `smb-msg`. |
+| `smb-fscc` | `crates/smb-fscc` | MS-FSCC structures: file, directory, and filesystem information classes, attributes, notify, quota, and POSIX info. |
+| `smb-dtyp` | `crates/smb-dtyp` | MS-DTYP common types: `Guid`, security descriptors, ACEs, access masks, `binrw` helpers. |
+| `smb-dtyp-derive` | `crates/smb-dtyp-derive` | Proc macros for `smb-dtyp` and other crates (for example `mbitfield`, which wraps `bitfield-struct`). |
+| `smb-rpc` | `crates/smb-rpc` | MS-RPC (DCE/RPC PDUs, NDR64, interfaces) used over named pipes. Has an `is_sync` feature. |
+| `smb-tests` | `crates/smb-tests` | Test-only helpers: `binrw` round-trip macros (`test_binrw!`, `test_binrw_read!`, and others) and hex helpers. It is a dev-dependency of the other crates. |
+| `smb-cli` | `smb-cli` | `clap` CLI (`info`, `copy`, `watch`, `security`, and other subcommands) over `smb`. |
+
+### Dependency direction
+
+```text
+smb-cli ──> smb ──> smb-transport ──(rdma only)──> smb-msg, smb-dtyp
+             │
+             ├──> smb-msg ──> smb-fscc ──> smb-dtyp ──> smb-dtyp-derive
+             │       └──────> smb-msg-derive
+             ├──> smb-rpc ──> smb-dtyp
+             ├──> smb-fscc
+             └──> smb-dtyp
+(smb-tests: dev-dependency only)
+```
+
+Lower crates know nothing about higher ones. `smb-transport` deals only in
+bytes and `IoVec`. Signing, encryption, compression, and message parsing
+happen in `smb` (`crates/smb/src/connection/transformer.rs`).
+
+## Key feature flags (`crates/smb/Cargo.toml`)
+
+- **Threading model: exactly one is required** (enforced by `compile_error!`
+  in `crates/smb/src/lib.rs:4-19`):
+  - `async` (default): tokio.
+  - `multi_threaded`: `std::thread`. Enables `__is_sync`.
+  - `single_threaded`: no background threads. Enables `__is_sync`.
+  - `__is_sync` turns on `maybe-async/is_sync`, `smb-rpc/is_sync`,
+    `smb-transport/is_sync`, and `reqwest?/blocking`.
+- Security: `sign` (`sign_gmac`, `sign_cmac`, `sign_hmac`) and `encrypt`
+  (AES-CCM/GCM 128/256), both on by default.
+- `compress` (`compress_pattern_v1`, `compress_lz4`), on by default.
+- Transports: `netbios-transport` (default), `quic`, and `rdma`. `quic` and
+  `rdma` need `async`.
+- `kerberos`: pulls in `reqwest` for the KDC transport.
+- `std-fs-impls` (default): trait impls for `std::fs::File` / `tokio::fs::File`.
+- `posix`: SMB3 POSIX extensions and their integration tests.
+- Test gates: `test-multichannel`, `test-ndr64`, `test-quic`, `test-rdma`.
+  Debug: `__debug-dump-keys`. Compatibility: `ksmbd-multichannel-compat`.
+
+Because `async` is a default feature, sync builds need
+`--no-default-features --features multi_threaded` (or `single_threaded`),
+plus any other features you want.
+
+## Sync/async code sharing
+
+The code is written once as `async fn` with `#[maybe_async::maybe_async]` (or
+`#[maybe_async(AFIT)]` on traits). In sync builds the macro strips
+`async`/`.await`. `crates/smb/src/sync_helpers.rs` re-exports matching
+primitives (tokio vs `std::sync`), so `Mutex::lock().await?` and similar calls
+compile either way. Where behavior really differs, code is split with
+`#[cfg(feature = "async")]`, `#[cfg(feature = "multi_threaded")]`, or
+`#[cfg(feature = "single_threaded")]`. Tests use
+`#[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]`.
+User-facing background is in `crates/smb/docs/threading_models.md` and
+`crates/smb/docs/parallelize.md`.
+
+## Tests
+
+- **Unit tests**: `#[cfg(test)] mod tests` inside source files. Message
+  crates rely heavily on `smb-tests` `binrw` macros against hex fixtures. No
+  network is needed.
+- **Integration tests**: `crates/smb/tests/*.rs` (`basic`, `closes`,
+  `dialects`, `info_query`, `long_dir`, `multichannel`, `notify`, `posix`,
+  `rpc`, `share_access`; shared helpers in `common.rs`). These run against a
+  Samba server. See `crates/smb/tests/README.md`.
+  - Server image: `crates/smb/tests/Dockerfile`, built and run through the
+    `tests` service in `docker-compose.yml` (ports 445 and 139, account
+    `LocalAdmin` / `123456`, shares `MyShare` and `PublicShare`).
+  - Environment: `SMB_RUST_TESTS_SERVER` (default `127.0.0.1`),
+    `SMB_RUST_TESTS_USER_NAME`, and `SMB_RUST_TESTS_PASSWORD`.
+  - Tests are `#[serial]` (`serial_test`) and logged with `test-log`.
+- **Transport tests**: `crates/smb-transport/tests/quic_fingerprint.rs`
+  (loopback QUIC, feature `quic`).
+- **Dev container**: the `dev` service in `docker-compose.yml`
+  (`dev.Dockerfile`, Rust nightly plus RDMA libraries) mounts the repo at
+  `/smb`.
+
+## Build and test
+
+```sh
+# default (async) build / CLI
+cargo build
+cargo run -- --help
+
+# per threading model, as CI does
+cargo build --no-default-features --features "multi_threaded,sign,encrypt,compress,kerberos"
+
+# unit tests only, no server
+cargo test -p smb --no-default-features --features multi_threaded --lib
+
+# integration tests
+docker compose up -d tests
+cargo test --no-default-features --features "async,sign,encrypt,compress,kerberos,posix" -- --nocapture
+
+# message crate in both directions (CI)
+cargo test -p smb-msg --features server --no-default-features
+cargo test -p smb-msg --features both --no-default-features
+```
+
+### CI (`.github/workflows/build.yml`)
+
+- `test` job: in the `rustlang/rust:nightly` container with a Samba service
+  (`ghcr.io/afiffon/smb-tests:latest`). It runs a matrix over
+  `async`, `multi_threaded`, and `single_threaded`, each with
+  `sign,encrypt,compress,kerberos` (plus `quic` for async). Steps:
+  `cargo fmt --check`, then
+  `cargo clippy ... -- -Dclippy::all` with `RUSTFLAGS=-D warnings`, then
+  build, the `smb-msg` server/both tests, the full `cargo test ... posix`,
+  and `cargo doc`.
+- `build` job: Ubuntu and Windows, Rust 1.93 and stable, building all three
+  modes with `Cargo.lock` removed.
+- `publish`: on `v*` tags, checks that the tag matches the Cargo version, then
+  runs `cargo publish --workspace`.
+
+## Conventions
+
+- `#![forbid(unsafe_code)]` in `smb` and `smb-transport`.
+- Wire structures use `binrw`. Bitfields use `bitfield-struct` (through
+  `smb-dtyp`'s `mbitfield` macro). Errors use `thiserror`. Logging uses `log`.
+- Struct docs reference MS-SMB2 / MS-FSCC / MS-DTYP section numbers, not
+  URLs, and reserved fields are not documented
+  (`.github/copilot-instructions.md`).
+- Pre-commit (`.pre-commit-config.yaml`): `cargo fmt`,
+  `cargo clippy -- -Dclippy::all`, and markdownlint. The README recommends
+  nightly Rust.
+- Message flow is a chain of `MessageHandler` implementations
+  (`crates/smb/src/msg_handler.rs`): resource, then tree, then session or
+  channel, then connection. Each layer handles `sendo`/`recvo` and passes
+  them down.
