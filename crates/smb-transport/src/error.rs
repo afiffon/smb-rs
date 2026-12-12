@@ -15,6 +15,10 @@ pub enum TransportError {
     AlreadySplit,
     #[error("Timed out after {}s", .0.as_secs())]
     Timeout(std::time::Duration),
+    /// No data arrived within the socket read timeout set with
+    /// [`SmbTransportRead::set_read_timeout`][crate::SmbTransportRead] (sync only).
+    #[error("Read timed out")]
+    ReadTimeout,
     #[error("Invalid address: {0}")]
     InvalidAddress(String),
     #[error("IO Error: {0}")]
@@ -27,6 +31,15 @@ pub enum TransportError {
     #[cfg(feature = "rdma")]
     #[error("RDMA error: {0}")]
     RdmaError(#[from] crate::rdma::RdmaError),
+}
+
+/// Whether an I/O error kind is a socket read timeout: [`std::io::ErrorKind::WouldBlock`]
+/// on Unix, [`std::io::ErrorKind::TimedOut`] on Windows.
+pub(crate) fn is_read_timeout_kind(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
 }
 
 pub type Result<T> = std::result::Result<T, TransportError>;

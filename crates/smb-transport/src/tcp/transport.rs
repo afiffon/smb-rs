@@ -126,11 +126,11 @@ impl TcpTransport {
             log::error!("Got IO error: {e} -- Connection Error, notify NotConnected!");
             return TransportError::NotConnected;
         }
-        if e.kind() == io::ErrorKind::WouldBlock {
-            log::trace!("Got IO error: {e} -- with ErrorKind::WouldBlock.");
-        } else {
-            log::error!("Got IO error: {e} -- Mapping to IO error.",);
+        if is_read_timeout_kind(e.kind()) {
+            log::trace!("Got IO error: {e} -- read timeout.");
+            return TransportError::ReadTimeout;
         }
+        log::error!("Got IO error: {e} -- Mapping to IO error.",);
         e.into()
     }
 
@@ -222,6 +222,17 @@ impl SmbTransportWrite for TcpTransport {
     fn send_raw(&mut self, buf: &[u8]) -> Result<()> {
         self.send_raw(buf)
     }
+
+    #[cfg(not(feature = "async"))]
+    fn shutdown(&mut self) -> Result<()> {
+        let writer = self.writer.as_ref().ok_or(TransportError::NotConnected)?;
+        // Both halves share one socket (see `split_socket`), so this also wakes a read
+        // blocked on the read half. A socket the peer already closed is not an error here.
+        match writer.shutdown(std::net::Shutdown::Both) {
+            Err(e) if e.kind() != io::ErrorKind::NotConnected => Err(Self::map_tcp_error(e)),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl SmbTransportRead for TcpTransport {
@@ -241,5 +252,113 @@ impl SmbTransportRead for TcpTransport {
             .ok_or(TransportError::NotConnected)?
             .set_read_timeout(Some(timeout))
             .map_err(|e| e.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `use super::*`: it would bring `maybe_async::test` into scope next to `#[test]`.
+    use super::TcpTransport;
+    use crate::{SmbTcpMessageHeader, SmbTransport, SmbTransportRead, TransportError};
+    use binrw::BinWrite;
+    use std::io;
+    use std::net::{SocketAddr, TcpListener};
+    use std::time::Duration;
+
+    /// Prefixes `body` with its transport header.
+    fn frame(body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        SmbTcpMessageHeader {
+            stream_protocol_length: body.len() as u32,
+        }
+        .write(&mut std::io::Cursor::new(&mut out))
+        .unwrap();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Starts a server that writes each chunk, sleeping `pause` before each one,
+    /// then keeps the connection open for `hold_after`.
+    fn serve(
+        chunks: Vec<Vec<u8>>,
+        pause: Duration,
+        hold_after: Duration,
+    ) -> (SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            for chunk in chunks {
+                std::thread::sleep(pause);
+                std::io::Write::write_all(&mut socket, &chunk).unwrap();
+            }
+            std::thread::sleep(hold_after);
+        });
+        (addr, handle)
+    }
+
+    /// Two messages whose bytes arrive with pauses: in the body of the first,
+    /// and in the transport header of the second. Framing must hold in every mode.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn pauses_keep_message_framing() {
+        let body1 = (0..200u8).collect::<Vec<_>>();
+        let body2 = b"second message".to_vec();
+        let msg1 = frame(&body1);
+        let msg2 = frame(&body2);
+        let chunks = vec![
+            msg1[..SmbTcpMessageHeader::SIZE + 10].to_vec(),
+            msg1[SmbTcpMessageHeader::SIZE + 10..].to_vec(),
+            msg2[..2].to_vec(),
+            msg2[2..].to_vec(),
+        ];
+        let (addr, server) = serve(chunks, Duration::from_millis(150), Duration::ZERO);
+
+        let mut transport = TcpTransport::new(Duration::from_secs(5));
+        transport.connect("localhost", addr).await.unwrap();
+
+        let received = SmbTransportRead::receive(&mut transport).await.unwrap();
+        assert_eq!(received, body1);
+        let received = SmbTransportRead::receive(&mut transport).await.unwrap();
+        assert_eq!(received, body2);
+        server.join().unwrap();
+    }
+
+    /// Unix reports a socket read timeout as `WouldBlock`, Windows as `TimedOut`.
+    #[test]
+    fn read_timeout_kinds_map_to_read_timeout() {
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+            assert!(matches!(
+                TcpTransport::map_tcp_error(kind.into()),
+                TransportError::ReadTimeout
+            ));
+        }
+        assert!(matches!(
+            TcpTransport::map_tcp_error(io::ErrorKind::ConnectionReset.into()),
+            TransportError::IoError(_)
+        ));
+    }
+
+    /// The threaded worker stops its receive thread by shutting down the write half:
+    /// a read blocked on the read half must return at once.
+    #[cfg(not(feature = "async"))]
+    #[test]
+    fn shutdown_wakes_a_blocked_read() {
+        let (addr, server) = serve(vec![], Duration::ZERO, Duration::from_secs(5));
+        let mut transport = Box::new(TcpTransport::new(Duration::from_secs(5)));
+        transport.connect("localhost", addr).unwrap();
+        let (mut rtransport, mut wtransport) = transport.split().unwrap();
+
+        let reader = std::thread::spawn(move || rtransport.receive());
+        std::thread::sleep(Duration::from_millis(100));
+        let start = std::time::Instant::now();
+        wtransport.shutdown().unwrap();
+        let result = reader.join().unwrap();
+
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(
+            matches!(result, Err(TransportError::NotConnected)),
+            "{result:?}"
+        );
+        drop(server);
     }
 }

@@ -167,6 +167,24 @@ where
         Ok(())
     }
 
+    /// Called by the backend when its receive loop exits, for any reason.
+    ///
+    /// No response can arrive after this point, so the worker is marked as stopped and every
+    /// waiting receiver is failed with [`Error::ConnectionStopped`]. Both happen under the state
+    /// lock, so a [`receive_next`][Worker::receive_next] call either sees the stopped flag or is
+    /// woken here, and never waits for its full timeout on a dead connection.
+    pub(crate) async fn receive_loop_finished(&self) {
+        match self.state.lock().await {
+            Ok(mut state) => {
+                self.stopped.store(true, Ordering::SeqCst);
+                for (_, tx) in state.awaiting.drain() {
+                    let _ = T::send_notify(tx, Err(Error::ConnectionStopped));
+                }
+            }
+            Err(_) => self.stopped.store(true, Ordering::SeqCst),
+        }
+    }
+
     /// This function is used to set the notify channel for the worker.
     pub fn start_notify_channel(
         self: &Arc<Self>,
@@ -252,6 +270,9 @@ where
 
     async fn send(&self, msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
         log::trace!("ParallelWorker::send({msg:?}) called");
+        if self.stopped() {
+            return Err(Error::ConnectionStopped);
+        }
         let return_raw_data = msg.return_raw_data;
 
         let id = msg.message.header.message_id;
@@ -278,19 +299,17 @@ where
     async fn receive_next(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
         let wait_for_receive = {
             let mut state = self.state.lock().await?;
-            if self.stopped() {
-                log::trace!("Connection is closed, avoid receiving.");
-                return Err(Error::ConnectionStopped);
-            }
-            if state.pending.contains_key(&options.msg_id) {
+            // A response that arrived before the connection stopped is still returned.
+            if let Some(data) = state.pending.remove(&options.msg_id) {
                 log::trace!(
                     "Message with ID {} is already received, remove from pending.",
                     options.msg_id
                 );
-                let data = state.pending.remove(&options.msg_id).ok_or_else(|| {
-                    Error::InvalidState("Message ID not found in pending messages.".to_string())
-                })?;
                 return data;
+            }
+            if self.stopped() {
+                log::trace!("Connection is closed, avoid receiving.");
+                return Err(Error::ConnectionStopped);
             }
 
             log::trace!(
@@ -334,7 +353,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[cfg(feature = "async")]
     use super::super::async_backend::AsyncBackend as Backend;
     use super::super::backend_trait::MultiWorkerBackend;
@@ -344,16 +363,18 @@ mod tests {
     use crate::{
         Error,
         connection::{transformer::Transformer, worker::Worker},
-        msg_handler::OutgoingMessage,
-        sync_helpers::Mutex,
+        msg_handler::{OutgoingMessage, ReceiveOptions},
+        sync_helpers::{Mutex, mpsc},
     };
     use std::sync::atomic::{AtomicBool, AtomicU64};
 
-    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
-    async fn closed_send_channel_is_a_typed_disconnect() {
-        let (sender, receiver) = Backend::make_send_channel_pair();
-        drop(receiver);
-        let worker = ParallelWorker::<Backend> {
+    /// Builds a worker with no backend, for unit tests of the worker and its backends.
+    pub(crate) fn worker_for_test<T>(sender: mpsc::Sender<T::SendMessage>) -> ParallelWorker<T>
+    where
+        T: MultiWorkerBackend + std::fmt::Debug,
+        T::AwaitingNotifier: std::fmt::Debug,
+    {
+        ParallelWorker {
             state: Mutex::new(WorkerAwaitState::new()),
             backend_impl: Default::default(),
             transformer: Transformer::default(),
@@ -361,10 +382,43 @@ mod tests {
             sender,
             stopped: AtomicBool::new(false),
             timeout: AtomicU64::new(0),
-        };
+        }
+    }
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn closed_send_channel_is_a_typed_disconnect() {
+        let (sender, receiver) = Backend::make_send_channel_pair();
+        drop(receiver);
+        let worker = worker_for_test::<Backend>(sender);
         let result = worker
             .send(OutgoingMessage::new(smb_msg::EchoRequest::default().into()))
             .await;
         assert!(matches!(result, Err(Error::ConnectionStopped)));
+    }
+
+    /// A response buffered before the receive loop ended is still returned; only waits
+    /// with nothing buffered fail with `ConnectionStopped`.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn buffered_response_is_returned_after_stop() {
+        let (sender, _receiver) = Backend::make_send_channel_pair();
+        let worker = worker_for_test::<Backend>(sender);
+        // Any buffered result will do; an error is the easiest to build.
+        worker
+            .state
+            .lock()
+            .await
+            .unwrap()
+            .pending
+            .insert(1, Err(Error::InvalidState("buffered".to_string())));
+        worker.receive_loop_finished().await;
+
+        let options = |msg_id| ReceiveOptions {
+            msg_id,
+            ..Default::default()
+        };
+        let buffered = worker.receive_next(&options(1)).await;
+        assert!(matches!(buffered, Err(Error::InvalidState(ref m)) if m == "buffered"));
+        let missing = worker.receive_next(&options(2)).await;
+        assert!(matches!(missing, Err(Error::ConnectionStopped)));
     }
 }

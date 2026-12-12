@@ -1,0 +1,670 @@
+# Connection worker and transport subsystem
+
+This document describes how `smb-rs` moves SMB2 messages between the
+connection layer and the network: the `Worker` implementations, the
+send/receive loops, how responses are routed back to the requests that wait
+for them, the transport traits, framing, timeouts, shutdown, and error kinds.
+
+Line references (`path:line`) were taken at commit `87c5e68`, before the
+fixes for #207/#208. Those fixes moved some lines, so search for the function
+name when a line no longer matches. Sections 6, 7, 9, 11 and 12 describe the
+behaviour after the fixes.
+
+See also: [overview.md](overview.md) and the older design note in
+`crates/smb/src/connection/README.md`.
+
+## 1. Build modes
+
+The `smb` crate needs exactly one of three threading-model features. The
+check is a pair of `compile_error!`s at `crates/smb/src/lib.rs:4-19`.
+
+| Feature | Defined at | What it turns on | Worker | Backend |
+| --- | --- | --- | --- | --- |
+| `async` (default) | `crates/smb/Cargo.toml` `[features]` | tokio, tokio-util, futures; `smb-transport/async` | `ParallelWorker<AsyncBackend>` | tokio tasks |
+| `multi_threaded` | same | `__is_sync` | `ParallelWorker<ThreadingBackend>` | two `std::thread`s |
+| `single_threaded` | same | `__is_sync` | `SingleWorker` | none (calls the transport inline) |
+
+`__is_sync` turns on `maybe-async/is_sync`, `smb-rpc/is_sync`,
+`reqwest?/blocking`, and `smb-transport/is_sync`.
+
+### How code is selected
+
+- **`maybe_async`**. Most of the code is written as `async fn` and annotated
+  with `#[maybe_async]` or `#[maybe_async(AFIT)]`. With `maybe-async/is_sync`
+  on, the macro removes `async` and `.await`, so the same source compiles to
+  blocking code. Tests use
+  `#[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]`
+  (for example `crates/smb/src/connection/worker/parallel/base.rs:352`).
+- **`cfg` on the feature**. Where the two worlds differ structurally:
+  - Worker choice: `crates/smb/src/connection/worker.rs:4-12`
+    (`single_threaded` gives `SingleWorker as WorkerImpl`, otherwise
+    `ParallelWorker as WorkerImpl`).
+  - Backend choice: `crates/smb/src/connection/worker/parallel.rs:12-22`
+    (`multi_threaded` gives `ThreadingBackend`, `async` gives `AsyncBackend`;
+    `pub type ParallelWorker = base::ParallelWorker<Backend>`).
+  - Sync primitives: `crates/smb/src/sync_helpers.rs`. Without `async` you get
+    `std::sync::{Mutex, RwLock, OnceLock as OnceCell}` plus a hand-written
+    `Semaphore`. `multi_threaded` adds `std::sync::mpsc` and
+    `std::thread::JoinHandle`. With `async` you get tokio's `mpsc`,
+    `OnceCell`, `Semaphore`, `JoinHandle`, `CancellationToken`, and thin
+    `Mutex`/`RwLock` wrappers that return `LockResult`, so `.lock().await?`
+    compiles the same way in both modes.
+- **The transport crate has two modes only**: `async` (default) and
+  `is_sync`. Trait method signatures are duplicated under
+  `#[cfg(feature = "async")]` (returning `BoxFuture`) and
+  `#[cfg(not(feature = "async"))]`. `quic` and `rdma` refuse to compile
+  together with `is_sync` (`crates/smb-transport/src/lib.rs:61-71`).
+
+Notes:
+
+- `single_threaded` has no `mpsc`/`JoinHandle` in `sync_helpers`, and the
+  notification job (`start_notify`/`stop_notify`) is compiled out
+  (`crates/smb/src/connection.rs:500-505`, `:757-765`).
+- `smb-cli` has its own `async` / `single_threaded` / `multi_threaded`
+  features (`smb-cli/Cargo.toml`). Its sync features only enable
+  `maybe-async/is_sync` and do not forward a threading feature to `smb`, which
+  is pulled in with `default-features = false` from the workspace.
+
+## 2. Layering
+
+```text
+Client / Tree / Session / Resource  (MessageHandler chain, crates/smb/src/msg_handler.rs)
+        |  sendo()/recvo()
+ConnectionMessageHandler            (crates/smb/src/connection.rs:548)
+        |  credits + message ids; then worker.send()/worker.receive()
+Worker trait                        (crates/smb/src/connection/worker/worker_trait.rs:24)
+   |-- SingleWorker                 (single_worker.rs)
+   `-- ParallelWorker<B>            (parallel/base.rs:25)
+          |-- B = ThreadingBackend  (parallel/threading_backend.rs)
+          `-- B = AsyncBackend      (parallel/async_backend.rs)
+        |  Transformer: sign/verify, encrypt/decrypt, compress (connection/transformer.rs)
+SmbTransport / SmbTransportRead / SmbTransportWrite  (crates/smb-transport/src/traits.rs)
+   |-- TcpTransport      (tcp/transport.rs)
+   |-- NetBiosTransport  (netbios/transport.rs; wraps TcpTransport)
+   |-- QuicTransport     (quic/transport.rs; async only)
+   `-- RdmaTransport     (rdma/transport.rs; async only)
+```
+
+### Connection setup
+
+1. `Connection::connect` (`crates/smb/src/connection.rs:105`) calls
+   `make_transport(&config.transport, config.timeout())`
+   (`crates/smb-transport/src/lib.rs:39`), then `transport.connect(...)`.
+   `Connection::from_transport` (`connection.rs:160`) skips this step and
+   takes an already connected `Box<dyn SmbTransport>`. This is the public
+   hook for custom transports.
+2. `_negotiate` (`connection.rs:471`) calls `_negotiate_switch_to_smb2`
+   (`connection.rs:188`). That function optionally does the SMB1-to-SMB2
+   multi-protocol negotiate directly on the unsplit transport
+   (`transport.send` / `transport.receive`), then calls
+   `WorkerImpl::start(transport, self.config.timeout())` (`connection.rs:233`).
+   From here on the worker owns the transport.
+3. The worker is stored in `ConnectionMessageHandler.worker`
+   (`OnceCell<Arc<WorkerImpl>>`, `connection.rs:555`). SMB2 negotiate runs
+   through it. Then `negotaite_complete` (sic) configures the `Transformer`,
+   and unless `single_threaded`, the notification job is started
+   (`connection.rs:500-505`).
+
+## 3. The `Worker` trait
+
+`crates/smb/src/connection/worker/worker_trait.rs:24`, `#[maybe_async(AFIT)]`.
+
+| Method | Line | Notes |
+| --- | --- | --- |
+| `start(transport, timeout) -> Arc<Self>` | 26 | Takes ownership of the transport. |
+| `stop()` | 29 | Shuts the worker down. |
+| `send(OutgoingMessage) -> SendMessageResult` | 31 | Transforms the message, then writes it or queues it for the send loop. |
+| `receive_next(&ReceiveOptions)` | 43 | Implementor hook. Returns the next message for `options.msg_id`. |
+| `receive_next_cancellable` | 45-82 | Async: `tokio::select!` against `options.async_cancel` (`CancellationToken`). Sync: checks an `AtomicBool` once before calling `receive_next`. |
+| `receive(&ReceiveOptions)` | 86-175 | Provided method. Handles STATUS_PENDING (below). |
+| `transformer()` | 178 | |
+| `negotaite_complete`, `session_started`, `session_ended` | 180-193 | Forward to the `Transformer`. |
+
+### STATUS_PENDING / async responses (`Worker::receive`, `worker_trait.rs:86-175`)
+
+1. Rejects `msg_id == u64::MAX` (`:87`).
+2. Calls `receive_next` once. If the header does not have the
+   `async_command` flag, it returns that message (`:96`).
+3. If the flag is set but `options.allow_async` is false, it returns
+   `InvalidArgument` (`:101`).
+4. If the status is not `Pending`, it returns the message as the final
+   response (`:108`).
+5. Otherwise it reads `async_id` (and **panics** if the async flag is set but
+   `async_id` is `None`, `:120`). If `async_id` is 0, it returns the message.
+   It records `msg_id -> async_id` in `options.async_msg_ids` so the request
+   can be cancelled with SMB2 CANCEL (`:127-129`).
+6. It loops on `receive_next_cancellable` with the **same `msg_id`**
+   (`:139-174`). Each interim response must carry the same `async_id`. Credits
+   granted on interim responses are added to the final response's
+   `credit_request` (`:137`, `:160-167`), so `process_sequence_incoming` can
+   account for them (MS-SMB2 3.3.4.2).
+
+Each `receive_next` call in this loop is a new wait with a fresh timeout. In
+parallel mode, each call registers a new waiter for the same `msg_id`.
+
+### The caller side (`ConnectionMessageHandler`)
+
+- `sendo` (`connection.rs:769`) sets the priority mask, then calls
+  `process_sequence_outgoing` (`:610`). That function acquires credits from
+  the `curr_credits` semaphore (which blocks until credits are available) and
+  assigns `message_id` from `curr_msg_id`. Then it calls `worker.send(msg)`.
+  CANCEL requests skip the sequencing step.
+- `recvo` (`connection.rs:796`) calls `worker.receive(&options)`, checks the
+  command and the server-to-redir flag, returns credits through
+  `process_sequence_incoming` (`:668`), and checks the status.
+- Without large MTU, the connection has exactly 1 credit, so requests are
+  serialized. With large MTU, many requests can be in flight at once, and
+  responses can arrive out of order. That is why the parallel worker needs
+  routing by message id.
+
+## 4. `SingleWorker` (`single_threaded`)
+
+`crates/smb/src/connection/worker/single_worker.rs`
+
+- State: `transport: Mutex<OnceLock<Box<dyn SmbTransport>>>`, `transformer`,
+  `timeout` (`:16-23`).
+- `start` (`:26-33`): `transport.set_read_timeout(timeout)`, so the connection
+  timeout **is** the socket read timeout. It does not split the transport and
+  starts no threads.
+- `send` (`:43-61`): transforms, locks the transport, and calls
+  `transport.send()` inline.
+- `receive_next` (`:63-100`): locks the transport and calls
+  `transport.receive()` inline. A read timeout
+  (`TransportError::ReadTimeout`) is mapped to `Error::OperationTimeout(ReceiveNextMessage, timeout)`.
+  Any other IO error becomes `Error::IoError`. The received `message_id` **must equal**
+  `options.msg_id`, otherwise it returns
+  `Error::UnexpectedMessageId(got, expected)` (`:93-98`). There is no
+  pending/awaiting map, so out-of-order responses are an error.
+- `options.timeout.is_some()` hits `unimplemented!()` (`:68-71`).
+  `Directory::watch_timeout` (`crates/smb/src/resource/directory.rs:242`) is
+  not cfg-gated and sets a per-receive timeout, so it panics in this mode.
+- `stop` (`:35-41`): `take()`s the transport, which drops it and closes the
+  socket. A second stop returns `ConnectionStopped`. Later `send` or
+  `receive_next` calls also return `ConnectionStopped`.
+- Server notifications (msg id `u64::MAX`) are not routed in this mode.
+  `receive_next` returns them as `UnexpectedMessageId`.
+
+## 5. `ParallelWorker<B>` (`async` and `multi_threaded`)
+
+`crates/smb/src/connection/worker/parallel/base.rs`
+
+### State (`base.rs:25-67`)
+
+| Field | Purpose |
+| --- | --- |
+| `state: Mutex<WorkerAwaitState<B>>` | `awaiting: HashMap<u64, B::AwaitingNotifier>`: callers blocked on a message id. `pending: HashMap<u64, Result<IncomingMessage>>`: responses that arrived before anyone waited for them. |
+| `backend_impl: Mutex<Option<Arc<B>>>` | The running backend. `stop()` takes it. |
+| `transformer` | Signing, encryption, and compression. |
+| `notify_messages_channel: OnceCell<mpsc::Sender<IncomingMessage>>` | Destination for msg id `u64::MAX` (oplock break and server-to-client notifications). |
+| `sender: mpsc::Sender<B::SendMessage>` | User threads push serialized messages here. The send loop drains it. |
+| `stopped: AtomicBool` | Set only by `ParallelWorker::stop()` (`:238`). Checked in `receive_next` (`:281`) and `outgoing_data_callback` (`:191`). |
+| `timeout: AtomicU64` (ms) | Connection timeout, used as the default per-receive wait. |
+
+There is an `Arc` cycle: `ParallelWorker.backend_impl -> Arc<Backend>`, and
+`ThreadingBackend.worker -> Arc<ParallelWorker>`
+(`threading_backend.rs:13`). The loop threads and tasks also hold clones. The
+cycle is broken only when `ParallelWorker::stop()` `take()`s `backend_impl`.
+Because the backend keeps the worker, and with it `sender`, alive, the send
+channel's receiver never sees "all senders dropped" while the backend runs.
+
+### Backend abstraction (`backend_trait.rs:12-43`, `MultiWorkerBackend`)
+
+| Item | `AsyncBackend` | `ThreadingBackend` |
+| --- | --- | --- |
+| `SendMessage` | `IoVec` | `Option<IoVec>` (`None` is the wake-up/stop sentinel) |
+| send channel (`make_send_channel_pair`) | `tokio::sync::mpsc::channel(100)` (bounded, `async_backend.rs:218`) | `std::sync::mpsc::channel()` (unbounded, `threading_backend.rs:205`) |
+| `AwaitingNotifier` / `AwaitingWaiter` | `tokio::sync::oneshot` | `std::sync::mpsc::{Sender, Receiver}` |
+| `wait_on_waiter(rx, timeout)` | `async_backend.rs:187-203` | `threading_backend.rs:176-190` |
+| `send_notify(tx, msg)` | `async_backend.rs:205-212` | `threading_backend.rs:192-199` |
+| loops | tokio tasks | `std::thread::spawn` |
+| loop cancellation | `CancellationToken` + `select!` | `AtomicBool stopped`, plus `SmbTransportWrite::shutdown()` to wake the blocked read |
+
+### Sending
+
+1. `ParallelWorker::send` (`base.rs:253-276`) runs
+   `transformer.transform_outgoing(msg)` (signing, compression, and
+   encryption, in the caller's thread or task), then
+   `B::wrap_msg_to_send(iovec)`, then `self.sender.send(...)`. A closed
+   channel is mapped to **`Error::ConnectionStopped`** (`:270-273`). The test
+   `closed_send_channel_is_a_typed_disconnect` (`base.rs:352-369`) covers this.
+2. The backend's send loop receives from the channel and calls
+   `ParallelWorker::outgoing_data_callback(Option<IoVec>, wtransport)`
+   (`base.rs:183-203`):
+   - `Some(m)`: `wtransport.send(&m)` (writes the framing header and the
+     iovec, see section 7).
+   - `None`: returns `Err(ConnectionStopped)` if `self.stopped()` is true,
+     otherwise `Err(MessageProcessingError("Empty message ..."))`. The
+     threading send loop exits on `ConnectionStopped` and logs and continues
+     on other errors. So the `None` sentinel stops the send thread only
+     **after** `ParallelWorker.stopped` has been set.
+
+`send()` returns once the message is **queued**, not once it is written.
+Write errors on the send loop are only logged, except `NotConnected` (see
+below). A request whose write failed is never answered, so its waiter waits
+for the full timeout.
+
+### Receiving and routing
+
+The receive loop calls `rtransport.receive()` and passes the result to
+`ParallelWorker::incoming_data_callback` (`base.rs:96-168`):
+
+1. `message?`: a transport error is returned as `Error::TransportError(_)`,
+   and the loop decides what to do with it.
+2. `transformer.transform_incoming` decrypts, decompresses, and verifies the
+   signature (`transformer.rs:264`). On `TranformFailed` (sic) with
+   `msg_id: Some(id)` (a signature verification failure), the error is routed
+   to that id's waiter. Without a msg id, the error goes back to the loop,
+   which logs it.
+3. `msg_id == u64::MAX` (`:124`): only `OplockBreakNotify` or
+   `ServerToClientNotification` are accepted. They are forwarded to
+   `notify_messages_channel` if one is set, otherwise a warning is logged.
+4. Otherwise, under the state lock: if `awaiting` has a waiter for `msg_id`,
+   it is removed and signalled with `B::send_notify(tx, msg)`. If not, the
+   message goes into `pending` (`:155-166`).
+
+`ParallelWorker::receive_next` (`base.rs:278-314`):
+
+1. Under the state lock: if `self.stopped()`, it returns `ConnectionStopped`.
+   If `pending` has the id, it removes and returns that entry. Otherwise it
+   creates a notifier/waiter pair and inserts the notifier into `awaiting`.
+2. Outside the lock: `B::wait_on_waiter(rx, timeout)`, where `timeout` is
+   `options.timeout` or, if unset, the connection timeout (`:306-308`).
+   - `Duration::ZERO` means wait forever (`threading_backend.rs:180`,
+     `async_backend.rs:191`).
+   - On timeout it returns `Error::OperationTimeout(ReceiveNextMessage, t)`.
+   - If the notifier is dropped, it returns `Error::ConnectionStopped`. The
+     tests `closed_response_channel_is_a_typed_disconnect` and
+     `response_timeout_is_distinct_from_disconnect` in both backends check
+     this.
+   - On timeout, the stale entry **stays in `awaiting`**. A late response is
+     then sent to a dropped receiver, so `send_notify` fails with
+     `MessageProcessingError`, which the receive loop logs.
+
+When a receive loop exits, for any reason, the backend calls
+`ParallelWorker::receive_loop_finished()` (`base.rs`). Under the `state`
+lock, it sets `ParallelWorker.stopped` and sends `Err(ConnectionStopped)` to
+every registered waiter. Because `receive_next` checks `stopped` under the
+same lock, a racing call either sees the flag or is drained, and later
+`send()` calls fail at once with `ConnectionStopped`. See section 9.
+
+### Notifications
+
+`ConnectionMessageHandler::start_notify` installs the sender:
+`connection.rs:702` (async, a tokio task plus a bounded channel of 10) and
+`connection.rs:732` (multi_threaded, a thread polling `recv_timeout(100ms)`
+on an unbounded std channel, which stops when the `stop_notifications` flag
+is set or the channel disconnects). The notification path does not use
+`awaiting` or `pending`.
+
+## 6. Backends in detail
+
+### `ThreadingBackend` (`multi_threaded`): `parallel/threading_backend.rs`
+
+- `start`: `transport.split()`, then spawns two threads: `loop_receive` and
+  `loop_send`. No read timeout is set on the socket: the receive thread
+  blocks in `receive()` until a message arrives or the connection closes,
+  like the async backend's receive task.
+- `loop_receive`:
+
+  ```rust
+  while !self.is_cancelled() {
+      let next = rtransport.receive(); // blocks; no read timeout
+      match self.worker.incoming_data_callback(next) {
+          Ok(_) => {}
+          Err(Error::TransportError(TransportError::NotConnected)) if self.is_cancelled() => break, // our own shutdown
+          Err(Error::TransportError(TransportError::NotConnected)) => { self.stopped = true; break; }
+          Err(Error::ConnectionStopped) => break,
+          Err(e) => log::error!(...),          // includes all other IO errors
+      }
+  }
+  self.worker.receive_loop_finished(); // stopped = true, fail waiters
+  ```
+
+- `loop_send`: `send_channel.recv()` (blocking), then `loop_send_next`, then
+  `outgoing_data_callback`. It breaks on `NotConnected` (and sets the
+  backend's own `stopped`) or on `ConnectionStopped`. Other errors are logged
+  and the loop continues. **When it exits, for any reason, it calls
+  `wtransport.shutdown()`**. Both halves share one OS socket, so this wakes
+  the receive thread's blocked read, which returns `NotConnected`. This is
+  the threaded counterpart of the async backend's `CancellationToken`. When
+  the loop breaks, the `mpsc::Receiver` is dropped, and every later
+  `sender.send` returns `Err`.
+- `stop`: sets `self.stopped`, `take()`s the join handles
+  (`ConnectionStopped` if they are already gone), and then sends `None` to
+  wake the send thread. If the send loop already exited (the connection
+  died), the channel is closed, and the failed send is logged at debug level:
+  the send loop already shut the connection down on its way out. It then
+  joins both threads.
+- The backend has its **own** `stopped: AtomicBool`, separate from
+  `ParallelWorker.stopped`. The receive loop's exit sets
+  `ParallelWorker.stopped` through `receive_loop_finished()`.
+
+### `AsyncBackend` (`async`): `parallel/async_backend.rs`
+
+- `start` (`:137-164`): `transport.split()`, then spawns `loop_receive` and
+  `loop_send` with `tokio::spawn`. There is no read timeout: the async
+  transport has no `set_read_timeout`.
+- `handle_next_recv` (`:93-107`):
+  `select! { rtransport.receive() => incoming_data_callback, token.cancelled() => Err(ConnectionStopped) }`.
+  A receive future is dropped mid-message only on cancellation, which is
+  shutdown, so the framing desync in section 9.1 does not occur here.
+- `loop_receive` (`:21-55`): on `NotConnected` it calls `token.cancel()`,
+  which also stops the send loop, and breaks. On `ConnectionStopped` it
+  breaks. Otherwise it logs. Then it calls `receive_loop_finished()`.
+- `loop_send` (`:57-86`): `select!` on `send_channel.recv()` or
+  cancellation. After the loop it calls `send_channel.close()`, so later
+  `ParallelWorker::send` calls fail fast with `ConnectionStopped`.
+- `stop` (`:166-178`): `token.cancel()`, takes the handles (or returns
+  `ConnectionStopped`), and awaits both. It does not use a sentinel message
+  and has no `unwrap`.
+
+## 7. Transport layer: `crates/smb-transport`
+
+### Traits (`src/traits.rs`)
+
+- `SmbTransport: Send + SmbTransportRead + SmbTransportWrite` (`:11-30`):
+  `connect`, `default_port`, `split(self: Box<Self>) -> (Box<dyn SmbTransportRead>, Box<dyn SmbTransportWrite>)`,
+  and `remote_address`.
+- `SmbTransportWrite` (`:32-74`): the required method is `send_raw(&[u8])`.
+  The provided `send(&IoVec)` writes a 4-byte `SmbTcpMessageHeader`
+  (`stream_protocol_length = data.total_size()`), then each iovec buffer
+  (async `:39-56`, sync `:59-73`).
+- `SmbTransportRead` (`:87-140`): the required method is
+  `receive_exact(&mut [u8])`. The provided `receive()` reads the 4-byte
+  header with `receive_exact`, allocates `stream_protocol_length` bytes, and
+  `receive_exact`s the body (async `:94-114`, sync `:117-134`). The sync-only
+  required method is `set_read_timeout(Duration)` (`:138-139`).
+- `SmbTransportReadExt` / `SmbTransportWriteExt` (`:76-85`, `:142-177`)
+  provide `receive` on `dyn` objects.
+
+### Framing (`src/tcp/msg.rs:5-17`)
+
+`SmbTcpMessageHeader` is big-endian: a magic `0x00` byte followed by a 24-bit
+length. `SIZE = 4`. There is no resynchronization marker. If the reader loses
+its place in the stream, the next 4 bytes it reads are interpreted as a
+length, and all later messages are misparsed.
+
+### `TcpTransport` (`src/tcp/transport.rs`)
+
+- Async: `tokio::net::TcpStream` split into `OwnedReadHalf` /
+  `OwnedWriteHalf`. Sync: `std::net::TcpStream`, which `split_socket`
+  (`:103-108`) duplicates with `try_clone().unwrap()`, so both halves share
+  one OS socket.
+- `connect_timeout` (`:56-73` sync, `:79-92` async) uses the connection
+  timeout. `Duration::ZERO` means no timeout. A connect timeout becomes
+  `TransportError::Timeout`.
+- Async `receive_exact` is `reader.read_exact(buf)` with errors mapped by
+  `map_tcp_error`. There is no read timeout in async mode.
+- Sync `receive_exact` is `read_exact` too. Sync `receive()` is the trait's
+  default (header, then body). It is only safe to stop a sync read on a
+  timeout between messages: a timeout in the middle of `read_exact` loses the
+  bytes read so far. That is why `multi_threaded` sets no read timeout (see
+  section 11.1).
+- `map_tcp_error`: only `ConnectionAborted` and `UnexpectedEof` become
+  `TransportError::NotConnected`. A socket read timeout (`WouldBlock` on
+  Unix, `TimedOut` on Windows) becomes the explicit
+  `TransportError::ReadTimeout`, so callers never inspect `IoError` kinds.
+  Everything else, including `ConnectionReset` and `BrokenPipe`, stays
+  `TransportError::IoError(e)`.
+- `shutdown` (sync): `TcpStream::shutdown(Shutdown::Both)` on the write half.
+  Because of `try_clone`, it also ends a read blocked on the read half. A
+  socket the peer already closed is not an error.
+- `set_read_timeout` (sync, `:238-244`) calls
+  `reader.set_read_timeout(Some(timeout))` on the read half. Because of
+  `try_clone`, this is the same socket as the write half.
+- `split` (`:188-201`) moves `reader` and `writer` into two new
+  `TcpTransport`s.
+
+### `NetBiosTransport` (`src/netbios/transport.rs`, feature `netbios-transport`, default on)
+
+It wraps a `TcpTransport`. `connect` does the NBSS session request and
+response, then all I/O is delegated to the TCP transport. NBSS session
+message framing is wire-compatible with the SMB TCP header. `split`
+returns the inner TCP halves (`:109-115`). Default port is 139.
+
+### `QuicTransport` (`src/quic/`, feature `quic`, async only)
+
+`receive_exact` is `recv_stream.read_exact` (`quic/transport.rs:168-172`).
+Errors surface as `TransportError::QuicError(QuicError::...)`, **not**
+`TransportError::NotConnected`, so the worker loops treat a dead QUIC stream
+as a generic error: they log it and keep looping. The sync `receive_exact` is
+`unimplemented!` (`:256-259`).
+
+### `RdmaTransport` (`src/rdma/`, feature `rdma`, async only)
+
+It overrides `receive()` and `send()` directly
+(`rdma/transport.rs:612-633`). `receive_exact` and `send_raw` are
+`unimplemented!`. The `async-rdma` dependency is commented out in
+`crates/smb-transport/Cargo.toml`. Errors surface as
+`TransportError::RdmaError(_)`.
+
+## 8. Timeouts
+
+| Timeout | Source | Where it applies |
+| --- | --- | --- |
+| Connection timeout | `ConnectionConfig.timeout`, default `DEFAULT_TIMEOUT = 10 s` (`crates/smb/src/connection/config.rs:107-111`, `:181`, `:223-225`). `0` means wait forever. | (1) TCP/QUIC connect (`make_transport(..., timeout)`). (2) Worker default per-receive wait: `ParallelWorker.timeout` (`base.rs:225`, used at `:306-308`). (3) `single_threaded`: the socket read timeout (`single_worker.rs:27`). |
+| Per-receive timeout | `ReceiveOptions.timeout` (`crates/smb/src/msg_handler.rs:224-226`) | Overrides (2) in parallel mode. `unimplemented!` in `SingleWorker`. `Directory::watch*` sets it, sometimes to `Duration::MAX`. |
+
+Note: `std::net::TcpStream::set_read_timeout(Some(Duration::ZERO))` returns an
+`InvalidInput` error (documented `std` behavior). `SingleWorker::start` passes
+the connection timeout straight through, so a `0` ("forever") timeout looks
+incompatible with `single_threaded` on TCP. This has not been tested.
+
+## 9. Shutdown, stop, and Drop
+
+Entry points:
+
+- `Connection::close()` (`connection.rs:178-183`) calls `worker.stop()`.
+- `Drop for ConnectionMessageHandler`:
+  - sync (`connection.rs:852-861`): `stop_notify()` (not in
+    `single_threaded`), then `worker.stop().ok()` **inline in `drop`**.
+  - async (`connection.rs:864-878`): `stop_notify()`, then
+    `tokio::task::spawn(async move { worker.stop().await.ok() })`. That call
+    requires a running tokio runtime at drop time.
+- `ParallelWorker::stop` (`base.rs:237-251`): sets `ParallelWorker.stopped`,
+  `take()`s the backend (a second call returns
+  `InvalidState("No backend present for worker.")`), then calls
+  `backend.stop()`.
+
+Order of events for `ThreadingBackend` on a user-initiated stop:
+
+1. `ParallelWorker.stopped = true`.
+2. `ThreadingBackend.stopped = true`. The handles are taken.
+3. `sender.send(None)`. The send thread receives `None`, and
+   `outgoing_data_callback` sees `stopped()` and returns `ConnectionStopped`,
+   so the loop exits and calls `wtransport.shutdown()`.
+4. The receive thread's blocked read returns `NotConnected`. It sees
+   `is_cancelled()`, exits, and calls `receive_loop_finished()`.
+5. Both threads are joined.
+
+Stop caused by the connection dying (no user stop):
+
+- **multi_threaded**: on `NotConnected`, the receive loop sets
+  `ThreadingBackend.stopped`, exits, and calls `receive_loop_finished()`,
+  which sets `ParallelWorker.stopped` and fails all waiters. Later `send()`
+  and `receive_next()` calls return `ConnectionStopped` at once. The send
+  thread keeps blocking on `send_channel.recv()` until `stop()`. If the
+  **send** loop hits `NotConnected` instead, it sets
+  `ThreadingBackend.stopped`, shuts the connection down (which ends the
+  receive loop), and drops the channel receiver. A later `stop()` logs the
+  closed channel at debug level.
+- **single_threaded**: `SingleWorker` maps `NotConnected` from `send` or
+  `receive` to `ConnectionStopped` and drops the transport, so later calls
+  fail at once with `ConnectionStopped`.
+- **async**: `NotConnected` in either loop cancels the shared token, so both
+  loops exit. The receive loop calls `receive_loop_finished()`. The send loop
+  closes the channel.
+
+## 10. Error kinds
+
+`crates/smb/src/error.rs`:
+
+| Error | Meaning / producer |
+| --- | --- |
+| `Error::ConnectionStopped` (`:25-29`) | The connection is gone: stopped by the user, or closed by the peer. **Every worker reports a dead connection to callers this way.** Produced by `receive_next` when `stopped` is set, by `send()` when stopped or on a closed channel, by dropped waiters, by the loop-exit drain, by `SingleWorker` after `stop` or on `NotConnected`, and by a backend `stop()` called twice. |
+| `TransportError::NotConnected` | Transport-level disconnect (TCP `ConnectionAborted`/`UnexpectedEof`, or using a half that is `None`). It lives in `smb-transport`, which cannot use `smb::Error`. The workers consume it (it is the only transport error that makes their loops exit) and report `ConnectionStopped` instead. |
+| `TransportError::ReadTimeout` | A socket read timeout (sync only). `SingleWorker` maps it to `OperationTimeout`. |
+| `Error::TransportError(TransportError::IoError(e))` | Any other socket error. |
+| `Error::TransportError(TransportError::Timeout(d))` | Connect timeout. |
+| `Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, d)` (`:85`) | A response wait timed out (`wait_on_waiter`, or `ReadTimeout` in `SingleWorker`). |
+| `Error::JoinError` (`:89-95`) | tokio `JoinError` (async) or `String` (sync) from joining loop tasks or threads. |
+| `Error::UnexpectedMessageId(got, exp)` | `SingleWorker` received a response other than the one it expected. |
+| `Error::MessageProcessingError(_)` | Includes "Failed to send message to awaiting task" (waiter already gone) and "Empty message cannot be sent". |
+
+`impl From<Error> for std::io::Error` (`error.rs:136`) maps
+`ConnectionStopped` and `NotConnected` to `ErrorKind::NotConnected`, and
+`OperationTimeout` and `Timeout` to `ErrorKind::TimedOut`. This is what
+`Read`/`Write` adapters expose.
+
+## 11. Known pitfalls
+
+### 11.1 Issue #207 (fixed): read timeout tore SMB framing (`multi_threaded`)
+
+- **Cause.** `ThreadingBackend` polled the receive socket with a 100 ms read
+  timeout, only so its receive thread could check the stop flag. The sync
+  `receive()` reads the header and body with two `read_exact` calls. When the
+  timeout fired in the middle of a message, `read_exact` dropped the bytes it
+  had already read. The next `receive()` then parsed a "header" from the
+  middle of the body ("bad magic"), and the waiting request timed out.
+- On Windows the read timeout is `ErrorKind::TimedOut`, not `WouldBlock`.
+  The loop only checked `WouldBlock`, so every idle poll was logged as an
+  error.
+- **Fix.** The poll timeout is gone. The receive thread blocks in `receive()`
+  like the async backend's receive task, and stop wakes it the way the async
+  backend cancels its token: the send loop calls
+  `SmbTransportWrite::shutdown()` on exit, which ends the blocked read
+  (sections 6 and 9). The transport keeps no per-mode state. Socket read
+  timeouts, still used by `single_threaded` as its response deadline, map to
+  the explicit `TransportError::ReadTimeout` on every platform.
+- **Remaining.** `single_threaded` still loses a partly read message if its
+  read timeout (the full connection timeout) fires mid-message. That
+  predates this fix and only happens after a real timeout.
+- **Tests.** `worker::tests::slow_responses_keep_framing` (all three modes;
+  real ECHO responses arriving with 300 ms pauses mid-body and mid-header;
+  fails with the old poll timeout), `worker::tests::stop_on_an_idle_connection_returns_promptly`
+  (all modes), and in `smb-transport`: `pauses_keep_message_framing` (sync
+  and async), `shutdown_wakes_a_blocked_read`, and
+  `read_timeout_kinds_map_to_read_timeout`.
+
+### 11.2 Issue #208 (fixed): `ThreadingBackend::stop` panicked; waiters were not failed fast
+
+- **Panic.** `stop()` called `self.worker.sender.send(None).unwrap()`. After
+  the send loop exited on `NotConnected`, the channel was closed and the
+  `unwrap` panicked. This could happen inside `Drop for
+  ConnectionMessageHandler`. **Fix:** the send result is ignored.
+- **Slow failure.** When a loop exited by itself, it drained only the waiters
+  registered at that moment. `ParallelWorker.stopped` stayed `false`, so a
+  later `receive_next` waited the full timeout, and in `multi_threaded`
+  `send()` still succeeded. **Fix:** `receive_loop_finished()` sets
+  `ParallelWorker.stopped` and drains under the `state` lock, and `send()`
+  checks `stopped` first. `receive_next` still returns a response that was
+  buffered in `pending` before the stop, and fails only waits with nothing
+  buffered.
+- **Tests.** `threading_backend::tests::stop_after_send_loop_exited_does_not_panic`,
+  and `worker::tests::closed_connection_fails_fast_and_stops_cleanly`, which
+  runs in all three modes.
+
+### 11.3 Other observations
+
+- Loop error policy: only `NotConnected` and `ConnectionStopped` end a loop.
+  `ConnectionReset`, `BrokenPipe`, QUIC errors, and RDMA errors are logged
+  and the loop keeps calling `receive()` on a dead transport. With a sync
+  socket that has errored, this can be a hot loop of error logs.
+- A response that times out leaves a stale notifier in `awaiting`
+  (`base.rs:301-309`). When it arrives later, `send_notify` fails and logs
+  "Failed to send message to awaiting task". A response for an id nobody
+  ever waits for stays in `pending` forever.
+- `Worker::receive` panics if the async flag is set without an `async_id`
+  (`worker_trait.rs:120`).
+- `negotaite_complete` `unwrap`s the transformer result
+  (`worker_trait.rs:182`).
+- The `connection/README.md` diagram names methods (`do_send`, `do_receive`)
+  that do not exist. The real names are listed in this document.
+
+## 12. Tests
+
+### Existing unit tests (no server needed)
+
+| Test | Location | Modes |
+| --- | --- | --- |
+| `closed_send_channel_is_a_typed_disconnect`: builds a `ParallelWorker` with `base::tests::worker_for_test` and a dropped channel receiver, and expects `send()` to return `ConnectionStopped` | `parallel/base.rs` | async + multi_threaded (the `Backend` alias is picked by `cfg`) |
+| `buffered_response_is_returned_after_stop` (#208) | `parallel/base.rs` | async + multi_threaded |
+| `stop_after_send_loop_exited_does_not_panic` (#208) | `parallel/threading_backend.rs` | multi_threaded |
+| `stop_after_loops_exited_succeeds` | `parallel/async_backend.rs` | async |
+| `slow_responses_keep_framing` (#207), `stop_on_an_idle_connection_returns_promptly`, `closed_connection_fails_fast_and_stops_cleanly` (#208): a real worker over a loopback socket | `connection/worker.rs` | all three |
+| `pauses_keep_message_framing`, `read_timeout_kinds_map_to_read_timeout`, `shutdown_wakes_a_blocked_read` (sync) | `crates/smb-transport/src/tcp/transport.rs` | transport sync / async |
+| `closed_response_channel_is_a_typed_disconnect`, `response_timeout_is_distinct_from_disconnect` | `parallel/threading_backend.rs:209-228` | multi_threaded |
+| same two tests | `parallel/async_backend.rs:222-241` | async |
+| `io_adapters_preserve_categories_and_typed_causes` | `crates/smb/src/error.rs` tests | all |
+| `SmbTcpMessageHeader` binrw round-trip | `crates/smb-transport/src/tcp/msg.rs:19-30` | transport |
+| QUIC fingerprint handshake against a loopback `quinn` server | `crates/smb-transport/tests/quic_fingerprint.rs` | transport `quic` |
+
+For worker-level unit tests, `base::tests::worker_for_test(sender)` builds a
+worker with no backend. `connection/worker.rs` has `echo_response(msg_id)`,
+which builds a plain SMB2 ECHO response that the transformer accepts. To exercise the real loops,
+connect a `TcpTransport` to a `std::net::TcpListener` on `127.0.0.1:0` and
+start `WorkerImpl` on it, as `connection/worker.rs` does.
+
+### No mock transport exists
+
+The loopback-TCP approach below is the one the current tests use.
+
+No test double implements `SmbTransport`, `SmbTransportRead`, or
+`SmbTransportWrite` (the only impls are TCP, NetBIOS, QUIC, and RDMA).
+Options for writing one:
+
+- **Implement the traits in a test module.** A mock must implement
+  `receive_exact` (scripted chunks, injecting `WouldBlock`/`TimedOut` errors
+  or `NotConnected`), `send_raw`, `split`, `connect`, `default_port`,
+  `remote_address`, and in sync mode `set_read_timeout`. Because `receive()`
+  and `send()` are provided methods built on these, a mock that returns
+  `WouldBlock` in the middle of the body reproduces #207 directly against
+  `SmbTransportRead::receive()`. The signatures differ by mode (`BoxFuture`
+  vs plain), so gate the impl with `#[cfg(feature = "async")]` /
+  `#[cfg(not(feature = "async"))]`, or use `maybe_async`.
+- **Loopback TCP.** `std::net::TcpListener` / `tokio::net::TcpListener` on
+  `127.0.0.1:0`, with `TcpTransport::new(..)` + `connect`. For #207, the
+  server writes the 4-byte header, sleeps more than 100 ms, then writes the
+  body. This tests the real `ThreadingBackend` socket-timeout path.
+- **Driving the worker.** `<WorkerImpl as Worker>::start(Box::new(mock), timeout)`
+  starts the real loops. The receive path needs bytes that
+  `Transformer::transform_incoming` accepts. A plain (unsigned,
+  unencrypted) SMB2 response serialized from `smb-msg` types works before
+  `negotaite_complete`. For #208, have the mock's write half return
+  `NotConnected`, call `send()` to make the send loop exit, then call
+  `stop()` and assert it does not panic. For fast-fail, have the read half
+  return `NotConnected`, then call `receive_next` with a long timeout and
+  assert `ConnectionStopped` comes back quickly.
+- **Full stack.** `Connection::from_transport(Box<dyn SmbTransport>, ...)`
+  (`connection.rs:160`) accepts any transport. This needs a scripted
+  NEGOTIATE exchange.
+
+### Integration tests (need a Samba server)
+
+`crates/smb/tests/*.rs` (for example `closes.rs`, which covers
+client/connection/session/tree close followed by expected errors). Start
+`docker compose up -d tests` (it publishes ports 445/139) and set
+`SMB_RUST_TESTS_SERVER` if you don't use `127.0.0.1`. See
+`crates/smb/tests/README.md`. They use
+`#[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test(flavor = "multi_thread")))]`
+and `#[serial]`.
+
+### Commands
+
+Unit tests only (`--lib`, no server), one mode per run.
+
+```sh
+cargo test -p smb --no-default-features --features async --lib
+cargo test -p smb --no-default-features --features multi_threaded --lib
+cargo test -p smb --no-default-features --features single_threaded --lib
+# narrow to the worker:  ... --lib connection::worker
+# transport crate:
+cargo test -p smb-transport --lib                                                    # async (default)
+cargo test -p smb-transport --no-default-features --features is_sync,netbios-transport --lib
+```
+
+Full CI-equivalent run (needs Samba; see `.github/workflows/build.yml`):
+
+```sh
+cargo test --no-default-features --features "<async|multi_threaded|single_threaded>,sign,encrypt,compress,kerberos,posix" -- --nocapture
+```

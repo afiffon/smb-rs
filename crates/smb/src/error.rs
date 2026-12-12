@@ -22,9 +22,11 @@ pub enum Error {
     #[error("Int parsing Error: {0}")]
     ParsingError(#[from] TryFromIntError),
 
-    /// Indicates connection stopped - due to error or closed by user.
-    /// See [`TransportError::NotConnected`] for transport-level disconnection.
-    /// Usually, this is the actual error returned when trying to use a stopped connection, anyway.
+    /// The connection is gone: stopped by the user, or closed by the server.
+    ///
+    /// Every threading model reports a dead connection this way. The transport-level
+    /// [`TransportError::NotConnected`] is handled by the connection worker and is not
+    /// returned for it.
     #[error("Client connection is stopped")]
     ConnectionStopped,
 
@@ -142,7 +144,8 @@ impl From<Error> for std::io::Error {
             Error::ConnectionStopped | Error::TransportError(TransportError::NotConnected) => {
                 ErrorKind::NotConnected
             }
-            Error::OperationTimeout(..) | Error::TransportError(TransportError::Timeout(_)) => {
+            Error::OperationTimeout(..)
+            | Error::TransportError(TransportError::Timeout(_) | TransportError::ReadTimeout) => {
                 ErrorKind::TimedOut
             }
             Error::TranformFailed(transform) if !transform.outgoing => ErrorKind::InvalidData,
@@ -196,6 +199,10 @@ mod tests {
             ),
             (
                 Error::TransportError(TransportError::Timeout(Duration::from_secs(1))),
+                ErrorKind::TimedOut,
+            ),
+            (
+                Error::TransportError(TransportError::ReadTimeout),
                 ErrorKind::TimedOut,
             ),
             (

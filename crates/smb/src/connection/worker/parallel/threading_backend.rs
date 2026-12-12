@@ -24,19 +24,18 @@ impl ThreadingBackend {
 }
 
 impl ThreadingBackend {
-    const READ_POLL_TIMEOUT: Duration = Duration::from_millis(100);
-
+    /// Receives messages until the connection closes or the backend is stopped.
+    ///
+    /// `receive()` blocks with no read timeout, like the async backend's receive task.
+    /// The send loop wakes it on stop by shutting the connection down (see [`Self::loop_send`]).
     fn loop_receive(&self, mut rtransport: Box<dyn SmbTransportRead>) {
         while !self.is_cancelled() {
             let next = rtransport.receive();
-            // Handle polling fail
-            if let Err(TransportError::IoError(ref e)) = next
-                && e.kind() == std::io::ErrorKind::WouldBlock
-            {
-                continue;
-            }
             match self.worker.incoming_data_callback(next) {
                 Ok(_) => {}
+                Err(Error::TransportError(TransportError::NotConnected)) if self.is_cancelled() => {
+                    break;
+                }
                 Err(Error::TransportError(TransportError::NotConnected)) => {
                     log::error!("Connection closed.");
                     self.stopped
@@ -52,11 +51,7 @@ impl ThreadingBackend {
             }
         }
         log::debug!("Receive loop finished. Cleaning up.");
-        if let Ok(mut state) = self.worker.state.lock() {
-            for (_, tx) in state.awaiting.drain() {
-                let _notify_result = tx.send(Err(Error::ConnectionStopped));
-            }
-        }
+        self.worker.receive_loop_finished();
     }
 
     fn loop_send(
@@ -80,6 +75,10 @@ impl ThreadingBackend {
                     log::error!("Error in worker send loop: {e}");
                 }
             }
+        }
+        // Wake the receive thread, which is blocked reading the same connection.
+        if let Err(e) = wtransport.shutdown() {
+            log::debug!("Failed to shut down the connection: {e}");
         }
         log::debug!("Send loop finished.");
     }
@@ -120,8 +119,6 @@ impl MultiWorkerBackend for ThreadingBackend {
         let (rtransport, wtransport) = transport.split()?;
         let backend_send = backend.clone();
 
-        rtransport.set_read_timeout(Self::READ_POLL_TIMEOUT)?;
-
         let handle1 = std::thread::spawn(move || backend_receive.loop_receive(rtransport));
         let handle2 =
             std::thread::spawn(move || backend_send.loop_send(wtransport, send_channel_recv));
@@ -148,8 +145,11 @@ impl MultiWorkerBackend for ThreadingBackend {
             .take()
             .ok_or(Error::ConnectionStopped)?;
 
-        // wake up the sender to stop the loop.
-        self.worker.sender.send(None).unwrap();
+        // Wake up the sender to stop the loop. If the send loop has already exited
+        // (e.g. the connection was closed), the channel is closed and there is nothing to wake.
+        if self.worker.sender.send(None).is_err() {
+            log::debug!("Send loop already exited; nothing to wake.");
+        }
 
         // Join the threads.
         handles
@@ -218,6 +218,20 @@ mod tests {
             let result = ThreadingBackend::wait_on_waiter(rx, timeout);
             assert!(matches!(result, Err(Error::ConnectionStopped)));
         }
+    }
+
+    /// Regression test for #208: once the send loop has exited (the connection died),
+    /// stopping the backend must not panic on the closed send channel.
+    #[test]
+    fn stop_after_send_loop_exited_does_not_panic() {
+        let (sender, receiver) = ThreadingBackend::make_send_channel_pair();
+        drop(receiver);
+        let backend = ThreadingBackend {
+            worker: Arc::new(super::super::base::tests::worker_for_test(sender)),
+            loop_handles: Mutex::new(Some((std::thread::spawn(|| {}), std::thread::spawn(|| {})))),
+            stopped: AtomicBool::new(false),
+        };
+        assert!(backend.stop().is_ok());
     }
 
     #[test]

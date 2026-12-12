@@ -55,6 +55,14 @@ pub trait SmbTransportWrite: Send {
         .boxed()
     }
 
+    /// Shuts the connection down in both directions, so that a read blocked on the
+    /// other half of a [split][SmbTransport::split] transport returns.
+    ///
+    /// The `multi_threaded` worker uses this to stop its receive thread, as the `async`
+    /// worker cancels its receive task.
+    #[cfg(not(feature = "async"))]
+    fn shutdown(&mut self) -> Result<()>;
+
     #[cfg(not(feature = "async"))]
     fn send(&mut self, data: &IoVec) -> Result<()> {
         // Transport Header
