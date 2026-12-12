@@ -29,4 +29,39 @@ pub enum TransportError {
     RdmaError(#[from] crate::rdma::RdmaError),
 }
 
+impl TransportError {
+    /// Whether this error is a socket read timeout, as set with
+    /// [`SmbTransportRead::set_read_timeout`][crate::SmbTransportRead].
+    ///
+    /// The kind depends on the platform: [`std::io::ErrorKind::WouldBlock`] on Unix,
+    /// [`std::io::ErrorKind::TimedOut`] on Windows.
+    pub fn is_read_timeout(&self) -> bool {
+        matches!(self, Self::IoError(e) if is_read_timeout_kind(e.kind()))
+    }
+}
+
+/// See [`TransportError::is_read_timeout`].
+pub(crate) fn is_read_timeout_kind(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
 pub type Result<T> = std::result::Result<T, TransportError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn read_timeout_kinds() {
+        // Unix reports a socket read timeout as WouldBlock, Windows as TimedOut.
+        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+            assert!(TransportError::from(Error::from(kind)).is_read_timeout());
+        }
+        assert!(!TransportError::from(Error::from(ErrorKind::ConnectionReset)).is_read_timeout());
+        assert!(!TransportError::NotConnected.is_read_timeout());
+    }
+}

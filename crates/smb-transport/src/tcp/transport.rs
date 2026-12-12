@@ -1,9 +1,10 @@
+#[cfg(not(feature = "async"))]
+use crate::SmbTcpMessageHeader;
 use crate::error::*;
 use crate::{SmbTransport, SmbTransportRead, SmbTransportWrite};
 
 #[cfg(feature = "async")]
 use futures_core::future::BoxFuture;
-use maybe_async::*;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -126,15 +127,15 @@ impl TcpTransport {
             log::error!("Got IO error: {e} -- Connection Error, notify NotConnected!");
             return TransportError::NotConnected;
         }
-        if e.kind() == io::ErrorKind::WouldBlock {
-            log::trace!("Got IO error: {e} -- with ErrorKind::WouldBlock.");
+        if is_read_timeout_kind(e.kind()) {
+            log::trace!("Got IO error: {e} -- read timeout.");
         } else {
             log::error!("Got IO error: {e} -- Mapping to IO error.",);
         }
         e.into()
     }
 
-    #[maybe_async]
+    #[cfg(feature = "async")]
     #[inline]
     async fn receive_exact(&mut self, out_buf: &mut [u8]) -> Result<()> {
         let reader = self.reader.as_mut().ok_or(TransportError::NotConnected)?;
@@ -143,6 +144,52 @@ impl TcpTransport {
             .read_exact(out_buf)
             .await
             .map_err(Self::map_tcp_error)?;
+        log::trace!("Read {} bytes OK.", out_buf.len());
+        Ok(())
+    }
+
+    /// Fills `out_buf` from the socket, keeping the bytes already read across read timeouts.
+    ///
+    /// The `multi_threaded` worker polls the socket with a short read timeout. A plain
+    /// `read_exact` drops the bytes it has read when that timeout fires, and the next
+    /// message would then be parsed from the middle of this one.
+    ///
+    /// A read timeout is returned only when `idle` is set and no byte has been read yet,
+    /// so the caller can poll again without losing data. Otherwise this keeps reading
+    /// through timeouts, and gives up with [`TransportError::NotConnected`] once the
+    /// connection timeout passes with no new byte: the stream can no longer be framed.
+    #[cfg(not(feature = "async"))]
+    fn read_full(&mut self, out_buf: &mut [u8], idle: bool) -> Result<()> {
+        let reader = self.reader.as_mut().ok_or(TransportError::NotConnected)?;
+        log::trace!("Reading {} bytes.", out_buf.len());
+        let mut filled = 0;
+        let mut last_progress = std::time::Instant::now();
+        while filled < out_buf.len() {
+            match reader.read(&mut out_buf[filled..]) {
+                Ok(0) => {
+                    return Err(Self::map_tcp_error(io::ErrorKind::UnexpectedEof.into()));
+                }
+                Ok(n) => {
+                    filled += n;
+                    last_progress = std::time::Instant::now();
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if is_read_timeout_kind(e.kind()) => {
+                    if idle && filled == 0 {
+                        return Err(Self::map_tcp_error(e));
+                    }
+                    if self.timeout != Duration::ZERO && last_progress.elapsed() >= self.timeout {
+                        log::error!(
+                            "No data for {:?} in the middle of a message ({filled}/{} bytes read). Closing the connection.",
+                            self.timeout,
+                            out_buf.len()
+                        );
+                        return Err(TransportError::NotConnected);
+                    }
+                }
+                Err(e) => return Err(Self::map_tcp_error(e)),
+            }
+        }
         log::trace!("Read {} bytes OK.", out_buf.len());
         Ok(())
     }
@@ -231,7 +278,22 @@ impl SmbTransportRead for TcpTransport {
     }
     #[cfg(not(feature = "async"))]
     fn receive_exact(&mut self, out_buf: &mut [u8]) -> Result<()> {
-        self.receive_exact(out_buf)
+        self.read_full(out_buf, true)
+    }
+
+    #[cfg(not(feature = "async"))]
+    fn receive(&mut self) -> Result<Vec<u8>> {
+        // A read timeout may end the wait for the header's first byte only:
+        // after that, the rest of the message must be read without losing bytes.
+        let mut header_data = [0; SmbTcpMessageHeader::SIZE];
+        self.read_full(&mut header_data, true)?;
+        let header = SmbTcpMessageHeader::read(&mut io::Cursor::new(header_data))?;
+
+        let mut data = vec![0; header.stream_protocol_length as usize];
+        self.read_full(&mut data, false)?;
+
+        log::trace!("Received SMB message of {} bytes from server.", data.len());
+        Ok(data)
     }
 
     #[cfg(not(feature = "async"))]
@@ -241,5 +303,136 @@ impl SmbTransportRead for TcpTransport {
             .ok_or(TransportError::NotConnected)?
             .set_read_timeout(Some(timeout))
             .map_err(|e| e.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Framing tests against a loopback server that pauses in the middle of messages.
+    use super::*;
+    use crate::SmbTcpMessageHeader;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    /// Prefixes `body` with its transport header.
+    fn frame(body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        SmbTcpMessageHeader {
+            stream_protocol_length: body.len() as u32,
+        }
+        .write(&mut std::io::Cursor::new(&mut out))
+        .unwrap();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Starts a server that writes each chunk, sleeping `pause` before each one,
+    /// then keeps the connection open for `hold_after`.
+    fn serve(
+        chunks: Vec<Vec<u8>>,
+        pause: Duration,
+        hold_after: Duration,
+    ) -> (SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            for chunk in chunks {
+                std::thread::sleep(pause);
+                std::io::Write::write_all(&mut socket, &chunk).unwrap();
+            }
+            std::thread::sleep(hold_after);
+        });
+        (addr, handle)
+    }
+
+    /// Two messages whose bytes arrive with pauses: in the body of the first,
+    /// and in the transport header of the second.
+    fn split_messages() -> (Vec<Vec<u8>>, Vec<u8>, Vec<u8>) {
+        let body1 = (0..200u8).collect::<Vec<_>>();
+        let body2 = b"second message".to_vec();
+        let msg1 = frame(&body1);
+        let msg2 = frame(&body2);
+        let chunks = vec![
+            msg1[..SmbTcpMessageHeader::SIZE + 10].to_vec(),
+            msg1[SmbTcpMessageHeader::SIZE + 10..].to_vec(),
+            msg2[..2].to_vec(),
+            msg2[2..].to_vec(),
+        ];
+        (chunks, body1, body2)
+    }
+
+    /// Regression test for #207: a read timeout in the middle of a message must not lose
+    /// the bytes already read. The `multi_threaded` worker polls with a short timeout like this.
+    #[cfg(not(feature = "async"))]
+    #[test]
+    fn sync_poll_timeouts_keep_message_framing() {
+        let (chunks, body1, body2) = split_messages();
+        let (addr, server) = serve(chunks, Duration::from_millis(250), Duration::ZERO);
+
+        let mut transport = TcpTransport::new(Duration::from_secs(5));
+        transport.connect("localhost", addr).unwrap();
+        SmbTransportRead::set_read_timeout(&transport, Duration::from_millis(50)).unwrap();
+
+        let mut poll_timeouts = 0;
+        let mut received = vec![];
+        while received.len() < 2 {
+            match SmbTransportRead::receive(&mut transport) {
+                Ok(msg) => received.push(msg),
+                Err(e) if e.is_read_timeout() => poll_timeouts += 1,
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        }
+        assert_eq!(received, vec![body1, body2]);
+        // Polls between messages report "nothing yet" rather than blocking.
+        assert!(poll_timeouts > 0);
+        server.join().unwrap();
+    }
+
+    /// A message that stops arriving midway for longer than the connection timeout
+    /// cannot be framed anymore, so the connection is reported as closed.
+    #[cfg(not(feature = "async"))]
+    #[test]
+    fn sync_stalled_message_reports_not_connected() {
+        let msg = frame(&[0u8; 100]);
+        let (addr, server) = serve(
+            vec![msg[..20].to_vec()],
+            Duration::ZERO,
+            Duration::from_secs(3),
+        );
+
+        let mut transport = TcpTransport::new(Duration::from_millis(300));
+        transport.connect("localhost", addr).unwrap();
+        SmbTransportRead::set_read_timeout(&transport, Duration::from_millis(50)).unwrap();
+
+        let start = std::time::Instant::now();
+        let result = SmbTransportRead::receive(&mut transport);
+        let elapsed = start.elapsed();
+        assert!(matches!(result, Err(TransportError::NotConnected)));
+        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        drop(transport);
+        server.join().unwrap();
+    }
+
+    /// The async transport has no poll timeout, but the same pauses must not break framing.
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn async_pauses_keep_message_framing() {
+        let (chunks, body1, body2) = split_messages();
+        let (addr, server) = serve(chunks, Duration::from_millis(150), Duration::ZERO);
+
+        let mut transport = TcpTransport::new(Duration::from_secs(5));
+        transport.connect("localhost", addr).await.unwrap();
+
+        assert_eq!(
+            SmbTransportRead::receive(&mut transport).await.unwrap(),
+            body1
+        );
+        assert_eq!(
+            SmbTransportRead::receive(&mut transport).await.unwrap(),
+            body2
+        );
+        server.join().unwrap();
     }
 }

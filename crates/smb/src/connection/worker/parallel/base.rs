@@ -167,6 +167,38 @@ where
         Ok(())
     }
 
+    /// Builds a worker with no backend, for unit tests of the backends.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(sender: mpsc::Sender<T::SendMessage>) -> Self {
+        Self {
+            state: Mutex::new(WorkerAwaitState::new()),
+            backend_impl: Default::default(),
+            transformer: Transformer::default(),
+            notify_messages_channel: Default::default(),
+            sender,
+            stopped: AtomicBool::new(false),
+            timeout: AtomicU64::new(0),
+        }
+    }
+
+    /// Called by the backend when its receive loop exits, for any reason.
+    ///
+    /// No response can arrive after this point, so the worker is marked as stopped and every
+    /// waiting receiver is failed with [`Error::ConnectionStopped`]. Both happen under the state
+    /// lock, so a [`receive_next`][Worker::receive_next] call either sees the stopped flag or is
+    /// woken here, and never waits for its full timeout on a dead connection.
+    pub(crate) async fn receive_loop_finished(&self) {
+        match self.state.lock().await {
+            Ok(mut state) => {
+                self.stopped.store(true, Ordering::SeqCst);
+                for (_, tx) in state.awaiting.drain() {
+                    let _ = T::send_notify(tx, Err(Error::ConnectionStopped));
+                }
+            }
+            Err(_) => self.stopped.store(true, Ordering::SeqCst),
+        }
+    }
+
     /// This function is used to set the notify channel for the worker.
     pub fn start_notify_channel(
         self: &Arc<Self>,
@@ -252,6 +284,9 @@ where
 
     async fn send(&self, msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
         log::trace!("ParallelWorker::send({msg:?}) called");
+        if self.stopped() {
+            return Err(Error::ConnectionStopped);
+        }
         let return_raw_data = msg.return_raw_data;
 
         let id = msg.message.header.message_id;
@@ -340,28 +375,14 @@ mod tests {
     use super::super::backend_trait::MultiWorkerBackend;
     #[cfg(not(feature = "async"))]
     use super::super::threading_backend::ThreadingBackend as Backend;
-    use super::{ParallelWorker, WorkerAwaitState};
-    use crate::{
-        Error,
-        connection::{transformer::Transformer, worker::Worker},
-        msg_handler::OutgoingMessage,
-        sync_helpers::Mutex,
-    };
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use super::ParallelWorker;
+    use crate::{Error, connection::worker::Worker, msg_handler::OutgoingMessage};
 
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn closed_send_channel_is_a_typed_disconnect() {
         let (sender, receiver) = Backend::make_send_channel_pair();
         drop(receiver);
-        let worker = ParallelWorker::<Backend> {
-            state: Mutex::new(WorkerAwaitState::new()),
-            backend_impl: Default::default(),
-            transformer: Transformer::default(),
-            notify_messages_channel: Default::default(),
-            sender,
-            stopped: AtomicBool::new(false),
-            timeout: AtomicU64::new(0),
-        };
+        let worker = ParallelWorker::<Backend>::new_for_test(sender);
         let result = worker
             .send(OutgoingMessage::new(smb_msg::EchoRequest::default().into()))
             .await;

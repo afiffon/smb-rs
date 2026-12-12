@@ -47,11 +47,7 @@ impl AsyncBackend {
 
         // Cleanup
         log::debug!("Cleaning up worker loop.");
-        if let Ok(mut state) = worker.state.lock().await {
-            for (_, tx) in state.awaiting.drain() {
-                let _notify_result = tx.send(Err(Error::ConnectionStopped));
-            }
-        }
+        worker.receive_loop_finished().await;
     }
 
     async fn loop_send(

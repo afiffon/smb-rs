@@ -29,9 +29,9 @@ impl ThreadingBackend {
     fn loop_receive(&self, mut rtransport: Box<dyn SmbTransportRead>) {
         while !self.is_cancelled() {
             let next = rtransport.receive();
-            // Handle polling fail
-            if let Err(TransportError::IoError(ref e)) = next
-                && e.kind() == std::io::ErrorKind::WouldBlock
+            // Nothing arrived within the poll timeout: check for cancellation and poll again.
+            if let Err(ref e) = next
+                && e.is_read_timeout()
             {
                 continue;
             }
@@ -52,11 +52,7 @@ impl ThreadingBackend {
             }
         }
         log::debug!("Receive loop finished. Cleaning up.");
-        if let Ok(mut state) = self.worker.state.lock() {
-            for (_, tx) in state.awaiting.drain() {
-                let _notify_result = tx.send(Err(Error::ConnectionStopped));
-            }
-        }
+        self.worker.receive_loop_finished();
     }
 
     fn loop_send(
@@ -148,8 +144,9 @@ impl MultiWorkerBackend for ThreadingBackend {
             .take()
             .ok_or(Error::ConnectionStopped)?;
 
-        // wake up the sender to stop the loop.
-        self.worker.sender.send(None).unwrap();
+        // Wake up the sender to stop the loop. If the send loop has already exited
+        // (e.g. the connection was closed), the channel is closed and there is nothing to wake.
+        let _ = self.worker.sender.send(None);
 
         // Join the threads.
         handles
@@ -218,6 +215,20 @@ mod tests {
             let result = ThreadingBackend::wait_on_waiter(rx, timeout);
             assert!(matches!(result, Err(Error::ConnectionStopped)));
         }
+    }
+
+    /// Regression test for #208: once the send loop has exited (the connection died),
+    /// stopping the backend must not panic on the closed send channel.
+    #[test]
+    fn stop_after_send_loop_exited_does_not_panic() {
+        let (sender, receiver) = ThreadingBackend::make_send_channel_pair();
+        drop(receiver);
+        let backend = ThreadingBackend {
+            worker: Arc::new(ParallelWorker::new_for_test(sender)),
+            loop_handles: Mutex::new(Some((std::thread::spawn(|| {}), std::thread::spawn(|| {})))),
+            stopped: AtomicBool::new(false),
+        };
+        assert!(backend.stop().is_ok());
     }
 
     #[test]
