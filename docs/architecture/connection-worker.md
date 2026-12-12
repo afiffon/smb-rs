@@ -324,10 +324,10 @@ is set or the channel disconnects). The notification path does not use
   self.worker.receive_loop_finished(); // stopped = true, fail waiters
   ```
 
-  The poll timeout only ends the wait for the **first** byte of a message.
-  `TcpTransport`'s sync `receive()` keeps the bytes it has read across
-  timeouts once a message has started (section 7), so framing survives slow
-  links.
+  Every poll timeout returns to the loop, so `is_cancelled()` is checked at
+  least every 100 ms, even while a message trickles in. `TcpTransport`'s sync
+  `receive()` keeps a partly read message between calls (section 7), so
+  framing survives slow links.
 
   The read timeout exists only so the thread can periodically check
   `is_cancelled()`. Nothing else unblocks a blocking `read`: stop does not
@@ -405,17 +405,19 @@ length, and all later messages are misparsed.
   `TransportError::Timeout`.
 - Async `receive_exact` is `reader.read_exact(buf)` with errors mapped by
   `map_tcp_error`. There is no read timeout in async mode.
-- Sync reads go through `read_full(buf, idle)`, a loop over `read` that keeps
-  the bytes it has read across read timeouts:
-  - It returns a read timeout only when `idle` is set and no byte of `buf` has
-    been read, so the caller can poll again without losing data.
-  - Otherwise it keeps reading through timeouts. If the connection timeout
-    (`TcpTransport.timeout`, `0` = never) passes with no new byte, it returns
-    `NotConnected`, because the stream can no longer be framed.
-  - The sync `receive_exact` is `read_full(buf, true)`. `TcpTransport`
-    overrides the sync `receive()`: the header is read with `idle = true`
-    and the body with `idle = false`. NetBIOS `split()` returns TCP halves,
-    so it gets the same behaviour.
+- Sync `receive()` is overridden by `TcpTransport::receive_message`. The
+  message being read is kept in `TcpTransport.partial` (`PartialMessage`:
+  header bytes, body buffer, bytes filled, time of last progress):
+  - A read timeout is always returned to the caller, but the bytes read so far
+    stay in `partial`, and the next `receive()` call continues from them.
+  - If a message has started and no byte arrives for the connection timeout
+    (`TcpTransport.timeout`, `0` = never), it returns `NotConnected`, because
+    the stream can no longer be framed.
+  - Any other error clears `partial`.
+  - `split()` moves `partial` to the read half. NetBIOS `split()` returns TCP
+    halves, so it gets the same behaviour.
+- Sync `receive_exact` is still a plain `read_exact`. It is used only for
+  the NetBIOS session setup, before any read timeout is set.
 - `map_tcp_error`: only `ConnectionAborted` and `UnexpectedEof` become
   `TransportError::NotConnected`. Everything else, including `WouldBlock`,
   `TimedOut`, `ConnectionReset`, and `BrokenPipe`, stays
@@ -539,17 +541,18 @@ Stop caused by the connection dying (no user stop):
 - On Windows the read timeout is `ErrorKind::TimedOut`, not `WouldBlock`.
   The loop only checked `WouldBlock`, so every idle poll was logged as an
   error.
-- **Fix.** `TcpTransport::read_full` keeps the bytes it has read across
-  timeouts, and only an idle wait for a message's first byte returns a read
-  timeout (section 7). The loop and `SingleWorker` use
-  `TransportError::is_read_timeout()`, which covers both kinds.
+- **Fix.** `TcpTransport` keeps a partly read message between `receive()`
+  calls (section 7). Every poll timeout still returns to the loop, so
+  `stop()` never waits for a slow message to finish. The loop and
+  `SingleWorker` use `TransportError::is_read_timeout()`, which covers both
+  kinds. In `single_threaded`, a receive that times out mid-message no longer
+  desyncs the stream either: the next receive continues the message.
 - **Limit.** If a message stalls midway for longer than the connection
   timeout, the transport returns `NotConnected` and the connection is closed.
-  With a connection timeout of `0`, a stalled message blocks the receive
-  thread, and `stop()`, until bytes arrive or the socket closes.
 - **Tests.** `smb-transport` `tcp::transport::tests` (a loopback server that
-  pauses mid-header and mid-body, sync and async; a stalled message gives
-  `NotConnected`), and `error::tests::read_timeout_kinds`.
+  pauses mid-header and mid-body, sync and async; a poll returns in the middle
+  of a message and keeps its bytes; a stalled message gives `NotConnected`),
+  and `error::tests::read_timeout_kinds`.
 
 ### 11.2 Issue #208 (fixed): `ThreadingBackend::stop` panicked; waiters were not failed fast
 
@@ -562,7 +565,9 @@ Stop caused by the connection dying (no user stop):
   later `receive_next` waited the full timeout, and in `multi_threaded`
   `send()` still succeeded. **Fix:** `receive_loop_finished()` sets
   `ParallelWorker.stopped` and drains under the `state` lock, and `send()`
-  checks `stopped` first.
+  checks `stopped` first. `receive_next` still returns a response that was
+  buffered in `pending` before the stop, and fails only waits with nothing
+  buffered.
 - **Tests.** `threading_backend::tests::stop_after_send_loop_exited_does_not_panic`,
   and `worker::tests::closed_connection_fails_fast_and_stops_cleanly`, which
   runs in all three modes.
@@ -591,9 +596,10 @@ Stop caused by the connection dying (no user stop):
 | Test | Location | Modes |
 | --- | --- | --- |
 | `closed_send_channel_is_a_typed_disconnect`: builds a `ParallelWorker` with `ParallelWorker::new_for_test` and a dropped channel receiver, and expects `send()` to return `ConnectionStopped` | `parallel/base.rs` | async + multi_threaded (the `Backend` alias is picked by `cfg`) |
+| `buffered_response_is_returned_after_stop` (#208) | `parallel/base.rs` | async + multi_threaded |
 | `stop_after_send_loop_exited_does_not_panic` (#208) | `parallel/threading_backend.rs` | multi_threaded |
 | `closed_connection_fails_fast_and_stops_cleanly` (#208): a real worker over a loopback socket that the server closes | `connection/worker.rs` | all three |
-| `sync_poll_timeouts_keep_message_framing`, `sync_stalled_message_reports_not_connected`, `async_pauses_keep_message_framing` (#207) | `crates/smb-transport/src/tcp/transport.rs` | transport sync / async |
+| `sync_poll_timeouts_keep_message_framing`, `sync_poll_returns_in_the_middle_of_a_message`, `sync_stalled_message_reports_not_connected`, `async_pauses_keep_message_framing` (#207) | `crates/smb-transport/src/tcp/transport.rs` | transport sync / async |
 | `closed_response_channel_is_a_typed_disconnect`, `response_timeout_is_distinct_from_disconnect` | `parallel/threading_backend.rs:209-228` | multi_threaded |
 | same two tests | `parallel/async_backend.rs:222-241` | async |
 | `io_adapters_preserve_categories_and_typed_causes` | `crates/smb/src/error.rs` tests | all |

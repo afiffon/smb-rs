@@ -37,6 +37,50 @@ pub struct TcpTransport {
     reader: Option<TcpRead>,
     writer: Option<TcpWrite>,
     timeout: Duration,
+    /// The message being received, kept across read timeouts (sync only).
+    #[cfg(not(feature = "async"))]
+    partial: PartialMessage,
+}
+
+/// A message whose bytes have only partly arrived.
+///
+/// The `multi_threaded` worker polls the socket with a short read timeout. When it fires in
+/// the middle of a message, the bytes read so far are kept here, and the next
+/// [`receive`][SmbTransportRead::receive] call continues from them. A plain `read_exact`
+/// would drop them, and the next message would be parsed from the middle of this one.
+#[cfg(not(feature = "async"))]
+#[derive(Debug, Default)]
+struct PartialMessage {
+    header: [u8; SmbTcpMessageHeader::SIZE],
+    header_len: usize,
+    /// Allocated once the header is complete.
+    body: Option<Vec<u8>>,
+    body_len: usize,
+    last_progress: Option<std::time::Instant>,
+}
+
+#[cfg(not(feature = "async"))]
+impl PartialMessage {
+    /// Reads into `buf[*filled..]` until it is full. On error, `*filled` counts the bytes kept.
+    fn fill(
+        reader: &mut TcpStream,
+        buf: &mut [u8],
+        filled: &mut usize,
+        last_progress: &mut Option<std::time::Instant>,
+    ) -> io::Result<()> {
+        while *filled < buf.len() {
+            match reader.read(&mut buf[*filled..]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    *filled += n;
+                    *last_progress = Some(std::time::Instant::now());
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl TcpTransport {
@@ -47,6 +91,8 @@ impl TcpTransport {
             reader: None,
             writer: None,
             timeout,
+            #[cfg(not(feature = "async"))]
+            partial: PartialMessage::default(),
         }
     }
 
@@ -135,7 +181,7 @@ impl TcpTransport {
         e.into()
     }
 
-    #[cfg(feature = "async")]
+    #[maybe_async::maybe_async]
     #[inline]
     async fn receive_exact(&mut self, out_buf: &mut [u8]) -> Result<()> {
         let reader = self.reader.as_mut().ok_or(TransportError::NotConnected)?;
@@ -148,50 +194,66 @@ impl TcpTransport {
         Ok(())
     }
 
-    /// Fills `out_buf` from the socket, keeping the bytes already read across read timeouts.
+    /// Receives the next message, keeping a partly read message across read timeouts.
     ///
-    /// The `multi_threaded` worker polls the socket with a short read timeout. A plain
-    /// `read_exact` drops the bytes it has read when that timeout fires, and the next
-    /// message would then be parsed from the middle of this one.
-    ///
-    /// A read timeout is returned only when `idle` is set and no byte has been read yet,
-    /// so the caller can poll again without losing data. Otherwise this keeps reading
-    /// through timeouts, and gives up with [`TransportError::NotConnected`] once the
-    /// connection timeout passes with no new byte: the stream can no longer be framed.
+    /// A read timeout is always returned to the caller, so a polling loop can still check
+    /// for cancellation, but the bytes read so far stay in [`Self::partial`]. If a message
+    /// has started and no byte arrives for the connection timeout, this returns
+    /// [`TransportError::NotConnected`]: the stream can no longer be framed.
     #[cfg(not(feature = "async"))]
-    fn read_full(&mut self, out_buf: &mut [u8], idle: bool) -> Result<()> {
-        let reader = self.reader.as_mut().ok_or(TransportError::NotConnected)?;
-        log::trace!("Reading {} bytes.", out_buf.len());
-        let mut filled = 0;
-        let mut last_progress = std::time::Instant::now();
-        while filled < out_buf.len() {
-            match reader.read(&mut out_buf[filled..]) {
-                Ok(0) => {
-                    return Err(Self::map_tcp_error(io::ErrorKind::UnexpectedEof.into()));
+    fn receive_message(&mut self) -> Result<Vec<u8>> {
+        let result = self.continue_message();
+        match &result {
+            Ok(_) => {}
+            Err(e) if e.is_read_timeout() => {
+                let stalled = self.partial.header_len > 0
+                    && self.timeout != Duration::ZERO
+                    && self
+                        .partial
+                        .last_progress
+                        .is_some_and(|t| t.elapsed() >= self.timeout);
+                if stalled {
+                    log::error!(
+                        "No data for {:?} in the middle of a message. Closing the connection.",
+                        self.timeout
+                    );
+                    self.partial = PartialMessage::default();
+                    return Err(TransportError::NotConnected);
                 }
-                Ok(n) => {
-                    filled += n;
-                    last_progress = std::time::Instant::now();
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) if is_read_timeout_kind(e.kind()) => {
-                    if idle && filled == 0 {
-                        return Err(Self::map_tcp_error(e));
-                    }
-                    if self.timeout != Duration::ZERO && last_progress.elapsed() >= self.timeout {
-                        log::error!(
-                            "No data for {:?} in the middle of a message ({filled}/{} bytes read). Closing the connection.",
-                            self.timeout,
-                            out_buf.len()
-                        );
-                        return Err(TransportError::NotConnected);
-                    }
-                }
-                Err(e) => return Err(Self::map_tcp_error(e)),
             }
+            // Any other error leaves the stream unusable: drop the partial message.
+            Err(_) => self.partial = PartialMessage::default(),
         }
-        log::trace!("Read {} bytes OK.", out_buf.len());
-        Ok(())
+        result
+    }
+
+    #[cfg(not(feature = "async"))]
+    fn continue_message(&mut self) -> Result<Vec<u8>> {
+        let reader = self.reader.as_mut().ok_or(TransportError::NotConnected)?;
+        let partial = &mut self.partial;
+        if partial.body.is_none() {
+            PartialMessage::fill(
+                reader,
+                &mut partial.header,
+                &mut partial.header_len,
+                &mut partial.last_progress,
+            )
+            .map_err(Self::map_tcp_error)?;
+            let header = SmbTcpMessageHeader::read(&mut io::Cursor::new(partial.header))?;
+            partial.body = Some(vec![0; header.stream_protocol_length as usize]);
+        }
+        let body = partial.body.as_mut().expect("body allocated above");
+        PartialMessage::fill(
+            reader,
+            body,
+            &mut partial.body_len,
+            &mut partial.last_progress,
+        )
+        .map_err(Self::map_tcp_error)?;
+        let data = partial.body.take().expect("body allocated above");
+        *partial = PartialMessage::default();
+        log::trace!("Received SMB message of {} bytes from server.", data.len());
+        Ok(data)
     }
 
     #[maybe_async::maybe_async]
@@ -238,11 +300,15 @@ impl SmbTransport for TcpTransport {
                 reader: self.reader,
                 writer: None,
                 timeout: self.timeout,
+                #[cfg(not(feature = "async"))]
+                partial: self.partial,
             }),
             Box::new(Self {
                 reader: None,
                 writer: self.writer,
                 timeout: self.timeout,
+                #[cfg(not(feature = "async"))]
+                partial: PartialMessage::default(),
             }),
         ))
     }
@@ -278,22 +344,12 @@ impl SmbTransportRead for TcpTransport {
     }
     #[cfg(not(feature = "async"))]
     fn receive_exact(&mut self, out_buf: &mut [u8]) -> Result<()> {
-        self.read_full(out_buf, true)
+        self.receive_exact(out_buf)
     }
 
     #[cfg(not(feature = "async"))]
     fn receive(&mut self) -> Result<Vec<u8>> {
-        // A read timeout may end the wait for the header's first byte only:
-        // after that, the rest of the message must be read without losing bytes.
-        let mut header_data = [0; SmbTcpMessageHeader::SIZE];
-        self.read_full(&mut header_data, true)?;
-        let header = SmbTcpMessageHeader::read(&mut io::Cursor::new(header_data))?;
-
-        let mut data = vec![0; header.stream_protocol_length as usize];
-        self.read_full(&mut data, false)?;
-
-        log::trace!("Received SMB message of {} bytes from server.", data.len());
-        Ok(data)
+        self.receive_message()
     }
 
     #[cfg(not(feature = "async"))]
@@ -389,6 +445,43 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// A poll timeout in the middle of a message still returns to the caller, so a worker
+    /// can be stopped while a message trickles in, and the next call completes the message.
+    #[cfg(not(feature = "async"))]
+    #[test]
+    fn sync_poll_returns_in_the_middle_of_a_message() {
+        let body = (0..100u8).collect::<Vec<_>>();
+        let msg = frame(&body);
+        let (addr, server) = serve(
+            vec![msg[..20].to_vec(), msg[20..].to_vec()],
+            Duration::from_millis(300),
+            Duration::ZERO,
+        );
+
+        let mut transport = TcpTransport::new(Duration::from_secs(5));
+        transport.connect("localhost", addr).unwrap();
+        SmbTransportRead::set_read_timeout(&transport, Duration::from_millis(50)).unwrap();
+
+        // Wait until the first part of the message has been read.
+        while transport.partial.header_len == 0 {
+            let result = SmbTransportRead::receive(&mut transport);
+            assert!(matches!(result, Err(ref e) if e.is_read_timeout()));
+        }
+        // The rest is still 300 ms away: the call returns a poll timeout and keeps the bytes.
+        let result = SmbTransportRead::receive(&mut transport);
+        assert!(matches!(result, Err(ref e) if e.is_read_timeout()));
+        assert_eq!(transport.partial.body_len, 16);
+
+        let received = loop {
+            match SmbTransportRead::receive(&mut transport) {
+                Err(e) if e.is_read_timeout() => continue,
+                other => break other.unwrap(),
+            }
+        };
+        assert_eq!(received, body);
+        server.join().unwrap();
+    }
+
     /// A message that stops arriving midway for longer than the connection timeout
     /// cannot be framed anymore, so the connection is reported as closed.
     #[cfg(not(feature = "async"))]
@@ -406,7 +499,12 @@ mod tests {
         SmbTransportRead::set_read_timeout(&transport, Duration::from_millis(50)).unwrap();
 
         let start = std::time::Instant::now();
-        let result = SmbTransportRead::receive(&mut transport);
+        let result = loop {
+            match SmbTransportRead::receive(&mut transport) {
+                Err(e) if e.is_read_timeout() => continue,
+                other => break other,
+            }
+        };
         let elapsed = start.elapsed();
         assert!(matches!(result, Err(TransportError::NotConnected)));
         assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");

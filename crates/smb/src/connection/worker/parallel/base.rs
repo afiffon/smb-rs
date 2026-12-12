@@ -313,19 +313,17 @@ where
     async fn receive_next(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
         let wait_for_receive = {
             let mut state = self.state.lock().await?;
-            if self.stopped() {
-                log::trace!("Connection is closed, avoid receiving.");
-                return Err(Error::ConnectionStopped);
-            }
-            if state.pending.contains_key(&options.msg_id) {
+            // A response that arrived before the connection stopped is still returned.
+            if let Some(data) = state.pending.remove(&options.msg_id) {
                 log::trace!(
                     "Message with ID {} is already received, remove from pending.",
                     options.msg_id
                 );
-                let data = state.pending.remove(&options.msg_id).ok_or_else(|| {
-                    Error::InvalidState("Message ID not found in pending messages.".to_string())
-                })?;
                 return data;
+            }
+            if self.stopped() {
+                log::trace!("Connection is closed, avoid receiving.");
+                return Err(Error::ConnectionStopped);
             }
 
             log::trace!(
@@ -376,7 +374,11 @@ mod tests {
     #[cfg(not(feature = "async"))]
     use super::super::threading_backend::ThreadingBackend as Backend;
     use super::ParallelWorker;
-    use crate::{Error, connection::worker::Worker, msg_handler::OutgoingMessage};
+    use crate::{
+        Error,
+        connection::worker::Worker,
+        msg_handler::{OutgoingMessage, ReceiveOptions},
+    };
 
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn closed_send_channel_is_a_typed_disconnect() {
@@ -387,5 +389,31 @@ mod tests {
             .send(OutgoingMessage::new(smb_msg::EchoRequest::default().into()))
             .await;
         assert!(matches!(result, Err(Error::ConnectionStopped)));
+    }
+
+    /// A response buffered before the receive loop ended is still returned; only waits
+    /// with nothing buffered fail with `ConnectionStopped`.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn buffered_response_is_returned_after_stop() {
+        let (sender, _receiver) = Backend::make_send_channel_pair();
+        let worker = ParallelWorker::<Backend>::new_for_test(sender);
+        // Any buffered result will do; an error is the easiest to build.
+        worker
+            .state
+            .lock()
+            .await
+            .unwrap()
+            .pending
+            .insert(1, Err(Error::InvalidState("buffered".to_string())));
+        worker.receive_loop_finished().await;
+
+        let options = |msg_id| ReceiveOptions {
+            msg_id,
+            ..Default::default()
+        };
+        let buffered = worker.receive_next(&options(1)).await;
+        assert!(matches!(buffered, Err(Error::InvalidState(ref m)) if m == "buffered"));
+        let missing = worker.receive_next(&options(2)).await;
+        assert!(matches!(missing, Err(Error::ConnectionStopped)));
     }
 }
