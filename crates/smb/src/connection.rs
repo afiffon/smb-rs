@@ -230,7 +230,18 @@ impl Connection {
             self.handler.curr_msg_id.fetch_add(1, Ordering::SeqCst);
         }
 
-        WorkerImpl::start(transport, self.config.timeout()).await
+        #[cfg(feature = "multi_threaded")]
+        {
+            WorkerImpl::start_with_credits(
+                transport,
+                self.config.timeout(),
+                Some(self.handler.curr_credits.clone()),
+            )
+        }
+        #[cfg(not(feature = "multi_threaded"))]
+        {
+            WorkerImpl::start(transport, self.config.timeout()).await
+        }
     }
 
     /// This method perofrms the SMB2 negotiation.
@@ -570,8 +581,7 @@ pub(crate) struct ConnectionMessageHandler {
     conn_info: OnceCell<Arc<ConnectionInfo>>,
 
     /// Number of credits available to the client at the moment, for the next requests.
-    #[cfg(not(feature = "multi_threaded"))]
-    curr_credits: Semaphore,
+    curr_credits: Arc<Semaphore>,
     /// The current message ID to be used in the next message.
     curr_msg_id: AtomicU64,
     /// The number of credits granted to the client by the server, including the being-used ones.
@@ -586,8 +596,7 @@ impl ConnectionMessageHandler {
             worker: OnceCell::new(),
             conn_info: OnceCell::new(),
             credits_backlog: credits_backlog.unwrap_or(128),
-            #[cfg(not(feature = "multi_threaded"))]
-            curr_credits: Semaphore::new(1),
+            curr_credits: Arc::new(Semaphore::new(1)),
             curr_msg_id: AtomicU64::new(0),
             credit_pool: AtomicU16::new(1),
             #[cfg(not(feature = "single_threaded"))]
@@ -600,22 +609,13 @@ impl ConnectionMessageHandler {
         self.worker.get()
     }
 
-    fn credits(&self) -> &Semaphore {
-        #[cfg(feature = "multi_threaded")]
-        {
-            self.worker.get().unwrap().credits()
-        }
-
-        #[cfg(not(feature = "multi_threaded"))]
-        &self.curr_credits
-    }
-
     #[maybe_async]
     async fn acquire_credits(&self, count: u32) -> crate::Result<()> {
-        let permits = self.credits().acquire_many(count).await;
-        #[cfg(feature = "multi_threaded")]
-        let permits = permits.map_err(|_| Error::ConnectionStopped);
-        permits?.forget();
+        self.curr_credits
+            .acquire_many(count)
+            .await
+            .map_err(|_| Error::ConnectionStopped)?
+            .forget();
         Ok(())
     }
 
@@ -673,9 +673,9 @@ impl ConnectionMessageHandler {
         self.acquire_credits(Self::CREDITS_PER_MSG_NO_LARGE_MTU)
             .await?;
         debug_assert!(
-            self.credits().available_permits() == 0,
+            self.curr_credits.available_permits() == 0,
             "Expected 0 credits available with no large mtu, got {}",
-            self.credits().available_permits()
+            self.curr_credits.available_permits()
         );
 
         msg.message.header.message_id = self
@@ -703,18 +703,18 @@ impl ConnectionMessageHandler {
             }
 
             // Return the credits to the pool.
-            self.credits().add_permits(granted_credits as usize);
+            self.curr_credits.add_permits(granted_credits as usize);
             return Ok(());
         }
 
         // Default case: return a single credit to the pool.
-        self.credits()
+        self.curr_credits
             .add_permits(Self::CREDITS_PER_MSG_NO_LARGE_MTU as usize);
         debug_assert!(
-            self.credits().available_permits() <= Self::CREDITS_PER_MSG_NO_LARGE_MTU as usize,
+            self.curr_credits.available_permits() <= Self::CREDITS_PER_MSG_NO_LARGE_MTU as usize,
             "Expected at most {} credits available with no large mtu, got {}",
             Self::CREDITS_PER_MSG_NO_LARGE_MTU,
-            self.credits().available_permits()
+            self.curr_credits.available_permits()
         );
         Ok(())
     }
@@ -792,10 +792,6 @@ impl ConnectionMessageHandler {
 impl MessageHandler for ConnectionMessageHandler {
     #[maybe_async]
     async fn sendo(&self, mut msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
-        let worker = self
-            .worker
-            .get()
-            .ok_or_else(|| Error::InvalidState("Worker is uninitialized".into()))?;
         let priority_value = match self.conn_info.get() {
             Some(neg_info) => match neg_info.negotiation.dialect_rev {
                 Dialect::Smb0311 => 1,
@@ -814,7 +810,11 @@ impl MessageHandler for ConnectionMessageHandler {
             ));
         }
 
-        worker.send(msg).await
+        self.worker
+            .get()
+            .ok_or_else(|| Error::InvalidState("Worker is uninitialized".into()))?
+            .send(msg)
+            .await
     }
 
     #[maybe_async]

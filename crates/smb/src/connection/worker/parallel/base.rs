@@ -48,7 +48,7 @@ where
     /// A flag that indicates whether the worker is stopped.
     stopped: AtomicBool,
     #[cfg(feature = "multi_threaded")]
-    credits: Semaphore,
+    credits: Option<Arc<Semaphore>>,
     /// The current timeout configured for the worker.
     timeout: AtomicU64,
 }
@@ -173,11 +173,6 @@ where
         Ok(())
     }
 
-    #[cfg(feature = "multi_threaded")]
-    pub(crate) fn credits(&self) -> &Semaphore {
-        &self.credits
-    }
-
     /// Mark a threaded connection as stopped and wake its response and credit waiters.
     #[cfg(feature = "multi_threaded")]
     pub(super) fn stop_threaded_connection(&self) -> bool {
@@ -185,7 +180,9 @@ where
             return false;
         }
 
-        self.credits.close();
+        if let Some(credits) = &self.credits {
+            credits.close();
+        }
         self.fail_response_waiters();
         true
     }
@@ -232,6 +229,34 @@ where
 
         Ok(())
     }
+
+    pub(crate) async fn start_with_credits(
+        transport: Box<dyn SmbTransport>,
+        timeout: Duration,
+        #[cfg(feature = "multi_threaded")] credits: Option<Arc<Semaphore>>,
+    ) -> crate::Result<Arc<Self>> {
+        // Build the worker
+        let (tx, rx) = T::make_send_channel_pair();
+        let worker = Arc::new(ParallelWorker::<T> {
+            state: Mutex::new(WorkerAwaitState::new()),
+            backend_impl: Default::default(),
+            transformer: Transformer::default(),
+            notify_messages_channel: Default::default(),
+            sender: tx,
+            stopped: AtomicBool::new(false),
+            #[cfg(feature = "multi_threaded")]
+            credits,
+            timeout: AtomicU64::new(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
+        });
+
+        worker
+            .backend_impl
+            .lock()
+            .await?
+            .replace(T::start(transport, worker.clone(), rx).await?);
+
+        Ok(worker)
+    }
 }
 
 #[maybe_async(AFIT)]
@@ -244,27 +269,13 @@ where
         transport: Box<dyn SmbTransport>,
         timeout: Duration,
     ) -> crate::Result<Arc<Self>> {
-        // Build the worker
-        let (tx, rx) = T::make_send_channel_pair();
-        let worker = Arc::new(ParallelWorker::<T> {
-            state: Mutex::new(WorkerAwaitState::new()),
-            backend_impl: Default::default(),
-            transformer: Transformer::default(),
-            notify_messages_channel: Default::default(),
-            sender: tx,
-            stopped: AtomicBool::new(false),
+        Self::start_with_credits(
+            transport,
+            timeout,
             #[cfg(feature = "multi_threaded")]
-            credits: Semaphore::new(1),
-            timeout: AtomicU64::new(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
-        });
-
-        worker
-            .backend_impl
-            .lock()
-            .await?
-            .replace(T::start(transport, worker.clone(), rx).await?);
-
-        Ok(worker)
+            None,
+        )
+        .await
     }
 
     async fn stop(&self) -> crate::Result<()> {
@@ -401,7 +412,7 @@ mod tests {
             sender,
             stopped: AtomicBool::new(false),
             #[cfg(feature = "multi_threaded")]
-            credits: crate::sync_helpers::Semaphore::new(1),
+            credits: None,
             timeout: AtomicU64::new(0),
         };
         let result = worker
