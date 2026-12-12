@@ -4,6 +4,7 @@
 //! from IDLs.
 
 pub mod interface;
+pub mod ndr;
 pub mod ndr64;
 pub mod pdu;
 
@@ -14,6 +15,12 @@ pub enum SmbRpcError {
 
     #[error("Invalid response data: {0}")]
     InvalidResponseData(&'static str),
+
+    #[error("RPC procedure returned status {0:#010x}")]
+    RemoteProcedureStatus(u32),
+
+    #[error("RPC response call ID {actual} does not match request call ID {expected}")]
+    UnexpectedCallId { expected: u32, actual: u32 },
 
     #[error("Failed to parse response data: {0}")]
     FailedToParseRpcResponse(binrw::Error),

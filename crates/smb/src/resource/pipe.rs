@@ -7,7 +7,7 @@ use super::ResourceHandle;
 use crate::msg_handler::{OutgoingMessage, ReceiveOptions};
 use maybe_async::*;
 use smb_msg::{IoctlBuffer, PipeTransceiveRequest, ReadRequest, WriteRequest};
-use smb_rpc::{SmbRpcError, interface::*, ndr64::NDR64_SYNTAX_ID, pdu::*};
+use smb_rpc::{SmbRpcError, interface::*, pdu::*};
 pub struct Pipe {
     handle: ResourceHandle,
 }
@@ -31,6 +31,7 @@ pub struct PipeRpcConnection {
     next_call_id: u32,
     /// Selected, accepted, context ID from binding.
     context_id: u16,
+    transfer_syntax: TransferSyntax,
 
     server_max_xmit_frag: u16,
     _server_max_recv_frag: u16,
@@ -42,8 +43,7 @@ impl PipeRpcConnection {
     where
         I: RpcInterface<PipeRpcConnection>,
     {
-        let tranfer_syntaxes: [DceRpcSyntaxId; 2] = [NDR64_SYNTAX_ID, BIND_TIME_NEGOTIATION];
-        let context_elements = Self::make_bind_contexts(I::SYNTAX_ID, &tranfer_syntaxes);
+        let context_elements = Self::make_bind_contexts(I::SYNTAX_ID, I::TRANSFER_SYNTAXES);
 
         const START_CALL_ID: u32 = 2;
         const DEFAULT_FRAG_LIMIT: u16 = 4280;
@@ -73,12 +73,14 @@ impl PipeRpcConnection {
             }
         };
 
-        let context_id = Self::check_bind_results(bind_ack, &tranfer_syntaxes)?;
+        let (context_id, transfer_syntax) =
+            Self::check_bind_results(bind_ack, I::TRANSFER_SYNTAXES)?;
 
         Ok(I::new(PipeRpcConnection {
             pipe,
             next_call_id: START_CALL_ID + 1,
             context_id,
+            transfer_syntax,
             server_max_xmit_frag: bind_ack.max_xmit_frag,
             _server_max_recv_frag: bind_ack.max_recv_frag,
         }))
@@ -86,70 +88,55 @@ impl PipeRpcConnection {
 
     fn make_bind_contexts(
         syntax_id: DceRpcSyntaxId,
-        transfer_syntaxes: &[DceRpcSyntaxId],
+        transfer_syntaxes: &[TransferSyntax],
     ) -> Vec<DcRpcCoPktBindContextElement> {
-        let mut result = vec![];
-
-        for (i, syntax) in transfer_syntaxes.iter().enumerate() {
-            result.push(DcRpcCoPktBindContextElement {
-                context_id: i as u16,
+        transfer_syntaxes
+            .iter()
+            .map(|syntax| syntax.syntax_id())
+            .chain([BIND_TIME_NEGOTIATION])
+            .enumerate()
+            .map(|(index, syntax)| DcRpcCoPktBindContextElement {
+                context_id: index as u16,
                 abstract_syntax: syntax_id.clone(),
-                transfer_syntaxes: vec![syntax.clone()],
-            });
-        }
-
-        result
+                transfer_syntaxes: vec![syntax],
+            })
+            .collect()
     }
 
     fn check_bind_results(
         bind_ack: &DcRpcCoPktBindAck,
-        transfer_syntaxes: &[DceRpcSyntaxId],
-    ) -> crate::Result<u16> {
-        if bind_ack.results.len() != transfer_syntaxes.len() {
+        transfer_syntaxes: &[TransferSyntax],
+    ) -> crate::Result<(u16, TransferSyntax)> {
+        let expected_results = transfer_syntaxes.len() + 1; // Includes bind-time feature negotiation.
+        if bind_ack.results.len() != expected_results {
             return Err(crate::Error::InvalidMessage(format!(
-                "BindAck results length {} does not match transfer syntaxes length {}",
+                "BindAck returned {} results, expected {expected_results}",
                 bind_ack.results.len(),
-                transfer_syntaxes.len()
             )));
         }
-        let mut context_id_selected = None;
-        for (indx, (ack_context, syntax)) in
+        let mut selected = None;
+        for (index, (ack_context, &syntax)) in
             bind_ack.results.iter().zip(transfer_syntaxes).enumerate()
         {
-            if syntax
-                .uuid
-                .to_string()
-                .starts_with(BIND_TIME_NEGOTIATION_PREFIX)
-            {
-                // Bind time feature negotiation element. Currently ignored.
-                log::debug!(
-                    "Bind time feature negotiation flags: {:?}",
-                    ack_context.result as u16
-                );
+            if ack_context.result != DceRpcCoPktBindAckDefResult::Acceptance {
+                log::debug!("BindAck rejected {syntax:?}: {:?}", ack_context.reason);
                 continue;
             }
-            if ack_context.result != DceRpcCoPktBindAckDefResult::Acceptance {
+            let expected_syntax = syntax.syntax_id();
+            if ack_context.syntax != expected_syntax {
                 return Err(crate::Error::InvalidMessage(format!(
-                    "BindAck result for syntax {syntax} was not acceptance: {ack_context:?}"
+                    "BindAck transfer syntax {} does not match expected {expected_syntax}",
+                    ack_context.syntax,
                 )));
             }
-            if &ack_context.syntax != syntax {
-                return Err(crate::Error::InvalidMessage(format!(
-                    "BindAck abstract syntax {} does not match expected {}",
-                    ack_context.syntax, syntax
-                )));
-            }
-            context_id_selected = Some(indx as u16);
+            selected.get_or_insert((index as u16, syntax));
         }
 
-        if let Some(context_id) = context_id_selected {
-            log::debug!("Selected context ID: {context_id}");
-            Ok(context_id)
-        } else {
-            Err(crate::Error::InvalidMessage(
-                "No accepted context ID found in BindAck".to_string(),
-            ))
-        }
+        let (context_id, syntax) = selected.ok_or_else(|| {
+            crate::Error::InvalidMessage("No accepted context ID found in BindAck".to_string())
+        })?;
+        log::debug!("Selected context ID {context_id} with {syntax:?}");
+        Ok((context_id, syntax))
     }
 
     pub const PACKED_DREP: u32 = 0x10;
@@ -209,20 +196,29 @@ impl PipeRpcConnection {
         let content = read_result.message.content.to_read()?;
         let response = DceRpcCoResponsePkt::try_from(content.buffer.as_ref())?;
 
-        if response.packed_drep() != Self::PACKED_DREP {
-            return Err(crate::Error::InvalidMessage(format!(
-                "Currently Unsupported packed DREP: {}",
-                response.packed_drep()
+        Self::validate_reply(&response, call_id)?;
+        Ok(response)
+    }
+
+    fn validate_reply(reply: &DceRpcCoResponsePkt, call_id: u32) -> Result<(), SmbRpcError> {
+        if reply.call_id() != call_id {
+            return Err(SmbRpcError::UnexpectedCallId {
+                expected: call_id,
+                actual: reply.call_id(),
+            });
+        }
+        if reply.packed_drep() != Self::PACKED_DREP {
+            return Err(SmbRpcError::SendReceiveError(format!(
+                "Unsupported RPC packed DREP: {}",
+                reply.packed_drep()
             )));
         }
-
-        if !response.pfc_flags().first_frag() || !response.pfc_flags().last_frag() {
-            return Err(crate::Error::InvalidMessage(
-                "Expected first and last fragment flags to be set".to_string(),
+        if !reply.pfc_flags().first_frag() || !reply.pfc_flags().last_frag() {
+            return Err(SmbRpcError::InvalidResponseData(
+                "Expected a single RPC fragment",
             ));
         }
-
-        Ok(response)
+        Ok(())
     }
 
     pub fn pipe(&self) -> &Pipe {
@@ -231,6 +227,10 @@ impl PipeRpcConnection {
 }
 
 impl BoundRpcConnection for PipeRpcConnection {
+    fn transfer_syntax(&self) -> TransferSyntax {
+        self.transfer_syntax
+    }
+
     #[maybe_async]
     async fn send_receive_raw(
         &mut self,
@@ -244,15 +244,16 @@ impl BoundRpcConnection for PipeRpcConnection {
             stub_data: stub_input.to_vec(),
         }
         .into();
+        let call_id = self.next_call_id;
         let req = DceRpcCoRequestPkt::new(
             req,
-            self.next_call_id,
+            call_id,
             DceRpcCoPktFlags::new()
                 .with_first_frag(true)
                 .with_last_frag(true),
             Self::PACKED_DREP, // Packed DREP
         );
-        self.next_call_id += 1;
+        self.next_call_id = call_id.wrapping_add(1);
 
         let req_data: Vec<u8> = req.try_into().map_err(|e| {
             SmbRpcError::SendReceiveError(format!("Failed to serialize RPC request: {e}"))
@@ -273,18 +274,7 @@ impl BoundRpcConnection for PipeRpcConnection {
         let rpc_reply = DceRpcCoResponsePkt::try_from(res.as_ref())
             .map_err(SmbRpcError::FailedToParseRpcResponse)?;
 
-        if rpc_reply.packed_drep() != Self::PACKED_DREP {
-            return Err(SmbRpcError::SendReceiveError(format!(
-                "Currently Unsupported packed DREP: {}",
-                rpc_reply.packed_drep()
-            )));
-        }
-
-        if !rpc_reply.pfc_flags().first_frag() || !rpc_reply.pfc_flags().last_frag() {
-            return Err(SmbRpcError::SendReceiveError(
-                "Expected first and last fragment flags to be set".to_string(),
-            ));
-        }
+        Self::validate_reply(&rpc_reply, call_id)?;
 
         let response = match rpc_reply.into_content() {
             DcRpcCoPktResponseContent::Response(dc_rpc_co_pkt_response) => dc_rpc_co_pkt_response,

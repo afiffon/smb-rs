@@ -41,13 +41,13 @@ pub struct [<DceRpcCo $name Pkt>] {
     pfc_flags: DceRpcCoPktFlags,
     pub packed_drep: u32,
     #[bw(calc = PosMarker::default())]
-    #[br(temp)]
+    #[br(temp, assert(_frag_length.value >= Self::COMMON_SIZE_BYTES as u16))]
     _frag_length: PosMarker<u16>,
     #[br(assert(auth_length == 0))]
     #[bw(calc = 0)]
     auth_length: u16, // auth currently disabled.
     call_id: u32,
-    #[br(args(ptype), map_stream = |s| s.take_seek(_frag_length.value as u64))]
+    #[br(args(ptype), map_stream = |s| s.take_seek(u64::from(_frag_length.value) - Self::COMMON_SIZE_BYTES as u64))]
     content: [<DcRpcCoPkt $name Content>],
 
     #[bw(write_with = PosMarker::write_roff_b, args(&_frag_length, &_save_pdu_start))]

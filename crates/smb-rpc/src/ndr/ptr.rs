@@ -1,6 +1,6 @@
 use std::ops::{Deref, DerefMut};
 
-use super::align::*;
+use super::{NdrWord, align::*};
 use binrw::{endian, prelude::*};
 
 pub const REF_ID_UNIQUE_DEFAULT: u64 = 0x20000;
@@ -12,7 +12,7 @@ pub enum NdrPtrReadMode {
     #[default]
     NoArraySupport,
     // Write in two stages: first write the reference ID, then write the data.
-    // This should generally be used by internal Ndr64 structures.
+    // This should generally be used by internal NDR structures.
     WithArraySupport,
 }
 
@@ -28,7 +28,7 @@ pub enum NdrPtrWriteStage {
 ///
 /// *Note*: This is only aligned if the type argument `T` is aligned!
 #[derive(Debug, Default, PartialEq, Eq)]
-pub enum NdrPtr<T>
+pub enum NdrPtr<T, const ALIGN: usize = NDR64_ALIGNMENT>
 where
     for<'a, 'b> T: BinRead + BinWrite,
 {
@@ -38,17 +38,17 @@ where
     // read started, with a reference ID read.
     RefIdRead(u64),
     // read done, with a value resolved.
-    Resolved(Option<NdrAlign<T>>),
+    Resolved(Option<NdrAlign<T, ALIGN>>),
 }
 
-impl<T> BinRead for NdrPtr<T>
+impl<T, const ALIGN: usize> BinRead for NdrPtr<T, ALIGN>
 where
     T: BinRead + BinWrite + 'static,
 {
     type Args<'a> = (
         Option<&'a Self>,
         NdrPtrReadMode,
-        <NdrAlign<Option<T>> as BinRead>::Args<'a>,
+        <NdrAlign<Option<T>, ALIGN> as BinRead>::Args<'a>,
     );
 
     fn read_options<R: binrw::io::Read + binrw::io::Seek>(
@@ -57,67 +57,38 @@ where
         args: Self::Args<'_>,
     ) -> binrw::BinResult<Self> {
         let (parent, read_mode, align_args) = args;
-        match read_mode {
-            NdrPtrReadMode::NoArraySupport => {
-                debug_assert!(
-                    parent.is_none(),
-                    "NdrPtrReadMode::NoArraySupport does not support parent pointers"
-                );
-                let ref_id = NdrAlign::<u64>::read_options(reader, endian, ())?;
-                let value = if *ref_id != NULL_PTR_REF_ID {
-                    debug_assert!(
-                        *ref_id == REF_ID_UNIQUE_DEFAULT,
-                        "Reference ID must be unique when read_mode is NoArraySupport"
-                    );
-                    Some(NdrAlign::<T>::read_options(reader, endian, align_args)?)
-                } else {
-                    None
-                };
-
-                Ok(Self::Resolved(value))
+        let ref_id = match (read_mode, parent) {
+            (NdrPtrReadMode::WithArraySupport, Some(Self::RefIdRead(ref_id))) => *ref_id,
+            (_, None) => {
+                let NdrWord(ref_id) = NdrWord::<ALIGN>::read_options(reader, endian, ())?;
+                if read_mode == NdrPtrReadMode::WithArraySupport {
+                    return Ok(Self::RefIdRead(ref_id));
+                }
+                ref_id
             }
-            NdrPtrReadMode::WithArraySupport => match parent {
-                Some(p) => {
-                    debug_assert!(
-                        matches!(p, Self::RefIdRead(_)),
-                        "Parent pointer must be in RefIdRead state when read_mode is WithArraySupport"
-                    );
-                    // If parent pointer is in ArrayRefIdRead state, we read the reference ID
-                    let ref_id = match p {
-                        Self::RefIdRead(ref_id) => *ref_id,
-                        _ => panic!("Parent pointer must be in ArrayRefIdRead state"),
-                    };
+            _ => unreachable!("Invalid NDR pointer read stage"),
+        };
 
-                    let value = if ref_id != NULL_PTR_REF_ID {
-                        debug_assert!(
-                            ref_id == REF_ID_UNIQUE_DEFAULT,
-                            "Reference ID must be unique when read_mode is NoArraySupport"
-                        );
-                        Some(NdrAlign::<T>::read_options(reader, endian, align_args)?)
-                    } else {
-                        None
-                    };
-
-                    Ok(Self::Resolved(value))
-                }
-                None => {
-                    // Read reference ID and assign into the state.
-                    let ref_id = NdrAlign::<u64>::read_options(reader, endian, ())?;
-                    Ok(Self::RefIdRead(*ref_id))
-                }
-            },
-        }
+        // A unique pointer's referent ID only indicates whether its pointee is present.
+        let value = if ref_id != NULL_PTR_REF_ID {
+            Some(NdrAlign::<T, ALIGN>::read_options(
+                reader, endian, align_args,
+            )?)
+        } else {
+            None
+        };
+        Ok(Self::Resolved(value))
     }
 }
 
-pub struct NdrPtrWriteArgs<'a, T>(
+pub struct NdrPtrWriteArgs<'a, T, const ALIGN: usize = NDR64_ALIGNMENT>(
     pub NdrPtrWriteStage,
-    pub <NdrAlign<Option<T>> as BinWrite>::Args<'a>,
+    pub <NdrAlign<Option<T>, ALIGN> as BinWrite>::Args<'a>,
 )
 where
     T: BinRead + BinWrite + 'static;
 
-impl<T> Default for NdrPtrWriteArgs<'_, T>
+impl<T, const ALIGN: usize> Default for NdrPtrWriteArgs<'_, T, ALIGN>
 where
     T: BinRead + BinWrite + 'static,
     for<'a> <T as BinWrite>::Args<'a>: Default,
@@ -127,11 +98,11 @@ where
     }
 }
 
-impl<T> BinWrite for NdrPtr<T>
+impl<T, const ALIGN: usize> BinWrite for NdrPtr<T, ALIGN>
 where
     T: BinRead + BinWrite + 'static,
 {
-    type Args<'a> = NdrPtrWriteArgs<'a, T>;
+    type Args<'a> = NdrPtrWriteArgs<'a, T, ALIGN>;
 
     fn write_options<W: binrw::io::Write + binrw::io::Seek>(
         &self,
@@ -162,10 +133,11 @@ where
 
         if write_refid {
             let ref_id = match resolved_val {
+                Some(_) if ALIGN == NDR32_ALIGNMENT => 1,
                 Some(_) => REF_ID_UNIQUE_DEFAULT,
                 None => NULL_PTR_REF_ID,
             };
-            Ndr64Align::from(ref_id).write_options(writer, endian, ())?;
+            NdrWord::<ALIGN>(ref_id).write_options(writer, endian, ())?;
         }
 
         if write_data {
@@ -177,13 +149,13 @@ where
     }
 }
 
-impl<T> NdrAligned for NdrPtr<T> where T: BinRead + BinWrite + NdrAligned {}
+impl<T, const ALIGN: usize> NdrAligned for NdrPtr<T, ALIGN> where T: BinRead + BinWrite + NdrAligned {}
 
-impl<T> Deref for NdrPtr<T>
+impl<T, const ALIGN: usize> Deref for NdrPtr<T, ALIGN>
 where
     T: BinRead + BinWrite,
 {
-    type Target = Option<NdrAlign<T>>;
+    type Target = Option<NdrAlign<T, ALIGN>>;
 
     fn deref(&self) -> &Self::Target {
         match self {
@@ -194,7 +166,7 @@ where
     }
 }
 
-impl<T> DerefMut for NdrPtr<T>
+impl<T, const ALIGN: usize> DerefMut for NdrPtr<T, ALIGN>
 where
     T: BinRead + BinWrite,
 {
@@ -206,7 +178,7 @@ where
     }
 }
 
-impl<T> From<T> for NdrPtr<T>
+impl<T, const ALIGN: usize> From<T> for NdrPtr<T, ALIGN>
 where
     T: BinRead + BinWrite,
 {
@@ -215,7 +187,7 @@ where
     }
 }
 
-impl<T> From<Option<T>> for NdrPtr<T>
+impl<T, const ALIGN: usize> From<Option<T>> for NdrPtr<T, ALIGN>
 where
     T: BinRead + BinWrite,
 {
@@ -224,7 +196,7 @@ where
     }
 }
 
-impl<T> Clone for NdrPtr<T>
+impl<T, const ALIGN: usize> Clone for NdrPtr<T, ALIGN>
 where
     T: BinRead + BinWrite + Clone,
 {
@@ -233,6 +205,18 @@ where
             Self::Uninit => Self::Uninit,
             Self::RefIdRead(ref_id) => Self::RefIdRead(*ref_id),
             Self::Resolved(value) => Self::Resolved(value.clone()),
+        }
+    }
+}
+
+impl<T, const ALIGN: usize> NdrPtr<T, ALIGN>
+where
+    T: BinRead + BinWrite,
+{
+    pub(crate) fn into_value(self) -> Option<T> {
+        match self {
+            Self::Resolved(value) => value.map(|value| value.value),
+            _ => unreachable!("NDR pointer must be resolved"),
         }
     }
 }

@@ -1,6 +1,7 @@
 use binrw::prelude::*;
 use std::ops::{Deref, DerefMut};
 
+pub const NDR32_ALIGNMENT: usize = 4;
 pub const NDR64_ALIGNMENT: usize = 8;
 
 /// Asserts that the writer is aligned to NDR64 alignment.
@@ -13,7 +14,7 @@ pub fn debug_assert_aligned<W: std::io::Seek>(stream: &mut W) -> binrw::BinResul
     Ok(())
 }
 
-/// A trait for types that are aligned according to NDR64 rules.
+/// A trait for types that handle their NDR alignment.
 pub trait NdrAligned {}
 /// Writes the inner value, and aligns the writer to
 /// the NDR alignment BEFORE writing the value.

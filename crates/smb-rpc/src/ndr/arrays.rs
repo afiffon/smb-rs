@@ -1,23 +1,23 @@
 use std::ops::Deref;
 use std::ops::DerefMut;
 
-use super::align::*;
 use super::ptr::*;
+use super::{NdrWord, align::*};
 use binrw::prelude::*;
 
 /// Array NDR structure.
 ///
 /// Each item in the array is assured to be aligned properly in the NDR buffer.
 #[derive(Debug, PartialEq, Eq)]
-pub struct NdrArray<E>
+pub struct NdrArray<E, const ALIGN: usize = NDR64_ALIGNMENT, const EXACT_COUNT: bool = false>
 where
     for<'a> E:
         BinRead<Args<'a> = (Option<&'a E>,)> + BinWrite<Args<'a> = (NdrPtrWriteStage,)> + 'static,
 {
-    pub data: Vec<NdrAlign<E>>,
+    pub data: Vec<NdrAlign<E, ALIGN>>,
 }
 
-impl<E> BinRead for NdrArray<E>
+impl<E, const ALIGN: usize, const EXACT_COUNT: bool> BinRead for NdrArray<E, ALIGN, EXACT_COUNT>
 where
     for<'a> E:
         BinRead<Args<'a> = (Option<&'a E>,)> + BinWrite<Args<'a> = (NdrPtrWriteStage,)> + 'static,
@@ -30,33 +30,32 @@ where
         args: Self::Args<'_>,
     ) -> binrw::BinResult<Self> {
         // Begin by reading the count of elements in the array.
-        let max_count = *NdrAlign::<u64>::read_options(reader, endian, ())?;
+        let NdrWord(max_count) = NdrWord::<ALIGN>::read_options(reader, endian, ())?;
         // First read: direct data (ptr refs & actual data)
         let count = args.0;
-        // TODO: Test if that's real, and generally --should we just use `max_count`?
-        if count > max_count {
+        if count > max_count || (EXACT_COUNT && count != max_count) {
             return Err(binrw::Error::AssertFail {
                 pos: reader.stream_position()?,
                 message: format!(
-                    "NdrArray read count requested ({count}) is more than the array's max count ({max_count})"
+                    "NDR conformant count {max_count} is incompatible with the declared count {count}"
                 ),
             });
         }
-        let mut data = Vec::with_capacity(count as usize);
+        let mut data = Vec::new();
         for _ in 0..count {
-            data.push(NdrAlign::<E>::read_options(reader, endian, (None,))?);
+            data.push(NdrAlign::<E, ALIGN>::read_options(reader, endian, (None,))?);
         }
         // Second read: ptr values
-        let mut resolved = Vec::with_capacity(count as usize);
+        let mut resolved = Vec::with_capacity(data.len());
         for refs_only in &data {
-            let ptr_value = NdrAlign::<E>::read_options(reader, endian, (Some(refs_only),))?;
+            let ptr_value = NdrAlign::<E, ALIGN>::read_options(reader, endian, (Some(refs_only),))?;
             resolved.push(ptr_value);
         }
         Ok(Self { data: resolved })
     }
 }
 
-impl<E> BinWrite for NdrArray<E>
+impl<E, const ALIGN: usize, const EXACT_COUNT: bool> BinWrite for NdrArray<E, ALIGN, EXACT_COUNT>
 where
     for<'a> E:
         BinRead<Args<'a> = (Option<&'a E>,)> + BinWrite<Args<'a> = (NdrPtrWriteStage,)> + 'static,
@@ -71,7 +70,7 @@ where
     ) -> binrw::BinResult<()> {
         // Max count:
         let max_count = self.data.len() as u64;
-        Ndr64Align::from(max_count).write_options(writer, endian, ())?;
+        NdrWord::<ALIGN>(max_count).write_options(writer, endian, ())?;
         // First write: direct data (ptr refs)
         for item in &self.data {
             item.write_options(writer, endian, (NdrPtrWriteStage::ArraySupportWriteRefId,))?;
@@ -84,13 +83,14 @@ where
     }
 }
 
-impl<E> NdrAligned for NdrArray<E> where
+impl<E, const ALIGN: usize, const EXACT_COUNT: bool> NdrAligned for NdrArray<E, ALIGN, EXACT_COUNT> where
     for<'a> E:
         BinRead<Args<'a> = (Option<&'a E>,)> + BinWrite<Args<'a> = (NdrPtrWriteStage,)> + 'static
 {
 }
 
-impl<E> From<Vec<E>> for NdrArray<E>
+impl<E, const ALIGN: usize, const EXACT_COUNT: bool> From<Vec<E>>
+    for NdrArray<E, ALIGN, EXACT_COUNT>
 where
     for<'a> E:
         BinRead<Args<'a> = (Option<&'a E>,)> + BinWrite<Args<'a> = (NdrPtrWriteStage,)> + 'static,
@@ -102,19 +102,19 @@ where
     }
 }
 
-impl<E> Deref for NdrArray<E>
+impl<E, const ALIGN: usize, const EXACT_COUNT: bool> Deref for NdrArray<E, ALIGN, EXACT_COUNT>
 where
     for<'a> E:
         BinRead<Args<'a> = (Option<&'a E>,)> + BinWrite<Args<'a> = (NdrPtrWriteStage,)> + 'static,
 {
-    type Target = [NdrAlign<E>];
+    type Target = [NdrAlign<E, ALIGN>];
 
     fn deref(&self) -> &Self::Target {
         &self.data
     }
 }
 
-impl<E> DerefMut for NdrArray<E>
+impl<E, const ALIGN: usize, const EXACT_COUNT: bool> DerefMut for NdrArray<E, ALIGN, EXACT_COUNT>
 where
     for<'a> E:
         BinRead<Args<'a> = (Option<&'a E>,)> + BinWrite<Args<'a> = (NdrPtrWriteStage,)> + 'static,
@@ -129,14 +129,14 @@ where
 ///
 /// See example usage in the tests below.
 #[derive(Debug, PartialEq, Eq)]
-pub struct NdrArrayStructureElement<T>
+pub struct NdrArrayStructureElement<T, const ALIGN: usize = NDR64_ALIGNMENT>
 where
     T: BinRead + BinWrite + 'static,
 {
-    val: NdrAlign<T>,
+    val: NdrAlign<T, ALIGN>,
 }
 
-impl<T> BinRead for NdrArrayStructureElement<T>
+impl<T, const ALIGN: usize> BinRead for NdrArrayStructureElement<T, ALIGN>
 where
     T: BinRead<Args<'static> = ()> + BinWrite + Clone + 'static,
 {
@@ -152,14 +152,14 @@ where
                 val: (*prev).clone().into(),
             }),
             None => {
-                let val = NdrAlign::<T>::read_options(reader, endian, ())?;
+                let val = NdrAlign::<T, ALIGN>::read_options(reader, endian, ())?;
                 Ok(Self { val })
             }
         }
     }
 }
 
-impl<T> BinWrite for NdrArrayStructureElement<T>
+impl<T, const ALIGN: usize> BinWrite for NdrArrayStructureElement<T, ALIGN>
 where
     for<'a> T: BinWrite<Args<'a> = ()> + BinRead + Clone + 'static,
 {
@@ -175,7 +175,7 @@ where
     }
 }
 
-impl<T> From<T> for NdrArrayStructureElement<T>
+impl<T, const ALIGN: usize> From<T> for NdrArrayStructureElement<T, ALIGN>
 where
     T: BinRead + BinWrite + Clone + 'static,
 {
@@ -185,20 +185,23 @@ where
         }
     }
 }
-impl<T> NdrAligned for NdrArrayStructureElement<T> where T: BinRead + BinWrite + Clone + 'static {}
+impl<T, const ALIGN: usize> NdrAligned for NdrArrayStructureElement<T, ALIGN> where
+    T: BinRead + BinWrite + Clone + 'static
+{
+}
 
-impl<T> Deref for NdrArrayStructureElement<T>
+impl<T, const ALIGN: usize> Deref for NdrArrayStructureElement<T, ALIGN>
 where
     T: BinRead + BinWrite + Clone + 'static,
 {
-    type Target = NdrAlign<T>;
+    type Target = NdrAlign<T, ALIGN>;
 
     fn deref(&self) -> &Self::Target {
         &self.val
     }
 }
 
-impl<T> DerefMut for NdrArrayStructureElement<T>
+impl<T, const ALIGN: usize> DerefMut for NdrArrayStructureElement<T, ALIGN>
 where
     T: BinRead + BinWrite + Clone + 'static,
 {
@@ -207,7 +210,7 @@ where
     }
 }
 
-impl<T> Default for NdrArrayStructureElement<T>
+impl<T, const ALIGN: usize> Default for NdrArrayStructureElement<T, ALIGN>
 where
     T: BinRead + BinWrite + Clone + Default + 'static,
 {
@@ -218,7 +221,7 @@ where
     }
 }
 
-impl<T> Clone for NdrArrayStructureElement<T>
+impl<T, const ALIGN: usize> Clone for NdrArrayStructureElement<T, ALIGN>
 where
     T: BinRead + BinWrite + Clone + 'static,
 {

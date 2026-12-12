@@ -1,13 +1,37 @@
 use binrw::prelude::*;
 use maybe_async::*;
 
-use crate::pdu::DceRpcSyntaxId;
+use crate::{ndr64::NDR64_SYNTAX_ID, pdu::DceRpcSyntaxId};
+use smb_dtyp::make_guid;
+
+pub const NDR32_SYNTAX_ID: DceRpcSyntaxId = DceRpcSyntaxId {
+    uuid: make_guid!("8a885d04-1ceb-11c9-9fe8-08002b104860"),
+    version: 2,
+};
+
+/// NDR transfer syntax for the agreed presentation context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferSyntax {
+    Ndr64,
+    Ndr32,
+}
+
+impl TransferSyntax {
+    pub fn syntax_id(self) -> DceRpcSyntaxId {
+        match self {
+            Self::Ndr64 => NDR64_SYNTAX_ID,
+            Self::Ndr32 => NDR32_SYNTAX_ID,
+        }
+    }
+}
 
 pub trait RpcInterface<T>
 where
     T: BoundRpcConnection,
 {
     const SYNTAX_ID: DceRpcSyntaxId;
+    /// Supported transfer syntaxes in order of preference.
+    const TRANSFER_SYNTAXES: &'static [TransferSyntax] = &[TransferSyntax::Ndr64];
     fn new(bound_pipe: T) -> Self;
 }
 
@@ -33,6 +57,10 @@ pub trait RpcCall: for<'a> BinWrite<Args<'a> = ()> {
 #[maybe_async(AFIT)]
 #[allow(async_fn_in_trait)]
 pub trait BoundRpcConnection {
+    fn transfer_syntax(&self) -> TransferSyntax {
+        TransferSyntax::Ndr64
+    }
+
     async fn send_receive<S>(&mut self, stub_input: S) -> crate::Result<S::ResponseType>
     where
         S: RpcCall,

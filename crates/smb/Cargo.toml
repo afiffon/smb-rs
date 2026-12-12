@@ -135,7 +135,8 @@ __debug-dump-keys = []
 
 # Tests
 test-multichannel = []
-test-ndr64 = []
+test-rpc = []
+test-ndr64 = ["test-rpc"]
 test-quic = []
 test-rdma = []
 
