@@ -114,9 +114,10 @@ impl TcpTransport {
     /// - anything else stays [`TransportError::IoError`].
     fn map_tcp_error(&self, e: io::Error) -> TransportError {
         #[cfg(not(feature = "async"))]
-        if is_read_timeout_kind(e.kind()) {
+        if is_read_timeout_kind(e.kind())
+            && let Some(timeout) = self.read_timeout().ok().flatten()
+        {
             log::trace!("Read timed out: {e}");
-            let timeout = self.read_timeout().ok().flatten().unwrap_or_default();
             return TransportError::ReadTimeout(timeout);
         }
         if is_connection_closed_kind(e.kind()) {
@@ -354,15 +355,33 @@ mod tests {
         ));
     }
 
-    /// Unix reports a socket read timeout as `WouldBlock` (Windows as `TimedOut`).
+    /// A read-timeout error kind (`WouldBlock` on Unix, `TimedOut` on Windows) is a
+    /// `ReadTimeout` only when a read timeout is set. Without one, `TimedOut` is the
+    /// connection timing out, which Windows also reports for a dropped connection.
     #[cfg(not(feature = "async"))]
     #[test]
-    fn read_timeout_maps_to_read_timeout() {
-        let transport = TcpTransport::new(Duration::from_secs(1));
+    fn read_timeout_needs_a_configured_timeout() {
+        let (addr, server) = serve(vec![], Duration::ZERO, Duration::from_secs(5));
+        let mut transport = TcpTransport::new(Duration::from_secs(5));
+        transport.connect("localhost", addr).unwrap();
+        let timeout_kind = if cfg!(windows) {
+            io::ErrorKind::TimedOut
+        } else {
+            io::ErrorKind::WouldBlock
+        };
+
         assert!(matches!(
-            transport.map_tcp_error(io::ErrorKind::WouldBlock.into()),
-            TransportError::ReadTimeout(_)
+            transport.map_tcp_error(io::ErrorKind::TimedOut.into()),
+            TransportError::NotConnected
         ));
+        transport
+            .set_read_timeout(Duration::from_millis(500))
+            .unwrap();
+        assert!(matches!(
+            transport.map_tcp_error(timeout_kind.into()),
+            TransportError::ReadTimeout(d) if d == Duration::from_millis(500)
+        ));
+        drop(server);
     }
 
     /// Shutting down the write half must end a read blocked on the read half at once.

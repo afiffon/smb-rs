@@ -43,7 +43,7 @@ impl AsyncBackend {
 
         // Cleanup
         log::debug!("Cleaning up worker loop.");
-        worker.receive_loop_finished().await;
+        worker.stop_and_fail_waiters().await;
     }
 
     async fn loop_send(

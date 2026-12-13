@@ -282,8 +282,11 @@ The receive loop calls `rtransport.receive()` and passes the result to
      then sent to a dropped receiver, so `send_notify` fails with
      `MessageProcessingError`, which the receive loop logs.
 
-When a receive loop exits, for any reason, the backend calls
-`ParallelWorker::receive_loop_finished()` (`base.rs`). Under the `state`
+`ParallelWorker::stop()` calls `ParallelWorker::stop_and_fail_waiters()`
+(`base.rs`) before it stops the backend, and the backend calls it again
+when a receive loop exits, for any reason. Releasing waiters in `stop()`
+first means a stuck backend thread (for example a send blocked on a peer
+that stopped reading) cannot keep them waiting. Under the `state`
 lock, it sets `ParallelWorker.stopped` and sends `Err(ConnectionStopped)` to
 every registered waiter. Because `receive_next` checks `stopped` under the
 same lock, a racing call either sees the flag or is drained, and later
@@ -318,7 +321,7 @@ is set or the channel disconnects). The notification path does not use
           Err(e) => log::error!(...),
       }
   }
-  self.worker.receive_loop_finished(); // stopped = true, fail waiters
+  self.worker.stop_and_fail_waiters(); // stopped = true, fail waiters
   if closed_by_server { self.worker.sender.send(None); } // wake the send thread
   ```
 
@@ -342,7 +345,7 @@ is set or the channel disconnects). The notification path does not use
   joins both threads.
 - The backend has its **own** `stopped: AtomicBool`, separate from
   `ParallelWorker.stopped`. The receive loop's exit sets
-  `ParallelWorker.stopped` through `receive_loop_finished()`.
+  `ParallelWorker.stopped` through `stop_and_fail_waiters()`.
 
 ### `AsyncBackend` (`async`): `parallel/async_backend.rs`
 
@@ -356,7 +359,7 @@ is set or the channel disconnects). The notification path does not use
 - `loop_receive`: on `ConnectionStopped` (the token was cancelled, or the
   server closed the connection) it cancels the token if it isn't already,
   which also stops the send loop, and breaks. Otherwise it logs. Then it
-  calls `receive_loop_finished()`.
+  calls `stop_and_fail_waiters()`.
 - `loop_send`: `select!` on `send_channel.recv()` or cancellation. After
   the loop it calls `send_channel.close()`, so later `ParallelWorker::send`
   calls fail fast with `ConnectionStopped`, and then
@@ -409,10 +412,12 @@ length, and all later messages are misparsed.
   section 11.1).
 - `map_tcp_error` is the only place the TCP transport inspects I/O error
   kinds. A closed connection (`ConnectionAborted`, `ConnectionReset`,
-  `BrokenPipe`, `NotConnected`, `UnexpectedEof`, and `TimedOut` on Unix)
-  becomes `TransportError::NotConnected`. A socket read timeout
-  (`WouldBlock` on Unix, `TimedOut` on Windows; sync only) becomes
-  `TransportError::ReadTimeout(read_timeout)`. Everything else stays
+  `BrokenPipe`, `NotConnected`, `UnexpectedEof`, `TimedOut`) becomes
+  `TransportError::NotConnected`. A socket read timeout (`WouldBlock` on
+  Unix, `TimedOut` on Windows; sync only) becomes
+  `TransportError::ReadTimeout(read_timeout)`, but only when a read timeout
+  is set: Windows also reports a connection dropped by the network as
+  `TimedOut`, and `multi_threaded` sets no read timeout. Everything else stays
   `TransportError::IoError(e)`. Connect errors go through
   `map_connect_error`, which gives `ConnectTimeout(timeout)`.
 - `shutdown` (both modes): shuts down both directions of the socket. Sync
@@ -474,27 +479,27 @@ Entry points:
   - async (`connection.rs:864-878`): `stop_notify()`, then
     `tokio::task::spawn(async move { worker.stop().await.ok() })`. That call
     requires a running tokio runtime at drop time.
-- `ParallelWorker::stop` (`base.rs:237-251`): sets `ParallelWorker.stopped`,
-  `take()`s the backend (a second call returns
+- `ParallelWorker::stop` (`base.rs`): calls `stop_and_fail_waiters()`
+  (sets `ParallelWorker.stopped` and fails every waiter), `take()`s the backend (a second call returns
   `InvalidState("No backend present for worker.")`), then calls
   `backend.stop()`.
 
 Order of events for `ThreadingBackend` on a user-initiated stop:
 
-1. `ParallelWorker.stopped = true`.
+1. `ParallelWorker.stopped = true`, and every waiter gets `ConnectionStopped`.
 2. `ThreadingBackend.stopped = true`. The handles are taken.
 3. `sender.send(None)`. The send thread receives `None`, and
    `outgoing_data_callback` sees `stopped()` and returns `ConnectionStopped`,
    so the loop exits and calls `wtransport.shutdown()`.
 4. The receive thread's blocked read returns `ConnectionStopped`. The
    backend was already stopped, so it exits quietly and calls
-   `receive_loop_finished()`.
+   `stop_and_fail_waiters()`.
 5. Both threads are joined.
 
 Stop caused by the connection dying (no user stop):
 
 - **multi_threaded**: on `ConnectionStopped`, the receive loop sets
-  `ThreadingBackend.stopped`, exits, and calls `receive_loop_finished()`,
+  `ThreadingBackend.stopped`, exits, and calls `stop_and_fail_waiters()`,
   which sets `ParallelWorker.stopped` and fails all waiters. Later `send()`
   and `receive_next()` calls return `ConnectionStopped` at once. It then
   sends `None` to wake the send thread, which exits and shuts the socket
@@ -505,7 +510,7 @@ Stop caused by the connection dying (no user stop):
 - **single_threaded**: a closed connection converts to `ConnectionStopped`;
   `SingleWorker` then drops the transport, so later calls fail at once.
 - **async**: `ConnectionStopped` in either loop cancels the shared token,
-  so both loops exit. The receive loop calls `receive_loop_finished()`. The
+  so both loops exit. The receive loop calls `stop_and_fail_waiters()`. The
   send loop closes the channel and shuts the connection down.
 
 ## 10. Error kinds
@@ -569,7 +574,7 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
 - **Slow failure.** When a loop exited by itself, it drained only the waiters
   registered at that moment. `ParallelWorker.stopped` stayed `false`, so a
   later `receive_next` waited the full timeout, and in `multi_threaded`
-  `send()` still succeeded. **Fix:** `receive_loop_finished()` sets
+  `send()` still succeeded. **Fix:** `stop_and_fail_waiters()` sets
   `ParallelWorker.stopped` and drains under the `state` lock, and `send()`
   checks `stopped` first. `receive_next` still returns a response that was
   buffered in `pending` before the stop, and fails only waits with nothing

@@ -167,18 +167,22 @@ where
         Ok(())
     }
 
-    /// Called by the backend when its receive loop exits, for any reason.
+    /// Marks the worker as stopped and fails every waiting receiver with
+    /// [`Error::ConnectionStopped`].
     ///
-    /// No response can arrive after this point, so the worker is marked as stopped and every
-    /// waiting receiver is failed with [`Error::ConnectionStopped`]. Both happen under the state
+    /// Called by [`stop`][Worker::stop] before it stops the backend, so waiters are released
+    /// even if a backend thread is stuck (e.g. a send blocked on a peer that stopped reading),
+    /// and by the backends when their receive loop exits, after which no response can arrive. Both happen under the state
     /// lock, so a [`receive_next`][Worker::receive_next] call either sees the stopped flag or is
     /// woken here, and never waits for its full timeout on a dead connection.
-    pub(crate) async fn receive_loop_finished(&self) {
+    pub(crate) async fn stop_and_fail_waiters(&self) {
         match self.state.lock().await {
             Ok(mut state) => {
                 self.stopped.store(true, Ordering::SeqCst);
-                for (_, tx) in state.awaiting.drain() {
-                    let _ = T::send_notify(tx, Err(Error::ConnectionStopped));
+                for (msg_id, tx) in state.awaiting.drain() {
+                    if let Err(e) = T::send_notify(tx, Err(Error::ConnectionStopped)) {
+                        log::debug!("Waiter for message {msg_id} already gone: {e}");
+                    }
                 }
             }
             Err(_) => self.stopped.store(true, Ordering::SeqCst),
@@ -253,8 +257,7 @@ where
     }
 
     async fn stop(&self) -> crate::Result<()> {
-        self.stopped
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.stop_and_fail_waiters().await;
         {
             self.backend_impl
                 .lock()
@@ -410,7 +413,7 @@ pub(crate) mod tests {
             .unwrap()
             .pending
             .insert(1, Err(Error::InvalidState("buffered".to_string())));
-        worker.receive_loop_finished().await;
+        worker.stop_and_fail_waiters().await;
 
         let options = |msg_id| ReceiveOptions {
             msg_id,
@@ -420,5 +423,29 @@ pub(crate) mod tests {
         assert!(matches!(buffered, Err(Error::InvalidState(ref m)) if m == "buffered"));
         let missing = worker.receive_next(&options(2)).await;
         assert!(matches!(missing, Err(Error::ConnectionStopped)));
+    }
+    /// `stop()` releases waiters itself, before stopping the backend, so a backend thread
+    /// that is stuck (here: no backend at all) cannot keep them waiting.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn stop_releases_waiters_before_stopping_the_backend() {
+        let (sender, _receiver) = Backend::make_send_channel_pair();
+        let worker = worker_for_test::<Backend>(sender);
+        let (notifier, waiter) = Backend::make_notifier_awaiter_pair();
+        worker
+            .state
+            .lock()
+            .await
+            .unwrap()
+            .awaiting
+            .insert(1, notifier);
+
+        // Fails with no backend to stop, after releasing the waiter.
+        let stop = worker.stop().await;
+        assert!(stop.is_err());
+        let result = Backend::wait_on_waiter(waiter, std::time::Duration::from_secs(5)).await;
+        assert!(
+            matches!(result, Err(Error::ConnectionStopped)),
+            "{result:?}"
+        );
     }
 }

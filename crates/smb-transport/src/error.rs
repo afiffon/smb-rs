@@ -36,22 +36,23 @@ pub enum TransportError {
     RdmaError(#[from] crate::rdma::RdmaError),
 }
 
-/// Whether an I/O error kind is a socket read timeout: [`std::io::ErrorKind::WouldBlock`]
-/// on Unix, [`std::io::ErrorKind::TimedOut`] on Windows. On Unix, `TimedOut` means the
-/// connection itself timed out, so it is a closed connection there.
+/// Whether an I/O error kind can be a socket read timeout: [`std::io::ErrorKind::WouldBlock`]
+/// on Unix, [`std::io::ErrorKind::TimedOut`] on Windows. It is one only if a read timeout
+/// is set: Windows also reports a connection dropped by the network as `TimedOut`.
 #[cfg(not(feature = "async"))]
 pub(crate) fn is_read_timeout_kind(kind: std::io::ErrorKind) -> bool {
     kind == std::io::ErrorKind::WouldBlock
         || (cfg!(windows) && kind == std::io::ErrorKind::TimedOut)
 }
 
-/// Whether an I/O error kind means the connection is gone.
+/// Whether an I/O error kind means the connection is gone. `TimedOut` here is the
+/// connection timing out; check for a read timeout first (see [`is_read_timeout_kind`]).
 pub(crate) fn is_connection_closed_kind(kind: std::io::ErrorKind) -> bool {
     use std::io::ErrorKind::*;
     matches!(
         kind,
-        ConnectionAborted | ConnectionReset | BrokenPipe | NotConnected | UnexpectedEof
-    ) || (!cfg!(windows) && kind == TimedOut)
+        ConnectionAborted | ConnectionReset | BrokenPipe | NotConnected | UnexpectedEof | TimedOut
+    )
 }
 
 pub type Result<T> = std::result::Result<T, TransportError>;

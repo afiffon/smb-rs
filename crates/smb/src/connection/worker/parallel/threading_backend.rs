@@ -54,7 +54,7 @@ impl ThreadingBackend {
             }
         }
         log::debug!("Receive loop finished. Cleaning up.");
-        self.worker.receive_loop_finished();
+        self.worker.stop_and_fail_waiters();
         // The worker is stopped now, so waking the send thread ends its loop, which then
         // shuts the connection down, as `stop` would.
         if closed_by_server && self.worker.sender.send(None).is_err() {
