@@ -42,6 +42,10 @@ rand = "0.8.5"
 log = "0.4.35"
 # Tests
 const_format = "0.2"
+rcgen = "0.14"
+
+# Crypto
+sha2 = "0.11"
 
 # Async
 tokio = { version = "1.54.2" }
