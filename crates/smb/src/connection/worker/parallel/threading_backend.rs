@@ -1,5 +1,7 @@
 use crate::{error::*, sync_helpers::*};
-use smb_transport::{IoVec, SmbTransport, SmbTransportRead, SmbTransportWrite};
+use smb_transport::{
+    IoVec, SmbTransport, SmbTransportRead, SmbTransportShutdown, SmbTransportWrite,
+};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -24,6 +26,10 @@ pub struct ThreadingBackend {
     /// The loops' handles for the worker.
     loop_handles: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
     stopped: AtomicBool,
+
+    /// Closes the connection from outside the loop threads, which may be blocked in a read
+    /// or a write. `stop` uses it.
+    connection: Box<dyn SmbTransportShutdown>,
 }
 
 impl ThreadingBackend {
@@ -55,7 +61,8 @@ impl ThreadingBackend {
     /// Receives messages until the connection closes or the backend is stopped.
     ///
     /// `receive()` blocks with no read timeout, like the async backend's receive task.
-    /// The send loop wakes it on stop by shutting the connection down (see [`Self::loop_send`]).
+    /// Closing the connection wakes it: `stop` does that through the shutdown handle, and
+    /// the send loop does it when it ends (see [`Self::loop_send`]).
     fn loop_receive(&self, mut rtransport: Box<dyn SmbTransportRead>) {
         let mut closed_by_server = false;
         while !self.is_cancelled() {
@@ -97,7 +104,8 @@ impl ThreadingBackend {
                 }
             }
         }
-        // Wake the receive thread, which is blocked reading the same connection.
+        // Close the connection. If the send loop ended on its own (a send failed), this
+        // wakes the receive thread, which is blocked reading the same connection.
         if let Err(e) = wtransport.shutdown() {
             log::debug!("Failed to shut down the connection: {e}");
         }
@@ -134,15 +142,17 @@ impl MultiWorkerBackend for ThreadingBackend {
         Self: std::fmt::Debug,
         Self::AwaitingNotifier: std::fmt::Debug,
     {
+        let connection = transport.shutdown_handle()?;
+        let (rtransport, wtransport) = transport.split()?;
         let backend = Arc::new(Self {
             worker,
             loop_handles: Mutex::new(None),
             stopped: AtomicBool::new(false),
+            connection,
         });
 
         // Start the worker loops - send and receive.
         let backend_receive = backend.clone();
-        let (rtransport, wtransport) = transport.split()?;
         let backend_send = backend.clone();
 
         let handle1 = std::thread::spawn(move || backend_receive.loop_receive(rtransport));
@@ -170,6 +180,12 @@ impl MultiWorkerBackend for ThreadingBackend {
         // (e.g. the connection was closed), the channel is closed and there is nothing to wake.
         if self.worker.sender.send(SendLoopMessage::Stop).is_err() {
             log::debug!("Send loop already exited; nothing to wake.");
+        }
+        // The send thread may be blocked in a write (the peer stopped reading) and never see
+        // the message, and the receive thread is blocked in a read. Closing the connection
+        // from here ends both, without relying on either loop to make progress.
+        if let Err(e) = self.connection.shutdown() {
+            log::debug!("Failed to shut down the connection: {e}");
         }
 
         // Join the threads.

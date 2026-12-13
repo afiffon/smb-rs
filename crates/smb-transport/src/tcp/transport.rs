@@ -1,3 +1,5 @@
+#[cfg(not(feature = "async"))]
+use crate::SmbTransportShutdown;
 use crate::error::*;
 use crate::{SmbTransport, SmbTransportRead, SmbTransportWrite};
 
@@ -28,6 +30,8 @@ type TcpWrite = tcp::OwnedWriteHalf;
 type TcpRead = TcpStream;
 #[cfg(not(feature = "async"))]
 type TcpWrite = TcpStream;
+
+#[derive(Debug)]
 pub struct TcpTransport {
     reader: Option<TcpRead>,
     writer: Option<TcpWrite>,
@@ -171,6 +175,30 @@ impl SmbTransport for TcpTransport {
             .peer_addr()
             .map_err(Into::into)
     }
+
+    /// A handle on a clone of the socket.
+    #[cfg(not(feature = "async"))]
+    fn shutdown_handle(&self) -> Result<Box<dyn SmbTransportShutdown>> {
+        let writer = self.writer.as_ref().ok_or(TransportError::NotConnected)?;
+        Ok(Box::new(TcpShutdownHandle(TcpTransport {
+            reader: None,
+            writer: Some(writer.try_clone()?),
+            timeout: self.timeout,
+        })))
+    }
+}
+
+/// The [`SmbTransportShutdown`] of a [`TcpTransport`]: a transport that owns only a clone
+/// of the socket.
+#[cfg(not(feature = "async"))]
+#[derive(Debug)]
+struct TcpShutdownHandle(TcpTransport);
+
+#[cfg(not(feature = "async"))]
+impl SmbTransportShutdown for TcpShutdownHandle {
+    fn shutdown(&self) -> Result<()> {
+        self.0.shutdown_socket()
+    }
 }
 
 #[maybe_async]
@@ -183,9 +211,16 @@ impl SmbTransportWrite for TcpTransport {
         Ok(())
     }
 
-    /// Shuts down both directions of the socket. Both halves share it, so this also ends
-    /// a read blocked on the read half.
     async fn shutdown(&mut self) -> Result<()> {
+        self.shutdown_socket()
+    }
+}
+
+impl TcpTransport {
+    /// Shuts down both directions of the socket. Both halves, and a
+    /// [shutdown handle](SmbTransport::shutdown_handle), share it, so this also ends a read
+    /// blocked on the read half.
+    fn shutdown_socket(&self) -> Result<()> {
         let writer = self.writer.as_ref().ok_or(TransportError::NotConnected)?;
         #[cfg(feature = "async")]
         let result = socket2::SockRef::from(writer.as_ref()).shutdown(std::net::Shutdown::Both);
@@ -364,6 +399,37 @@ mod tests {
             matches!(result, Err(TransportError::NotConnected)),
             "{result:?}"
         );
+        drop(server);
+    }
+    /// A shutdown handle taken before `split` ends a read blocked on the read half and a
+    /// write blocked on the write half (the peer doesn't read) at once, from another thread.
+    /// The `multi_threaded` worker relies on this to stop.
+    #[cfg(not(feature = "async"))]
+    #[test]
+    fn shutdown_handle_wakes_a_blocked_read_and_write() {
+        let (addr, server) = serve(vec![], Duration::ZERO, Duration::from_secs(10));
+        let mut transport = Box::new(TcpTransport::new(Duration::from_secs(5)));
+        transport.connect("localhost", addr).unwrap();
+        let handle = transport.shutdown_handle().unwrap();
+        let (mut rtransport, mut wtransport) = transport.split().unwrap();
+
+        let reader = std::thread::spawn(move || rtransport.receive().map(|_| ()));
+        // More than the socket buffers hold, so the write blocks.
+        let writer = std::thread::spawn(move || wtransport.send_raw(&vec![0; 64 << 20]));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!reader.is_finished() && !writer.is_finished());
+
+        let start = std::time::Instant::now();
+        handle.shutdown().unwrap();
+        for result in [reader.join().unwrap(), writer.join().unwrap()] {
+            assert!(
+                matches!(result, Err(TransportError::NotConnected)),
+                "{result:?}"
+            );
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // A second shutdown is not an error.
+        handle.shutdown().unwrap();
         drop(server);
     }
 }

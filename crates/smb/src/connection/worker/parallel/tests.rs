@@ -15,6 +15,7 @@ use crate::{
     },
     msg_handler::OutgoingMessage,
 };
+use smb_transport::IoVec;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -92,6 +93,15 @@ async fn assert_loops_end(worker: &ParallelWorker) {
     }
 }
 
+/// Queues a message large enough to fill the socket buffers of a peer that doesn't read,
+/// so the send loop blocks in the middle of writing it.
+#[maybe_async::maybe_async]
+async fn queue_blocking_send(worker: &ParallelWorker) {
+    let message = IoVec::from(vec![0u8; 64 << 20]);
+    let queued = worker.sender.send(Backend::wrap_msg_to_send(message)).await;
+    assert!(queued.is_ok());
+}
+
 /// How a case ends the connection.
 #[derive(Debug, Clone, Copy)]
 enum End {
@@ -108,6 +118,8 @@ enum Client {
     Waits,
     /// Sends a request, so the server can reset the connection.
     SendsRequest,
+    /// Queues a send that blocks because the server doesn't read.
+    SendBlocks,
 }
 
 struct Case {
@@ -159,6 +171,10 @@ fn cases() -> Vec<Case> {
             client: Client::SendsRequest,
             ..case("RST", vec![Step::WaitForData], End::ServerCloses)
         },
+        Case {
+            client: Client::SendBlocks,
+            ..case("send blocked", vec![Step::Pause(HOLD)], End::UserStop)
+        },
     ]
 }
 
@@ -179,6 +195,7 @@ async fn stop_and_close_release_waiters_and_end_both_loops() {
                     .await;
                 assert!(sent.is_ok(), "{name}: {sent:?}");
             }
+            Client::SendBlocks => queue_blocking_send(&worker).await,
         }
         // Let the waiter register and the server act.
         sleep(Duration::from_millis(200)).await;

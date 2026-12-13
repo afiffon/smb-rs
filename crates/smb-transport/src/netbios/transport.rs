@@ -99,6 +99,11 @@ impl SmbTransport for NetBiosTransport {
     fn remote_address(&self) -> Result<std::net::SocketAddr> {
         self.tcp.remote_address()
     }
+
+    #[cfg(not(feature = "async"))]
+    fn shutdown_handle(&self) -> Result<Box<dyn crate::SmbTransportShutdown>> {
+        self.tcp.shutdown_handle()
+    }
 }
 
 #[maybe_async]

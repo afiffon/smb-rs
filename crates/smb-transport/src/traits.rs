@@ -22,6 +22,25 @@ pub trait SmbTransport: Send + SmbTransportRead + SmbTransportWrite {
 
     /// Returns the local address of the transport.
     fn remote_address(&self) -> Result<SocketAddr>;
+
+    /// For synchronous implementations, returns a handle that closes this connection from
+    /// any thread, also after [`split`][SmbTransport::split].
+    ///
+    /// This is the sync counterpart of cancelling a pending read or write future, which
+    /// async callers get for free. A thread blocked in a read or a write on either half
+    /// cannot be reached otherwise. The `multi_threaded` worker uses it to stop.
+    #[cfg(not(feature = "async"))]
+    fn shutdown_handle(&self) -> Result<Box<dyn SmbTransportShutdown>>;
+}
+
+/// Closes a connection from any thread. See [`SmbTransport::shutdown_handle`].
+#[cfg(not(feature = "async"))]
+pub trait SmbTransportShutdown: Send + Sync + std::fmt::Debug {
+    /// Closes the connection in both directions, as [`SmbTransportWrite::shutdown`] does.
+    /// A read or a write blocked on the connection then fails with
+    /// [`TransportError::NotConnected`](crate::TransportError::NotConnected).
+    /// A connection that is already closed is not an error.
+    fn shutdown(&self) -> Result<()>;
 }
 
 #[maybe_async::maybe_async]

@@ -104,15 +104,15 @@ impl AsyncBackend {
         rtransport: &mut dyn SmbTransportRead,
         worker: &Arc<ParallelWorker<Self>>,
     ) -> crate::Result<()> {
+        // Race the whole step, not only the read, so stop never waits for a step that is stuck
+        // (e.g. passing a notification to a full channel). Dropping a step halfway is fine:
+        // the connection is going away.
         select! {
-            // Receive a message from the server.
-            message_from_server = rtransport.receive() => {
+            result = async {
+                let message_from_server = rtransport.receive().await;
                 worker.incoming_data_callback(message_from_server).await
-            }
-            // Cancel the loop.
-            _ = self.token.cancelled() => {
-                Err(Error::ConnectionStopped)
-            }
+            } => result,
+            _ = self.token.cancelled() => Err(Error::ConnectionStopped),
         }
     }
 
@@ -124,17 +124,18 @@ impl AsyncBackend {
         send_channel: &mut mpsc::Receiver<IoVec>,
         worker: &Arc<ParallelWorker<Self>>,
     ) -> crate::Result<()> {
+        // Race the whole step, not only taking the next message: a write blocks while the
+        // server doesn't read, and stop must not wait for it. Dropping a write halfway is
+        // fine: the connection is going away.
         select! {
-            // Send a message to the server.
-            message_to_send = send_channel.recv() => match message_to_send {
-                Some(message) => worker.outgoing_data_callback(message, wtransport).await,
-                // The channel closes only once the worker, which holds the sender, is gone.
-                None => Err(Error::ConnectionStopped),
-            },
-            // Cancel the loop.
-            _ = self.token.cancelled() => {
-                Err(Error::ConnectionStopped)
-            }
+            result = async {
+                match send_channel.recv().await {
+                    Some(message) => worker.outgoing_data_callback(message, wtransport).await,
+                    // The channel closes only once the worker, which holds the sender, is gone.
+                    None => Err(Error::ConnectionStopped),
+                }
+            } => result,
+            _ = self.token.cancelled() => Err(Error::ConnectionStopped),
         }
     }
 }
