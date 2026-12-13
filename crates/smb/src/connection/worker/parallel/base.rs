@@ -369,7 +369,10 @@ pub(crate) mod tests {
         msg_handler::{OutgoingMessage, ReceiveOptions},
         sync_helpers::{Mutex, mpsc},
     };
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64},
+    };
 
     /// Builds a worker with no backend, for unit tests of the worker and its backends.
     pub(crate) fn worker_for_test<T>(sender: mpsc::Sender<T::SendMessage>) -> ParallelWorker<T>
@@ -386,6 +389,16 @@ pub(crate) mod tests {
             stopped: AtomicBool::new(false),
             timeout: AtomicU64::new(0),
         }
+    }
+
+    /// The worker's backend, until `stop()` takes it.
+    #[maybe_async::maybe_async]
+    pub(crate) async fn backend<T>(worker: &ParallelWorker<T>) -> Option<Arc<T>>
+    where
+        T: MultiWorkerBackend + std::fmt::Debug,
+        T::AwaitingNotifier: std::fmt::Debug,
+    {
+        worker.backend_impl.lock().await.unwrap().clone()
     }
 
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]

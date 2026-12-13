@@ -18,6 +18,15 @@ pub struct ThreadingBackend {
 }
 
 impl ThreadingBackend {
+    /// Whether both loops have ended. Taken handles were joined by `stop()`.
+    #[cfg(test)]
+    pub(crate) fn loops_finished(&self) -> bool {
+        match self.loop_handles.lock().unwrap().as_ref() {
+            Some((recv, send)) => recv.is_finished() && send.is_finished(),
+            None => true,
+        }
+    }
+
     fn is_cancelled(&self) -> bool {
         self.stopped.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -201,41 +210,5 @@ impl MultiWorkerBackend for ThreadingBackend {
         mpsc::Receiver<Self::SendMessage>,
     ) {
         mpsc::channel()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn closed_response_channel_is_a_typed_disconnect() {
-        for timeout in [Duration::ZERO, Duration::from_secs(1)] {
-            let (tx, rx) = ThreadingBackend::make_notifier_awaiter_pair();
-            drop(tx);
-            let result = ThreadingBackend::wait_on_waiter(rx, timeout);
-            assert!(matches!(result, Err(Error::ConnectionStopped)));
-        }
-    }
-
-    /// Regression test for #208: once the send loop has exited (the connection died),
-    /// stopping the backend must not panic on the closed send channel.
-    #[test]
-    fn stop_after_send_loop_exited_does_not_panic() {
-        let (sender, receiver) = ThreadingBackend::make_send_channel_pair();
-        drop(receiver);
-        let backend = ThreadingBackend {
-            worker: Arc::new(super::super::base::tests::worker_for_test(sender)),
-            loop_handles: Mutex::new(Some((std::thread::spawn(|| {}), std::thread::spawn(|| {})))),
-            stopped: AtomicBool::new(false),
-        };
-        assert!(backend.stop().is_ok());
-    }
-
-    #[test]
-    fn response_timeout_is_distinct_from_disconnect() {
-        let (_tx, rx) = ThreadingBackend::make_notifier_awaiter_pair();
-        let result = ThreadingBackend::wait_on_waiter(rx, Duration::from_millis(1));
-        assert!(matches!(result, Err(Error::OperationTimeout(..))));
     }
 }

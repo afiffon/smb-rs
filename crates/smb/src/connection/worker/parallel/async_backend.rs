@@ -17,6 +17,15 @@ pub struct AsyncBackend {
 }
 
 impl AsyncBackend {
+    /// Whether both loops have ended. Taken handles were joined by `stop()`.
+    #[cfg(test)]
+    pub(crate) async fn loops_finished(&self) -> bool {
+        match self.loop_handles.lock().await.unwrap().as_ref() {
+            Some((recv, send)) => recv.is_finished() && send.is_finished(),
+            None => true,
+        }
+    }
+
     /// Internal message loop handler.
     async fn loop_receive(
         self: Arc<Self>,
@@ -216,46 +225,5 @@ impl MultiWorkerBackend for AsyncBackend {
         mpsc::Receiver<Self::SendMessage>,
     ) {
         mpsc::channel(100)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
-    async fn closed_response_channel_is_a_typed_disconnect() {
-        for timeout in [Duration::ZERO, Duration::from_secs(1)] {
-            let (tx, rx) = AsyncBackend::make_notifier_awaiter_pair();
-            drop(tx);
-            let result = AsyncBackend::wait_on_waiter(rx, timeout).await;
-            assert!(matches!(result, Err(Error::ConnectionStopped)));
-        }
-    }
-
-    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
-    async fn response_timeout_is_distinct_from_disconnect() {
-        let (_tx, rx) = AsyncBackend::make_notifier_awaiter_pair();
-        let result = AsyncBackend::wait_on_waiter(rx, Duration::from_millis(1)).await;
-        assert!(matches!(result, Err(Error::OperationTimeout(..))));
-    }
-
-    /// Counterpart of the `multi_threaded` #208 test: stopping after both loops have
-    /// already exited (the connection died) succeeds.
-    #[tokio::test]
-    async fn stop_after_loops_exited_succeeds() {
-        let backend = AsyncBackend::default();
-        let recv_loop = tokio::spawn(async {});
-        let send_loop = tokio::spawn(async {});
-        while !(recv_loop.is_finished() && send_loop.is_finished()) {
-            tokio::task::yield_now().await;
-        }
-        backend
-            .loop_handles
-            .lock()
-            .await
-            .unwrap()
-            .replace((recv_loop, send_loop));
-        assert!(backend.stop().await.is_ok());
     }
 }
