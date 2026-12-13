@@ -169,9 +169,11 @@ parallel mode, each call registers a new waiter for the same `msg_id`.
 - `send` (`:43-61`): transforms, locks the transport, and calls
   `transport.send()` inline.
 - `receive_next` (`:63-100`): locks the transport and calls
-  `transport.receive()` inline. A read timeout
-  (`TransportError::ReadTimeout`) is mapped to `Error::OperationTimeout(ReceiveNextMessage, timeout)`.
-  Any other IO error becomes `Error::IoError`. The received `message_id` **must equal**
+  `transport.receive()` inline. Transport errors convert with
+  `Error::from` (section 10): a read timeout becomes
+  `Error::OperationTimeout(ReceiveNextMessage, timeout)`, and a closed
+  connection becomes `ConnectionStopped`, after which the transport is
+  dropped so later calls fail at once. The received `message_id` **must equal**
   `options.msg_id`, otherwise it returns
   `Error::UnexpectedMessageId(got, expected)` (`:93-98`). There is no
   pending/awaiting map, so out-of-order responses are an error.
@@ -239,8 +241,8 @@ channel's receiver never sees "all senders dropped" while the backend runs.
      **after** `ParallelWorker.stopped` has been set.
 
 `send()` returns once the message is **queued**, not once it is written.
-Write errors on the send loop are only logged, except `NotConnected` (see
-below). A request whose write failed is never answered, so its waiter waits
+Write errors on the send loop are only logged, except a closed connection
+(see below). A request whose write failed is never answered, so its waiter waits
 for the full timeout.
 
 ### Receiving and routing
@@ -311,21 +313,24 @@ is set or the channel disconnects). The notification path does not use
       let next = rtransport.receive(); // blocks; no read timeout
       match self.worker.incoming_data_callback(next) {
           Ok(_) => {}
-          Err(Error::TransportError(TransportError::NotConnected)) if self.is_cancelled() => break, // our own shutdown
-          Err(Error::TransportError(TransportError::NotConnected)) => { self.stopped = true; break; }
-          Err(Error::ConnectionStopped) => break,
-          Err(e) => log::error!(...),          // includes all other IO errors
+          // A closed connection: our own shutdown, or the server closed it.
+          Err(Error::ConnectionStopped) => { closed_by_server = self.on_connection_stopped(); break; }
+          Err(e) => log::error!(...),
       }
   }
   self.worker.receive_loop_finished(); // stopped = true, fail waiters
+  if closed_by_server { self.worker.sender.send(None); } // wake the send thread
   ```
 
+  `on_connection_stopped` sets the backend's `stopped` and reports whether
+  it was already set, that is, whether `stop()` caused this.
+
 - `loop_send`: `send_channel.recv()` (blocking), then `loop_send_next`, then
-  `outgoing_data_callback`. It breaks on `NotConnected` (and sets the
-  backend's own `stopped`) or on `ConnectionStopped`. Other errors are logged
+  `outgoing_data_callback`. It breaks on `ConnectionStopped` (and sets the
+  backend's own `stopped`). Other errors are logged
   and the loop continues. **When it exits, for any reason, it calls
   `wtransport.shutdown()`**. Both halves share one OS socket, so this wakes
-  the receive thread's blocked read, which returns `NotConnected`. This is
+  the receive thread's blocked read, which returns `ConnectionStopped`. This is
   the threaded counterpart of the async backend's `CancellationToken`. When
   the loop breaks, the `mpsc::Receiver` is dropped, and every later
   `sender.send` returns `Err`.
@@ -348,12 +353,14 @@ is set or the channel disconnects). The notification path does not use
   `select! { rtransport.receive() => incoming_data_callback, token.cancelled() => Err(ConnectionStopped) }`.
   A receive future is dropped mid-message only on cancellation, which is
   shutdown, so the framing desync in section 9.1 does not occur here.
-- `loop_receive` (`:21-55`): on `NotConnected` it calls `token.cancel()`,
-  which also stops the send loop, and breaks. On `ConnectionStopped` it
-  breaks. Otherwise it logs. Then it calls `receive_loop_finished()`.
-- `loop_send` (`:57-86`): `select!` on `send_channel.recv()` or
-  cancellation. After the loop it calls `send_channel.close()`, so later
-  `ParallelWorker::send` calls fail fast with `ConnectionStopped`.
+- `loop_receive`: on `ConnectionStopped` (the token was cancelled, or the
+  server closed the connection) it cancels the token if it isn't already,
+  which also stops the send loop, and breaks. Otherwise it logs. Then it
+  calls `receive_loop_finished()`.
+- `loop_send`: `select!` on `send_channel.recv()` or cancellation. After
+  the loop it calls `send_channel.close()`, so later `ParallelWorker::send`
+  calls fail fast with `ConnectionStopped`, and then
+  `wtransport.shutdown()`, as the threaded backend does.
 - `stop` (`:166-178`): `token.cancel()`, takes the handles (or returns
   `ConnectionStopped`), and awaits both. It does not use a sentinel message
   and has no `unwrap`.
@@ -388,11 +395,11 @@ length, and all later messages are misparsed.
 
 - Async: `tokio::net::TcpStream` split into `OwnedReadHalf` /
   `OwnedWriteHalf`. Sync: `std::net::TcpStream`, which `split_socket`
-  (`:103-108`) duplicates with `try_clone().unwrap()`, so both halves share
+  (`:103-108`) duplicates with `try_clone()`, so both halves share
   one OS socket.
 - `connect_timeout` (`:56-73` sync, `:79-92` async) uses the connection
   timeout. `Duration::ZERO` means no timeout. A connect timeout becomes
-  `TransportError::Timeout`.
+  `TransportError::ConnectTimeout`.
 - Async `receive_exact` is `reader.read_exact(buf)` with errors mapped by
   `map_tcp_error`. There is no read timeout in async mode.
 - Sync `receive_exact` is `read_exact` too. Sync `receive()` is the trait's
@@ -400,15 +407,19 @@ length, and all later messages are misparsed.
   timeout between messages: a timeout in the middle of `read_exact` loses the
   bytes read so far. That is why `multi_threaded` sets no read timeout (see
   section 11.1).
-- `map_tcp_error`: only `ConnectionAborted` and `UnexpectedEof` become
-  `TransportError::NotConnected`. A socket read timeout (`WouldBlock` on
-  Unix, `TimedOut` on Windows) becomes the explicit
-  `TransportError::ReadTimeout`, so callers never inspect `IoError` kinds.
-  Everything else, including `ConnectionReset` and `BrokenPipe`, stays
-  `TransportError::IoError(e)`.
-- `shutdown` (sync): `TcpStream::shutdown(Shutdown::Both)` on the write half.
-  Because of `try_clone`, it also ends a read blocked on the read half. A
-  socket the peer already closed is not an error.
+- `map_tcp_error` is the only place the TCP transport inspects I/O error
+  kinds. A closed connection (`ConnectionAborted`, `ConnectionReset`,
+  `BrokenPipe`, `NotConnected`, `UnexpectedEof`, and `TimedOut` on Unix)
+  becomes `TransportError::NotConnected`. A socket read timeout
+  (`WouldBlock` on Unix, `TimedOut` on Windows; sync only) becomes
+  `TransportError::ReadTimeout(read_timeout)`. Everything else stays
+  `TransportError::IoError(e)`. Connect errors go through
+  `map_connect_error`, which gives `ConnectTimeout(timeout)`.
+- `shutdown` (both modes): shuts down both directions of the socket. Sync
+  uses `TcpStream::shutdown(Shutdown::Both)`; async uses
+  `socket2::SockRef` on the tokio write half, because tokio only offers a
+  write-side shutdown. Both halves share the socket, so a read blocked on
+  the read half ends. A socket the peer already closed is not an error.
 - `set_read_timeout` (sync, `:238-244`) calls
   `reader.set_read_timeout(Some(timeout))` on the read half. Because of
   `try_clone`, this is the same socket as the write half.
@@ -425,10 +436,12 @@ returns the inner TCP halves (`:109-115`). Default port is 139.
 ### `QuicTransport` (`src/quic/`, feature `quic`, async only)
 
 `receive_exact` is `recv_stream.read_exact` (`quic/transport.rs:168-172`).
-Errors surface as `TransportError::QuicError(QuicError::...)`, **not**
-`TransportError::NotConnected`, so the worker loops treat a dead QUIC stream
-as a generic error: they log it and keep looping. The sync `receive_exact` is
-`unimplemented!` (`:256-259`).
+`From<QuicError> for TransportError` maps a lost connection or a
+finished/closed/reset stream to `TransportError::NotConnected`, like TCP,
+so the worker loops end. Other QUIC errors are
+`TransportError::QuicError(_)`. `shutdown` finishes the send stream and
+closes the endpoint, which ends a read on the other half. The sync methods
+are `unimplemented!`.
 
 ### `RdmaTransport` (`src/rdma/`, feature `rdma`, async only)
 
@@ -473,27 +486,27 @@ Order of events for `ThreadingBackend` on a user-initiated stop:
 3. `sender.send(None)`. The send thread receives `None`, and
    `outgoing_data_callback` sees `stopped()` and returns `ConnectionStopped`,
    so the loop exits and calls `wtransport.shutdown()`.
-4. The receive thread's blocked read returns `NotConnected`. It sees
-   `is_cancelled()`, exits, and calls `receive_loop_finished()`.
+4. The receive thread's blocked read returns `ConnectionStopped`. The
+   backend was already stopped, so it exits quietly and calls
+   `receive_loop_finished()`.
 5. Both threads are joined.
 
 Stop caused by the connection dying (no user stop):
 
-- **multi_threaded**: on `NotConnected`, the receive loop sets
+- **multi_threaded**: on `ConnectionStopped`, the receive loop sets
   `ThreadingBackend.stopped`, exits, and calls `receive_loop_finished()`,
   which sets `ParallelWorker.stopped` and fails all waiters. Later `send()`
-  and `receive_next()` calls return `ConnectionStopped` at once. The send
-  thread keeps blocking on `send_channel.recv()` until `stop()`. If the
-  **send** loop hits `NotConnected` instead, it sets
-  `ThreadingBackend.stopped`, shuts the connection down (which ends the
-  receive loop), and drops the channel receiver. A later `stop()` logs the
-  closed channel at debug level.
-- **single_threaded**: `SingleWorker` maps `NotConnected` from `send` or
-  `receive` to `ConnectionStopped` and drops the transport, so later calls
-  fail at once with `ConnectionStopped`.
-- **async**: `NotConnected` in either loop cancels the shared token, so both
-  loops exit. The receive loop calls `receive_loop_finished()`. The send loop
-  closes the channel.
+  and `receive_next()` calls return `ConnectionStopped` at once. It then
+  sends `None` to wake the send thread, which exits and shuts the socket
+  down, so no thread is left waiting for `stop()`. If the **send** loop
+  sees the closed connection first, it sets `ThreadingBackend.stopped`,
+  shuts the connection down (which ends the receive loop), and drops the
+  channel receiver. A later `stop()` logs the closed channel at debug level.
+- **single_threaded**: a closed connection converts to `ConnectionStopped`;
+  `SingleWorker` then drops the transport, so later calls fail at once.
+- **async**: `ConnectionStopped` in either loop cancels the shared token,
+  so both loops exit. The receive loop calls `receive_loop_finished()`. The
+  send loop closes the channel and shuts the connection down.
 
 ## 10. Error kinds
 
@@ -501,19 +514,20 @@ Stop caused by the connection dying (no user stop):
 
 | Error | Meaning / producer |
 | --- | --- |
-| `Error::ConnectionStopped` (`:25-29`) | The connection is gone: stopped by the user, or closed by the peer. **Every worker reports a dead connection to callers this way.** Produced by `receive_next` when `stopped` is set, by `send()` when stopped or on a closed channel, by dropped waiters, by the loop-exit drain, by `SingleWorker` after `stop` or on `NotConnected`, and by a backend `stop()` called twice. |
-| `TransportError::NotConnected` | Transport-level disconnect (TCP `ConnectionAborted`/`UnexpectedEof`, or using a half that is `None`). It lives in `smb-transport`, which cannot use `smb::Error`. The workers consume it (it is the only transport error that makes their loops exit) and report `ConnectionStopped` instead. |
-| `TransportError::ReadTimeout` | A socket read timeout (sync only). `SingleWorker` maps it to `OperationTimeout`. |
+| `Error::ConnectionStopped` | The connection is gone: stopped by the user, or closed by the peer. **Every worker reports a dead connection to callers this way.** Produced by `From<TransportError>` for `NotConnected`, by `receive_next` when `stopped` is set, by `send()` when stopped or on a closed channel, by dropped waiters, by the loop-exit drain, by `SingleWorker` after `stop`, and by a backend `stop()` called twice. It is the only error that ends the worker loops. |
+| `TransportError::NotConnected` | Transport-level: the connection is closed (TCP reset/abort/broken pipe/EOF, QUIC connection lost or stream closed) or a half that is `None` is used. It lives in `smb-transport`, which cannot use `smb::Error`, and converts to `ConnectionStopped`. |
+| `TransportError::ReadTimeout(d)` | A socket read timeout (sync only). Converts to `OperationTimeout(ReceiveNextMessage, d)`. |
+| `Error::TransportError(TransportError::ConnectTimeout(d))` | Connecting timed out. |
 | `Error::TransportError(TransportError::IoError(e))` | Any other socket error. |
-| `Error::TransportError(TransportError::Timeout(d))` | Connect timeout. |
-| `Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, d)` (`:85`) | A response wait timed out (`wait_on_waiter`, or `ReadTimeout` in `SingleWorker`). |
+| `Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, d)` | A response wait timed out (`wait_on_waiter`, or a socket read timeout in `SingleWorker`). |
 | `Error::JoinError` (`:89-95`) | tokio `JoinError` (async) or `String` (sync) from joining loop tasks or threads. |
 | `Error::UnexpectedMessageId(got, exp)` | `SingleWorker` received a response other than the one it expected. |
 | `Error::MessageProcessingError(_)` | Includes "Failed to send message to awaiting task" (waiter already gone) and "Empty message cannot be sent". |
 
-`impl From<Error> for std::io::Error` (`error.rs:136`) maps
-`ConnectionStopped` and `NotConnected` to `ErrorKind::NotConnected`, and
-`OperationTimeout` and `Timeout` to `ErrorKind::TimedOut`. This is what
+`impl From<TransportError> for Error` is the one place transport errors are
+converted; nothing else re-maps them. `impl From<Error> for std::io::Error`
+maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
+`OperationTimeout` and `ConnectTimeout` to `ErrorKind::TimedOut`. This is what
 `Read`/`Write` adapters expose.
 
 ## 11. Known pitfalls
@@ -543,8 +557,8 @@ Stop caused by the connection dying (no user stop):
   real ECHO responses arriving with 300 ms pauses mid-body and mid-header;
   fails with the old poll timeout), `worker::tests::stop_on_an_idle_connection_returns_promptly`
   (all modes), and in `smb-transport`: `pauses_keep_message_framing` (sync
-  and async), `shutdown_wakes_a_blocked_read`, and
-  `read_timeout_kinds_map_to_read_timeout`.
+  and async), `shutdown_wakes_a_blocked_read` (sync and async), and
+  `read_timeout_maps_to_read_timeout`.
 
 ### 11.2 Issue #208 (fixed): `ThreadingBackend::stop` panicked; waiters were not failed fast
 
@@ -566,10 +580,11 @@ Stop caused by the connection dying (no user stop):
 
 ### 11.3 Other observations
 
-- Loop error policy: only `NotConnected` and `ConnectionStopped` end a loop.
-  `ConnectionReset`, `BrokenPipe`, QUIC errors, and RDMA errors are logged
-  and the loop keeps calling `receive()` on a dead transport. With a sync
-  socket that has errored, this can be a hot loop of error logs.
+- Loop error policy: only `ConnectionStopped` ends a loop. Transports map
+  every closed-connection error to `NotConnected` (which converts to it),
+  but an unexpected `IoError` or RDMA error is logged and the loop keeps
+  calling `receive()`. If such an error repeats, this can be a hot loop of
+  error logs.
 - A response that times out leaves a stale notifier in `awaiting`
   (`base.rs:301-309`). When it arrives later, `send_notify` fails and logs
   "Failed to send message to awaiting task". A response for an id nobody
@@ -592,10 +607,10 @@ Stop caused by the connection dying (no user stop):
 | `stop_after_send_loop_exited_does_not_panic` (#208) | `parallel/threading_backend.rs` | multi_threaded |
 | `stop_after_loops_exited_succeeds` | `parallel/async_backend.rs` | async |
 | `slow_responses_keep_framing` (#207), `stop_on_an_idle_connection_returns_promptly`, `closed_connection_fails_fast_and_stops_cleanly` (#208): a real worker over a loopback socket | `connection/worker.rs` | all three |
-| `pauses_keep_message_framing`, `read_timeout_kinds_map_to_read_timeout`, `shutdown_wakes_a_blocked_read` (sync) | `crates/smb-transport/src/tcp/transport.rs` | transport sync / async |
+| `pauses_keep_message_framing`, `shutdown_wakes_a_blocked_read`, `io_error_kinds_map_to_explicit_errors`, `read_timeout_maps_to_read_timeout` (sync) | `crates/smb-transport/src/tcp/transport.rs` | transport sync / async |
+| `transport_errors_convert_to_one_error_per_condition`, `io_adapters_preserve_categories_and_typed_causes` | `crates/smb/src/error.rs` | all |
 | `closed_response_channel_is_a_typed_disconnect`, `response_timeout_is_distinct_from_disconnect` | `parallel/threading_backend.rs:209-228` | multi_threaded |
 | same two tests | `parallel/async_backend.rs:222-241` | async |
-| `io_adapters_preserve_categories_and_typed_causes` | `crates/smb/src/error.rs` tests | all |
 | `SmbTcpMessageHeader` binrw round-trip | `crates/smb-transport/src/tcp/msg.rs:19-30` | transport |
 | QUIC fingerprint handshake against a loopback `quinn` server | `crates/smb-transport/tests/quic_fingerprint.rs` | transport `quic` |
 
@@ -624,8 +639,8 @@ Options for writing one:
   `#[cfg(not(feature = "async"))]`, or use `maybe_async`.
 - **Loopback TCP.** `std::net::TcpListener` / `tokio::net::TcpListener` on
   `127.0.0.1:0`, with `TcpTransport::new(..)` + `connect`. For #207, the
-  server writes the 4-byte header, sleeps more than 100 ms, then writes the
-  body. This tests the real `ThreadingBackend` socket-timeout path.
+  server pauses in the middle of a message (see `serve` in
+  `connection/worker.rs`).
 - **Driving the worker.** `<WorkerImpl as Worker>::start(Box::new(mock), timeout)`
   starts the real loops. The receive path needs bytes that
   `Transformer::transform_incoming` accepts. A plain (unsigned,

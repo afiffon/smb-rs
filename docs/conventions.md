@@ -2,6 +2,7 @@
 
 How to write code in this repository. These rules come from code review, so
 each one has a reason. Add to this file when a review settles a new point.
+A `(#N)` reference points to the PR where the point was raised.
 
 For how the code is organized, see [architecture/overview.md](architecture/overview.md).
 For how to document wire structures, see `.github/copilot-instructions.md`.
@@ -23,14 +24,17 @@ The `smb` crate builds in exactly one of three modes: `async`,
   to code all modes share, such as a transport. Example: the threaded backend
   once polled its socket with a short read timeout so it could notice a stop
   request. That broke message framing (#207). The fix made it stop the way
-  the async backend does, with a cancellation signal
-  (`SmbTransportWrite::shutdown()`, the counterpart of the async backend's
-  `CancellationToken`). It did not patch the transport.
+  the async backend does, with a signal. It did not patch the transport.
 - **Transport traits mirror the modes, nothing more.** `smb-transport`
   traits split signatures by `#[cfg(feature = "async")]` (a `BoxFuture` or
-  a plain return). A sync-only method such as `set_read_timeout` or
-  `shutdown` is allowed only when it is the sync counterpart of something the
-  async runtime gives for free. Document what it pairs with.
+  a plain return). Prefer a method that exists in both modes. A sync-only
+  method such as `set_read_timeout` is allowed only when it is the sync
+  counterpart of something the async runtime gives for free. Document what it
+  pairs with, and place it after the paired async/sync definitions, not
+  between them (#212).
+- **`SmbTransportWrite::shutdown()` closes the connection in both modes.**
+  Both backends call it when the send loop ends. In `multi_threaded` it is
+  what wakes the blocked receive thread (#212).
 - **Keep mode differences out of observable behavior.** The same failure
   should produce the same error in every mode (see [Errors](#errors)).
 - **Don't use a timeout to stop or wake a thread.** Use a signal: a channel
@@ -39,20 +43,119 @@ The `smb` crate builds in exactly one of three modes: `async`,
 
 ## Errors
 
+- **Map native errors once, in the transport.** Each transport converts its
+  native errors in one place: `TcpTransport::map_tcp_error` for TCP, and
+  `From<QuicError> for TransportError` for QUIC. Callers never inspect
+  `TransportError::IoError(e)` or `e.kind()`. Keep `IoError` for errors
+  nobody handles specially.
+- **A closed connection is `TransportError::NotConnected` in every
+  transport.** That covers reset, aborted, broken pipe and EOF, and QUIC's
+  connection lost and stream closed.
+- **Timeouts are explicit and carry their duration:**
+  `TransportError::ConnectTimeout(Duration)` and
+  `TransportError::ReadTimeout(Duration)` (sync only). Example: a socket read
+  timeout is `WouldBlock` on Unix and `TimedOut` on Windows, and
+  `map_tcp_error` maps both to `ReadTimeout`.
+- **Convert transport errors in one place.** In `smb`,
+  `From<TransportError> for Error` is the only conversion: `NotConnected`
+  becomes `Error::ConnectionStopped`, `ReadTimeout(d)` becomes
+  `Error::OperationTimeout(ReceiveNextMessage, d)`, and the rest are wrapped
+  in `Error::TransportError`. Workers and other code use `?` or
+  `Error::from` and don't re-map transport errors themselves (#212).
 - **One condition, one error.** At the `smb` API, a connection that is gone,
   whether stopped by the user or closed by the peer, is
-  `Error::ConnectionStopped` in every mode. `TransportError::NotConnected`
-  exists because `smb-transport` cannot use `smb::Error`. The workers consume
-  it and do not return it to callers.
-- **Use explicit variants, not `IoError` inspection.** Don't make callers
-  match on `TransportError::IoError(e)` plus `e.kind()`. When a kind of I/O
-  error means something specific, map it once, where it is produced, to a
-  named variant. Example: a socket read timeout is `WouldBlock` on Unix and
-  `TimedOut` on Windows, and `map_tcp_error` maps both to
-  `TransportError::ReadTimeout`. Keep `IoError` for errors nobody handles
-  specially.
+  `Error::ConnectionStopped` in every mode. The worker loops end on
+  `Error::ConnectionStopped` only (#212).
+- **Specific variants over free-form strings.** Give each failure its own
+  variant (for example a `SecurityViolation` kind for a signing policy
+  mismatch) instead of a generic error with a message. Be generous in adding
+  them (#206, #212).
+- **Fail, don't guess.** Return an error instead of doing a best-effort
+  version of what the caller asked. Unknown enum or bitfield values are
+  errors, not a default fallback (#197, #205).
+- **Say what was wrong.** Include the bad value in the error (a version,
+  an offset) and state what was expected (#197).
 - **Adding a variant to a public error enum is a breaking change.** Note it
   in the PR description.
+
+## Scope of a change
+
+- **Change only what the issue needs.** Leave surrounding code as it was,
+  and revert edits that the fix doesn't need, even small ones. Expect to
+  explain any change a reviewer can't tie to the issue (#197, #199).
+- **Keep simple code simple.** Don't add a helper struct or a layer of
+  indirection for code that reads fine inline. A rewrite that makes working
+  code more complex will be sent back (#197, #205, #210).
+- **Fix the design, not the symptom.** If the existing abstractions don't
+  fit the fix, propose a change to them instead of working around them in
+  one place (#212).
+- **Apply a review point everywhere it fits.** When a comment states a
+  general rule, apply it across the codebase, not only on the line it was
+  left on (#205).
+- **Use what the dependencies already give.** Check for an existing method,
+  trait or constant before writing your own (for example `sspi` for
+  authentication tokens, RustCrypto's output-size types, `binrw` options).
+  If a dependency lacks something, raise it before reimplementing it (#180,
+  #195, #197).
+
+## Where code belongs
+
+- **Put logic in the type it is about.** Configuration structs such as
+  `ReceiveOptions` hold settings, not behavior. Request-specific checks
+  belong with that request (tree-connect checks in tree connect), not in the
+  shared send/receive pipeline (#199, #206).
+- **Share logic instead of copying it per backend.** If every worker or
+  transport needs a check, put it in the common base (`ParallelWorker`, a
+  shared helper) rather than in one backend (#206, #178).
+- **Factor out repeated code and repeated checks.** Use a small helper for
+  duplicated flows and a named method for a repeated condition, such as an
+  `is_posix()` check, and use it everywhere the condition appears (#197,
+  #199).
+- **Name a function for when it is used.** If a function only applies in one
+  flow, say so in its name and assert that precondition (#199).
+- **Prefer one entry point with a richer argument** over several
+  near-identical constructors along a call chain (#180).
+
+## Protocol correctness
+
+- **Back protocol behavior with the spec.** A change to protocol behavior
+  cites the MS-SMB2 (or extension spec) section that requires it, in the code
+  comment or PR. Don't drop support a spec allows, and don't add checks it
+  doesn't ask for (#197, #199, #206).
+- **Parse tests use captured bytes.** Test wire structures against packets
+  sniffed from a live server (for example the Samba test container), not
+  bytes generated by hand or by a model. Simple flags and bitfields may stay
+  modeled (#197).
+- **List what needs live verification.** When something can only be checked
+  against a live server or a capture, say so explicitly in the PR so the
+  maintainer can do it (#197).
+- **Use the spec's names and values.** Define constants from the spec's
+  definitions, not magic numbers (#197).
+- **Bitfields are little-endian on every host.** Don't rely on the host byte
+  order (#205).
+
+## Visibility and accessors
+
+- **`pub(crate)` unless it is public API.** Ask whether every new `pub` item
+  really needs to be public (#197, #206).
+- **`getset` is for the public API.** Config structs keep their fields
+  `pub(crate)` and expose `getset` accessors to users. Code inside the crate
+  reads the fields directly (#199, #206).
+- **Prefix private helpers with `_`** as the surrounding code does, for
+  example `_recv_upstream` (#199).
+
+## Features and configuration
+
+- **Guard feature code with its cargo feature.** Code, tests and config
+  options that only make sense with a feature compile only under that
+  feature's `#[cfg]`. Use one feature for a capability, not a separate test
+  flag (#197).
+- **New behavior is off by default.** A new protocol option is a config
+  setting that defaults to disabled, checked in addition to the cargo feature.
+  Prefer a mode enum (`Disabled`, `Enabled`, `Required`) over a boolean when
+  "required" is a meaningful choice (#197).
+- **Build without optional features.** Make sure the crate builds and tests
+  pass with a relevant feature disabled, not only with defaults (#205).
 
 ## Panics and shutdown
 
@@ -62,14 +165,14 @@ The `smb` crate builds in exactly one of three modes: `async`,
   finished thread, a dead socket.
 - **Log every ignored error.** If an error is deliberately ignored, log it at
   `debug` level at least, with a short reason. Don't write a bare
-  `let _ = ...`.
+  `let _ = ...` (#212).
 - **A dead connection fails fast.** Once a worker knows the connection is
   gone, later calls return at once. They must not wait out a timeout.
 
 ## Tests
 
 - **Test every mode.** A fix to shared or mode-specific behavior gets a test
-  that runs in all three modes:
+  that runs in all three modes (#212):
 
   ```rust
   #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
@@ -78,6 +181,13 @@ The `smb` crate builds in exactly one of three modes: `async`,
   Run it once per mode (see [overview.md](architecture/overview.md#build-and-test)).
   When a bug only exists in one mode, also test the matching state in the
   others.
+- **Only keep tests that earn their place.** Remove tests that check
+  nothing the code doesn't already guarantee. Reuse an existing test (for
+  example the regular directory iteration) instead of adding a near-copy
+  (#197, #199, #206).
+- **Keep tests readable.** Use helpers and table-style cases so a test reads
+  as data, and add cases where they cover real variation, such as other
+  configurations or both POSIX and non-POSIX opens (#197, #205, #206).
 - **Prefer a real loopback socket to a mock.** Bind a
   `std::net::TcpListener` on `127.0.0.1:0`, connect a `TcpTransport`, and
   start the real worker. `crates/smb/src/connection/worker.rs` has helpers
@@ -87,12 +197,21 @@ The `smb` crate builds in exactly one of three modes: `async`,
 - **Keep test-only code in `tests` modules.** Put test helpers, including
   constructors for private types, in the module's `#[cfg(test)] mod tests`.
   Make the module `pub(crate)` if another module's tests need them. Example:
-  `parallel/base.rs`'s `tests::worker_for_test`.
+  `parallel/base.rs`'s `tests::worker_for_test` (#212).
 - **Watch for `maybe_async` pitfalls in tests:**
   - It does not remove `.await` inside macro arguments. Bind the result
     first: `let r = f().await; assert!(r.is_ok());`.
   - In a module that has `use maybe_async::*`, a test module's
     `use super::*` makes `#[test]` ambiguous. Import names explicitly.
+
+## CI and dependencies
+
+- **Don't change CI images or workflow setup on your own.** If tests need a
+  newer `smb-tests` image, change the Dockerfile and ask the maintainer to
+  build it. Keep the test containers' configuration shared and consistent
+  (#180, #197).
+- **Prefer compatible version ranges.** Depend on `"0.1"` rather than an
+  exact patch version unless a specific release is required (#199).
 
 ## Before pushing
 
