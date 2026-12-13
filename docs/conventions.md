@@ -84,7 +84,10 @@ The `smb` crate builds in exactly one of three modes: `async`,
 - **Say what was wrong.** Include the bad value in the error (a version,
   an offset) and state what was expected (#197).
 - **Adding a variant to a public error enum is a breaking change.** Note it
-  in the PR description.
+  in the PR description. `TransportError` is `#[non_exhaustive]`, so adding
+  a variant to it no longer breaks callers; renaming or removing one still
+  does. Don't add a deprecated alias for a renamed variant: a shim can
+  construct the old name but cannot match on it (#212).
 
 ## Scope of a change
 

@@ -1,7 +1,11 @@
 use thiserror::Error;
 
 /// Transport-related errors.
+///
+/// New variants may be added in minor releases, so a `match` outside this crate
+/// needs a wildcard arm.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum TransportError {
     #[error("Already connected")]
     AlreadyConnected,
