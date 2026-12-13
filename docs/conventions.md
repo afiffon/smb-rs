@@ -41,8 +41,11 @@ The `smb` crate builds in exactly one of three modes: `async`,
   logic really differs per mode, such as `TcpTransport::connect_timeout`
   (#212).
 - **`SmbTransportWrite::shutdown()` closes the connection in both modes.**
-  Both backends call it when the send loop ends. In `multi_threaded` it is
-  what wakes the blocked receive thread (#212).
+  Both backends call it when the send loop ends. In `multi_threaded`, a
+  send loop that ends on its own wakes the blocked receive thread with it.
+  `stop()` instead closes the connection through
+  `SmbTransport::shutdown_handle`, the sync counterpart of cancelling a
+  future (#212).
 - **Keep mode differences out of observable behavior.** The same failure
   should produce the same error in every mode (see [Errors](#errors)).
 - **Don't use a timeout to stop or wake a thread.** Use a signal: a channel
@@ -170,6 +173,12 @@ The `smb` crate builds in exactly one of three modes: `async`,
 
 ## Panics and shutdown
 
+- **Stop must not depend on a loop making progress.** A loop can be blocked
+  in a read, or in a write to a peer that stopped reading. `stop()` ends it
+  from outside: async races each whole loop step against the cancellation
+  token, not only its first `.await`, and `multi_threaded` closes the
+  connection through a shutdown handle. Test stop with a send blocked on a
+  full socket buffer (#212).
 - **No `unwrap()` or `expect()` on paths that run during stop or `Drop`.**
   `stop()` runs from `Drop`, and a panic during unwinding aborts the process
   (#208). Expect the other side to be gone already: a closed channel, a
@@ -202,7 +211,9 @@ The `smb` crate builds in exactly one of three modes: `async`,
 - **Prefer a real loopback socket to a mock.** Bind a
   `std::net::TcpListener` on `127.0.0.1:0`, connect a `TcpTransport`, and
   start the real worker. `crates/smb/src/connection/worker.rs` has helpers
-  that serve chunks with pauses and build a plain SMB2 ECHO response.
+  that serve a script of writes and pauses and build a plain SMB2 ECHO
+  response. Stop and close cases for the parallel workers go in the table in
+  `parallel/tests.rs`, which runs against both backends.
 - **Prove the regression test.** Check that a bug-fix test fails without the
   fix, and say so in the PR.
 - **Keep test-only code in `tests` modules.** Put test helpers, including
