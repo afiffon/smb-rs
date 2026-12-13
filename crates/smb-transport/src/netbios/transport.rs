@@ -100,8 +100,7 @@ impl SmbTransport for NetBiosTransport {
         self.tcp.remote_address()
     }
 
-    #[cfg(not(feature = "async"))]
-    fn shutdown_handle(&self) -> Result<Box<dyn crate::SmbTransportShutdown>> {
+    fn shutdown_handle(&self) -> Result<Box<dyn SmbTransportShutdown>> {
         self.tcp.shutdown_handle()
     }
 }

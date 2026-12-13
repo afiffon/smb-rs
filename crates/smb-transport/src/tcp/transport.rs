@@ -1,7 +1,5 @@
-#[cfg(not(feature = "async"))]
-use crate::SmbTransportShutdown;
 use crate::error::*;
-use crate::{SmbTransport, SmbTransportRead, SmbTransportWrite};
+use crate::{SmbTransport, SmbTransportRead, SmbTransportShutdown, SmbTransportWrite};
 
 use maybe_async::*;
 use std::net::SocketAddr;
@@ -50,7 +48,7 @@ impl TcpTransport {
     }
 
     /// Connects to a NetBios server in the specified endpoint with a timeout.
-    /// This is the threaded version of [connect](NetBiosClient::connect) -
+    /// This is the threaded version of [connect](SmbTransport::connect) -
     /// using the [std::net::TcpStream] as the underlying socket provider.
     #[cfg(not(feature = "async"))]
     fn connect_timeout(&mut self, endpoint: &SocketAddr) -> Result<TcpStream> {
@@ -64,7 +62,7 @@ impl TcpTransport {
     }
 
     /// Connects to a NetBios server in the specified endpoint with a timeout.
-    /// This is the async version of [connect](NetBiosClient::connect) -
+    /// This is the async version of [connect](SmbTransport::connect) -
     /// using the [tokio::net::TcpStream] as the underlying socket provider.
     #[cfg(feature = "async")]
     async fn connect_timeout(&mut self, endpoint: &SocketAddr) -> Result<TcpStream> {
@@ -176,28 +174,36 @@ impl SmbTransport for TcpTransport {
             .map_err(Into::into)
     }
 
-    /// A handle on a clone of the socket.
-    #[cfg(not(feature = "async"))]
+    /// A handle on a duplicate of the socket (a second descriptor for the same connection).
     fn shutdown_handle(&self) -> Result<Box<dyn SmbTransportShutdown>> {
         let writer = self.writer.as_ref().ok_or(TransportError::NotConnected)?;
-        Ok(Box::new(TcpShutdownHandle(TcpTransport {
-            reader: None,
-            writer: Some(writer.try_clone()?),
-            timeout: self.timeout,
-        })))
+        #[cfg(feature = "async")]
+        let socket = socket2::SockRef::from(writer.as_ref()).try_clone()?.into();
+        #[cfg(not(feature = "async"))]
+        let socket = writer.try_clone()?;
+        Ok(Box::new(TcpShutdownHandle(socket)))
     }
 }
 
-/// The [`SmbTransportShutdown`] of a [`TcpTransport`]: a transport that owns only a clone
-/// of the socket.
-#[cfg(not(feature = "async"))]
+/// The [`SmbTransportShutdown`] of a [`TcpTransport`]: a duplicate of its socket.
 #[derive(Debug)]
-struct TcpShutdownHandle(TcpTransport);
+struct TcpShutdownHandle(std::net::TcpStream);
 
-#[cfg(not(feature = "async"))]
 impl SmbTransportShutdown for TcpShutdownHandle {
     fn shutdown(&self) -> Result<()> {
-        self.0.shutdown_socket()
+        map_shutdown_result(self.0.shutdown(std::net::Shutdown::Both), Into::into)
+    }
+}
+
+/// Maps the result of shutting a socket down: one that is not connected anymore is not an
+/// error, and any other error goes through `map_error`.
+fn map_shutdown_result(
+    result: io::Result<()>,
+    map_error: impl FnOnce(io::Error) -> TransportError,
+) -> Result<()> {
+    match result {
+        Err(e) if e.kind() != io::ErrorKind::NotConnected => Err(map_error(e)),
+        _ => Ok(()),
     }
 }
 
@@ -226,10 +232,7 @@ impl TcpTransport {
         let result = socket2::SockRef::from(writer.as_ref()).shutdown(std::net::Shutdown::Both);
         #[cfg(not(feature = "async"))]
         let result = writer.shutdown(std::net::Shutdown::Both);
-        match result {
-            Err(e) if e.kind() != io::ErrorKind::NotConnected => Err(self.map_tcp_error(e)),
-            _ => Ok(()),
-        }
+        map_shutdown_result(result, |e| self.map_tcp_error(e))
     }
 }
 
@@ -263,6 +266,11 @@ mod tests {
     use std::io;
     use std::net::{SocketAddr, TcpListener};
     use std::time::Duration;
+    // `maybe_async` drops a `#[cfg]` on an expression statement, so pick the sleep here.
+    #[cfg(not(feature = "async"))]
+    use std::thread::sleep;
+    #[cfg(feature = "async")]
+    use tokio::time::sleep;
 
     /// Prefixes `body` with its transport header.
     fn frame(body: &[u8]) -> Vec<u8> {
@@ -401,27 +409,40 @@ mod tests {
         );
         drop(server);
     }
+
     /// A shutdown handle taken before `split` ends a read blocked on the read half and a
-    /// write blocked on the write half (the peer doesn't read) at once, from another thread.
-    /// The `multi_threaded` worker relies on this to stop.
-    #[cfg(not(feature = "async"))]
-    #[test]
-    fn shutdown_handle_wakes_a_blocked_read_and_write() {
+    /// write blocked on the write half (the peer doesn't read) at once, from outside the
+    /// loops that own them. The connection workers rely on this to stop.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn shutdown_handle_wakes_a_blocked_read_and_write() {
         let (addr, server) = serve(vec![], Duration::ZERO, Duration::from_secs(10));
         let mut transport = Box::new(TcpTransport::new(Duration::from_secs(5)));
-        transport.connect("localhost", addr).unwrap();
+        transport.connect("localhost", addr).await.unwrap();
         let handle = transport.shutdown_handle().unwrap();
         let (mut rtransport, mut wtransport) = transport.split().unwrap();
-
-        let reader = std::thread::spawn(move || rtransport.receive().map(|_| ()));
         // More than the socket buffers hold, so the write blocks.
-        let writer = std::thread::spawn(move || wtransport.send_raw(&vec![0; 64 << 20]));
-        std::thread::sleep(Duration::from_millis(200));
+        let large = vec![0; 64 << 20];
+
+        #[cfg(not(feature = "async"))]
+        let (reader, writer) = (
+            std::thread::spawn(move || rtransport.receive().map(|_| ())),
+            std::thread::spawn(move || wtransport.send_raw(&large)),
+        );
+        #[cfg(feature = "async")]
+        let (reader, writer) = (
+            tokio::spawn(async move { rtransport.receive().await.map(|_| ()) }),
+            tokio::spawn(async move { wtransport.send_raw(&large).await }),
+        );
+        sleep(Duration::from_millis(200)).await;
         assert!(!reader.is_finished() && !writer.is_finished());
 
         let start = std::time::Instant::now();
         handle.shutdown().unwrap();
-        for result in [reader.join().unwrap(), writer.join().unwrap()] {
+        #[cfg(not(feature = "async"))]
+        let results = [reader.join().unwrap(), writer.join().unwrap()];
+        #[cfg(feature = "async")]
+        let results = [reader.await.unwrap(), writer.await.unwrap()];
+        for result in results {
             assert!(
                 matches!(result, Err(TransportError::NotConnected)),
                 "{result:?}"

@@ -599,6 +599,22 @@ impl SmbTransport for RdmaTransport {
             _ => Err(TransportError::NotConnected),
         }
     }
+
+    fn shutdown_handle(&self) -> crate::error::Result<Box<dyn SmbTransportShutdown>> {
+        Ok(Box::new(RdmaShutdownHandle))
+    }
+}
+
+/// The [`SmbTransportShutdown`] of an [`RdmaTransport`]. It does nothing, like
+/// [`SmbTransportWrite::shutdown`] there: the RDMA connection is closed when the transport
+/// is dropped.
+#[derive(Debug)]
+struct RdmaShutdownHandle;
+
+impl SmbTransportShutdown for RdmaShutdownHandle {
+    fn shutdown(&self) -> crate::error::Result<()> {
+        Ok(())
+    }
 }
 
 #[maybe_async::maybe_async]

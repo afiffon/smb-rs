@@ -19,7 +19,7 @@ use std::{
 use super::error::*;
 use crate::{
     QuicConfig, TransportError,
-    traits::{SmbTransport, SmbTransportRead, SmbTransportWrite},
+    traits::{SmbTransport, SmbTransportRead, SmbTransportShutdown, SmbTransportWrite},
 };
 use quinn::{Endpoint, crypto::rustls::QuicClientConfig};
 use rustls::crypto::CryptoProvider;
@@ -215,6 +215,27 @@ impl SmbTransport for QuicTransport {
 
     fn remote_address(&self) -> crate::error::Result<SocketAddr> {
         self.remote_address.ok_or(TransportError::NotConnected)
+    }
+
+    /// A handle on a clone of the endpoint, which owns the connection.
+    fn shutdown_handle(&self) -> crate::error::Result<Box<dyn SmbTransportShutdown>> {
+        if !self.can_write() {
+            return Err(TransportError::NotConnected);
+        }
+        Ok(Box::new(QuicShutdownHandle(self.endpoint.clone())))
+    }
+}
+
+/// The [`SmbTransportShutdown`] of a [`QuicTransport`]: a clone of its endpoint.
+#[derive(Debug)]
+struct QuicShutdownHandle(Endpoint);
+
+impl SmbTransportShutdown for QuicShutdownHandle {
+    fn shutdown(&self) -> crate::error::Result<()> {
+        // Closing the endpoint closes the connection, which ends a read or a write blocked
+        // on either stream. Closing it again does nothing.
+        self.0.close(0u32.into(), b"");
+        Ok(())
     }
 }
 

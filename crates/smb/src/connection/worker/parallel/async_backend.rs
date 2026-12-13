@@ -1,6 +1,8 @@
 use crate::msg_handler::IncomingMessage;
 use crate::{error::*, sync_helpers::*};
-use smb_transport::{IoVec, SmbTransport, SmbTransportRead, SmbTransportWrite};
+use smb_transport::{
+    IoVec, SmbTransport, SmbTransportRead, SmbTransportShutdown, SmbTransportWrite,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -9,7 +11,7 @@ use tokio::{select, sync::oneshot};
 use super::backend_trait::MultiWorkerBackend;
 use super::base::ParallelWorker;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AsyncBackend {
     /// The loop handles for the workers.
     loop_handles: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
@@ -17,6 +19,10 @@ pub struct AsyncBackend {
     token: CancellationToken,
     /// Set once, by `stop` or by the first loop to see the connection close.
     stopped: AtomicBool,
+
+    /// Closes the connection from outside the loops. `stop` uses it, so a read or a write
+    /// pending in the OS ends at once, as in the threaded backend.
+    connection: Box<dyn SmbTransportShutdown>,
 }
 
 impl AsyncBackend {
@@ -155,9 +161,15 @@ impl MultiWorkerBackend for AsyncBackend {
         worker: Arc<ParallelWorker<Self>>,
         send_channel_recv: mpsc::Receiver<Self::SendMessage>,
     ) -> crate::Result<Arc<Self>> {
-        let backend: Arc<Self> = Default::default();
-        let backend_clone = backend.clone();
+        let connection = transport.shutdown_handle()?;
         let (rtransport, wtransport) = transport.split()?;
+        let backend = Arc::new(Self {
+            loop_handles: Default::default(),
+            token: Default::default(),
+            stopped: AtomicBool::new(false),
+            connection,
+        });
+        let backend_clone = backend.clone();
 
         let recv_task = {
             let backend_clone = backend_clone.clone();
@@ -183,6 +195,10 @@ impl MultiWorkerBackend for AsyncBackend {
         log::debug!("Stopping worker.");
         self.stopped.store(true, Ordering::SeqCst);
         self.token.cancel();
+        // The cancelled loops close the connection too, but only once they run again.
+        if let Err(e) = self.connection.shutdown() {
+            log::debug!("Failed to shut down the connection: {e}");
+        }
         let loop_handles = self
             .loop_handles
             .lock()
