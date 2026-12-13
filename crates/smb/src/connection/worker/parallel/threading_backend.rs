@@ -2,8 +2,8 @@ use crate::{error::*, sync_helpers::*};
 use smb_transport::{
     IoVec, SmbTransport, SmbTransportRead, SmbTransportShutdown, SmbTransportWrite,
 };
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::{Error, msg_handler::IncomingMessage};
@@ -21,7 +21,9 @@ pub enum SendLoopMessage {
 
 #[derive(Debug)]
 pub struct ThreadingBackend {
-    worker: Arc<ParallelWorker<Self>>,
+    /// Weak, because the worker owns the backend. The loops hold the strong references
+    /// they need, so a worker dropped without `stop()` is freed once its loops end.
+    worker: Weak<ParallelWorker<Self>>,
 
     /// The loops' handles for the worker.
     loop_handles: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
@@ -63,11 +65,15 @@ impl ThreadingBackend {
     /// `receive()` blocks with no read timeout, like the async backend's receive task.
     /// Closing the connection wakes it: `stop` does that through the shutdown handle, and
     /// the send loop does it when it ends (see [`Self::loop_send`]).
-    fn loop_receive(&self, mut rtransport: Box<dyn SmbTransportRead>) {
+    fn loop_receive(
+        &self,
+        mut rtransport: Box<dyn SmbTransportRead>,
+        worker: Arc<ParallelWorker<Self>>,
+    ) {
         let mut closed_by_server = false;
         while !self.is_cancelled() {
             let next = rtransport.receive();
-            match self.worker.incoming_data_callback(next) {
+            match worker.incoming_data_callback(next) {
                 Ok(_) => {}
                 Err(Error::ConnectionStopped) => {
                     closed_by_server = self.on_connection_stopped();
@@ -79,10 +85,10 @@ impl ThreadingBackend {
             }
         }
         log::debug!("Receive loop finished. Cleaning up.");
-        self.worker.stop_and_fail_waiters();
+        worker.stop_and_fail_waiters();
         // The worker is stopped now, so waking the send thread ends its loop, which then
         // shuts the connection down, as `stop` would.
-        if closed_by_server && self.worker.sender.send(SendLoopMessage::Stop).is_err() {
+        if closed_by_server && worker.sender.send(SendLoopMessage::Stop).is_err() {
             log::debug!("Send loop already exited; nothing to wake.");
         }
     }
@@ -91,9 +97,10 @@ impl ThreadingBackend {
         &self,
         mut wtransport: Box<dyn SmbTransportWrite>,
         send_channel: mpsc::Receiver<SendLoopMessage>,
+        worker: Arc<ParallelWorker<Self>>,
     ) {
         loop {
-            match self.loop_send_next(send_channel.recv(), wtransport.as_mut()) {
+            match Self::loop_send_next(&worker, send_channel.recv(), wtransport.as_mut()) {
                 Ok(_) => {}
                 Err(Error::ConnectionStopped) => {
                     self.on_connection_stopped();
@@ -114,14 +121,12 @@ impl ThreadingBackend {
 
     #[inline]
     fn loop_send_next(
-        &self,
+        worker: &Arc<ParallelWorker<Self>>,
         message: Result<SendLoopMessage, mpsc::RecvError>,
         wtransport: &mut dyn SmbTransportWrite,
     ) -> crate::Result<()> {
         match message? {
-            SendLoopMessage::Send(message) => {
-                self.worker.outgoing_data_callback(message, wtransport)
-            }
+            SendLoopMessage::Send(message) => worker.outgoing_data_callback(message, wtransport),
             SendLoopMessage::Stop => Err(Error::ConnectionStopped),
         }
     }
@@ -145,7 +150,7 @@ impl MultiWorkerBackend for ThreadingBackend {
         let connection = transport.shutdown_handle()?;
         let (rtransport, wtransport) = transport.split()?;
         let backend = Arc::new(Self {
-            worker,
+            worker: Arc::downgrade(&worker),
             loop_handles: Mutex::new(None),
             stopped: AtomicBool::new(false),
             connection,
@@ -154,10 +159,13 @@ impl MultiWorkerBackend for ThreadingBackend {
         // Start the worker loops - send and receive.
         let backend_receive = backend.clone();
         let backend_send = backend.clone();
+        let worker_receive = worker.clone();
 
-        let handle1 = std::thread::spawn(move || backend_receive.loop_receive(rtransport));
-        let handle2 =
-            std::thread::spawn(move || backend_send.loop_send(wtransport, send_channel_recv));
+        let handle1 =
+            std::thread::spawn(move || backend_receive.loop_receive(rtransport, worker_receive));
+        let handle2 = std::thread::spawn(move || {
+            backend_send.loop_send(wtransport, send_channel_recv, worker)
+        });
 
         backend.loop_handles.lock()?.replace((handle1, handle2));
 
@@ -178,8 +186,10 @@ impl MultiWorkerBackend for ThreadingBackend {
 
         // Wake up the sender to stop the loop. If the send loop has already exited
         // (e.g. the connection was closed), the channel is closed and there is nothing to wake.
-        if self.worker.sender.send(SendLoopMessage::Stop).is_err() {
-            log::debug!("Send loop already exited; nothing to wake.");
+        // `stop` is called through the worker, so it is still alive here.
+        match self.worker.upgrade() {
+            Some(worker) if worker.sender.send(SendLoopMessage::Stop).is_ok() => {}
+            _ => log::debug!("Send loop already exited; nothing to wake."),
         }
         // The send thread may be blocked in a write (the peer stopped reading) and never see
         // the message, and the receive thread is blocked in a read. Closing the connection

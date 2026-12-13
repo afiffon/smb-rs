@@ -243,23 +243,21 @@ async fn concurrent_stops() {
     }
 }
 
-/// Dropping the worker without `stop()` neither blocks nor panics, and the loops still
-/// end once the server closes the connection.
+/// Dropping the worker without `stop()` neither blocks nor panics, and once the server
+/// closes the connection the loops end and free the worker and its backend, with the
+/// connection they hold: nothing keeps them alive in a reference cycle.
 #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
 async fn drop_without_stop() {
     let worker = start_worker(serve(vec![Step::Pause(Duration::from_millis(300))])).await;
-    let weak = Arc::downgrade(&worker);
+    let weak_worker = Arc::downgrade(&worker);
+    let weak_backend = Arc::downgrade(&base::tests::backend(&worker).await.unwrap());
     drop(worker);
 
     let start = Instant::now();
-    while let Some(worker) = weak.upgrade() {
-        if loops_finished(&worker).await {
-            break;
-        }
-        drop(worker);
+    while weak_worker.strong_count() > 0 || weak_backend.strong_count() > 0 {
         assert!(
             start.elapsed() < LIMIT,
-            "loops still running after {LIMIT:?}"
+            "worker or backend still alive after {LIMIT:?}"
         );
         sleep(Duration::from_millis(10)).await;
     }
