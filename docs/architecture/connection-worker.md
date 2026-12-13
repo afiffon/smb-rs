@@ -199,7 +199,7 @@ parallel mode, each call registers a new waiter for the same `msg_id`.
 | `transformer` | Signing, encryption, and compression. |
 | `notify_messages_channel: OnceCell<mpsc::Sender<IncomingMessage>>` | Destination for msg id `u64::MAX` (oplock break and server-to-client notifications). |
 | `sender: mpsc::Sender<B::SendMessage>` | User threads push serialized messages here. The send loop drains it. |
-| `stopped: AtomicBool` | Set only by `ParallelWorker::stop()` (`:238`). Checked in `receive_next` (`:281`) and `outgoing_data_callback` (`:191`). |
+| `stopped: AtomicBool` | Set by `stop_and_fail_waiters()`, which `ParallelWorker::stop()` and the backends' receive-loop exit call. Checked in `send`, `receive_next` and `outgoing_data_callback`. |
 | `timeout: AtomicU64` (ms) | Connection timeout, used as the default per-receive wait. |
 
 Ownership: `ParallelWorker.backend_impl -> Arc<Backend>`. The backend does
@@ -461,8 +461,8 @@ length, and all later messages are misparsed.
   socket (a second descriptor for the same connection) as a
   `std::net::TcpStream`, and shuts it down in both directions. Sync
   duplicates the write half with `try_clone()`; async duplicates the tokio
-  write half's socket with `socket2::SockRef::try_clone()`, before the tokio
-  halves are split off, so no `unsafe` is needed. The handle doesn't
+  write half's socket with `socket2::SockRef::try_clone()`, which needs no
+  `unsafe`. Backends take the handle before `SmbTransport::split`. The handle doesn't
   register with tokio: it only calls `shutdown`, and tokio's reactor then
   wakes the pending read and write. NetBIOS delegates to it.
 - `set_read_timeout` (sync) calls

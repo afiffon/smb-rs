@@ -8,6 +8,42 @@ description: Use when asked to go through, address, or reply to PR review commen
 The procedure for a review round on `afiffon/smb-rs`. General rules are in
 [AGENTS.md](../../../AGENTS.md).
 
+## Run each phase in a subagent
+
+A review round has phases. Run each one in its own subagent, one after
+another, and keep the main session for decisions, review of the subagents'
+work, and talking to the user. Reason: each phase starts with a clean context
+and a focused brief, and the main session stays small enough to hold the
+whole round.
+
+1. **Triage (read-only).** Fetch every unresolved thread (step 1 below) and
+   group the comments into action items, ordered by priority: first
+   structural changes and refactors, which can make smaller comments moot,
+   then smaller fixes, then answers that need no code change. Each item lists
+   its thread and comment ids, files, a concrete design with a size (S/M/L),
+   and what it depends on. Items whose scope or risk is the user's call
+   (dependencies, public API breaks, work beyond the PR) go in a separate
+   "needs user confirmation" list. Write it to a scratch file.
+2. **Ask the user** about the "needs user confirmation" items, and append
+   their answers to the triage file, so later phases read the decisions
+   rather than the comments.
+3. **Implementation, one subagent per phase.** Structural items first; then
+   the work that builds on them. Phases that touch the same files run one
+   after another; independent ones may run in parallel in separate worktrees.
+   Each subagent verifies (step 4 below) and makes focused, signed commits,
+   but does not push.
+4. **Verifier (read-only).** A fresh subagent checks every unresolved thread
+   against the code at HEAD, not against the implementers' reports. It runs
+   the full verification, looks for bugs the changes introduced, and drafts
+   one reply per thread with the real commit hashes.
+5. **Fix-up.** If the verifier finds gaps, run another implementation phase
+   for them, then send the verifier back to recheck.
+6. **Finish in the main session:** push, reply in each thread (step 5
+   below), and update the PR description.
+
+Review any subagent's work that ended early (for example on a rate limit)
+before building on it: read its commits and dependency changes.
+
 ## 1. Fetch the comments
 
 Unresolved review threads, every page (`--paginate` follows `$endCursor`):

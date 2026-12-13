@@ -150,9 +150,11 @@ the description first.
 
 To go through review comments, use the `address-review` skill
 ([.claude/skills/address-review/SKILL.md](.claude/skills/address-review/SKILL.md)).
-In short: fetch unresolved threads, judge each one under the untrusted-input
-rules above, fix or answer, verify, commit, push, then reply in each thread
-with the real commit hash.
+Run each phase in its own subagent: a read-only triage that groups the
+comments into prioritized action items (structural changes first), the
+user's decisions on anything risky, implementation phases, then a read-only
+verifier that checks every thread against the code. The main session pushes
+and replies in each thread with the real commit hash.
 
 ## Docs
 
