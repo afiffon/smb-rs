@@ -22,8 +22,8 @@ tokio = { workspace = true, features = [
     "time",
 ], optional = true }
 tokio-util = { workspace = true, optional = true }
-futures-core = { workspace = true, optional = true }
-futures-util = { workspace = true, optional = true }
+# `maybe_async` emits `#[async_trait::async_trait]` on the transport traits in async builds.
+async-trait = { workspace = true, optional = true }
 # Shutting down both directions of a split tokio socket (`SmbTransportWrite::shutdown`).
 socket2 = { version = "0.6", optional = true }
 
@@ -51,7 +51,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
 [features]
 default = ["async", "netbios-transport"]
-async = ["tokio", "futures-core", "futures-util", "socket2"]
+async = ["tokio", "async-trait", "socket2"]
 is_sync = ["maybe-async/is_sync"]
 
 netbios-transport = []

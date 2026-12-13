@@ -1,14 +1,10 @@
 use crate::error::*;
 use crate::{SmbTransport, SmbTransportRead, SmbTransportWrite};
 
-#[cfg(feature = "async")]
-use futures_core::future::BoxFuture;
 use maybe_async::*;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-#[cfg(feature = "async")]
-use futures_util::FutureExt;
 #[cfg(not(feature = "async"))]
 use std::{
     io::{self, Read, Write},
@@ -136,66 +132,17 @@ impl TcpTransport {
             _ => e.into(),
         }
     }
+}
 
-    /// Shuts down both directions of the socket. Both halves share it, so this also ends
-    /// a read blocked on the read half.
-    fn shutdown_socket(&self) -> Result<()> {
-        let writer = self.writer.as_ref().ok_or(TransportError::NotConnected)?;
-        #[cfg(feature = "async")]
-        let result = socket2::SockRef::from(writer.as_ref()).shutdown(std::net::Shutdown::Both);
-        #[cfg(not(feature = "async"))]
-        let result = writer.shutdown(std::net::Shutdown::Both);
-        match result {
-            Err(e) if e.kind() != io::ErrorKind::NotConnected => Err(self.map_tcp_error(e)),
-            _ => Ok(()),
-        }
-    }
-
-    #[maybe_async]
-    #[inline]
-    async fn receive_exact(&mut self, out_buf: &mut [u8]) -> Result<()> {
-        let reader = self.reader.as_mut().ok_or(TransportError::NotConnected)?;
-        log::trace!("Reading {} bytes.", out_buf.len());
-        let result = reader.read_exact(out_buf).await;
-        result.map_err(|e| self.map_tcp_error(e))?;
-        log::trace!("Read {} bytes OK.", out_buf.len());
-        Ok(())
-    }
-
-    #[maybe_async::maybe_async]
-    #[inline]
-    async fn send_raw(&mut self, message: &[u8]) -> Result<()> {
-        log::trace!("Sending {} bytes.", message.len());
-        let writer = self.writer.as_mut().ok_or(TransportError::NotConnected)?;
-        let result = writer.write_all(message).await;
-        result.map_err(|e| self.map_tcp_error(e))?;
-        Ok(())
-    }
-
-    #[maybe_async::maybe_async]
-    #[inline]
-    async fn do_connect(&mut self, _server_name: &str, server_address: SocketAddr) -> Result<()> {
+#[maybe_async]
+impl SmbTransport for TcpTransport {
+    async fn connect(&mut self, _server_name: &str, server_address: SocketAddr) -> Result<()> {
         let socket = self.connect_timeout(&server_address).await?;
         socket.set_nodelay(true)?;
         let (r, w) = Self::split_socket(socket)?;
         self.reader = Some(r);
         self.writer = Some(w);
         Ok(())
-    }
-}
-
-impl SmbTransport for TcpTransport {
-    #[cfg(feature = "async")]
-    fn connect<'a>(
-        &'a mut self,
-        server_name: &'a str,
-        server_address: SocketAddr,
-    ) -> BoxFuture<'a, Result<()>> {
-        self.do_connect(server_name, server_address).boxed()
-    }
-    #[cfg(not(feature = "async"))]
-    fn connect(&mut self, server_name: &str, server_address: SocketAddr) -> Result<()> {
-        self.do_connect(server_name, server_address)
     }
 
     fn split(self: Box<Self>) -> Result<(Box<dyn SmbTransportRead>, Box<dyn SmbTransportWrite>)> {
@@ -226,34 +173,40 @@ impl SmbTransport for TcpTransport {
     }
 }
 
+#[maybe_async]
 impl SmbTransportWrite for TcpTransport {
-    #[cfg(feature = "async")]
-    fn send_raw<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, Result<()>> {
-        self.send_raw(buf).boxed()
-    }
-    #[cfg(not(feature = "async"))]
-    fn send_raw(&mut self, buf: &[u8]) -> Result<()> {
-        self.send_raw(buf)
+    async fn send_raw(&mut self, buf: &[u8]) -> Result<()> {
+        log::trace!("Sending {} bytes.", buf.len());
+        let writer = self.writer.as_mut().ok_or(TransportError::NotConnected)?;
+        let result = writer.write_all(buf).await;
+        result.map_err(|e| self.map_tcp_error(e))?;
+        Ok(())
     }
 
-    #[cfg(feature = "async")]
-    fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, Result<()>> {
-        async { self.shutdown_socket() }.boxed()
-    }
-    #[cfg(not(feature = "async"))]
-    fn shutdown(&mut self) -> Result<()> {
-        self.shutdown_socket()
+    /// Shuts down both directions of the socket. Both halves share it, so this also ends
+    /// a read blocked on the read half.
+    async fn shutdown(&mut self) -> Result<()> {
+        let writer = self.writer.as_ref().ok_or(TransportError::NotConnected)?;
+        #[cfg(feature = "async")]
+        let result = socket2::SockRef::from(writer.as_ref()).shutdown(std::net::Shutdown::Both);
+        #[cfg(not(feature = "async"))]
+        let result = writer.shutdown(std::net::Shutdown::Both);
+        match result {
+            Err(e) if e.kind() != io::ErrorKind::NotConnected => Err(self.map_tcp_error(e)),
+            _ => Ok(()),
+        }
     }
 }
 
+#[maybe_async]
 impl SmbTransportRead for TcpTransport {
-    #[cfg(feature = "async")]
-    fn receive_exact<'a>(&'a mut self, out_buf: &'a mut [u8]) -> BoxFuture<'a, Result<()>> {
-        self.receive_exact(out_buf).boxed()
-    }
-    #[cfg(not(feature = "async"))]
-    fn receive_exact(&mut self, out_buf: &mut [u8]) -> Result<()> {
-        self.receive_exact(out_buf)
+    async fn receive_exact(&mut self, out_buf: &mut [u8]) -> Result<()> {
+        let reader = self.reader.as_mut().ok_or(TransportError::NotConnected)?;
+        log::trace!("Reading {} bytes.", out_buf.len());
+        let result = reader.read_exact(out_buf).await;
+        result.map_err(|e| self.map_tcp_error(e))?;
+        log::trace!("Read {} bytes OK.", out_buf.len());
+        Ok(())
     }
 
     #[cfg(not(feature = "async"))]

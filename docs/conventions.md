@@ -25,13 +25,21 @@ The `smb` crate builds in exactly one of three modes: `async`,
   once polled its socket with a short read timeout so it could notice a stop
   request. That broke message framing (#207). The fix made it stop the way
   the async backend does, with a signal. It did not patch the transport.
-- **Transport traits mirror the modes, nothing more.** `smb-transport`
-  traits split signatures by `#[cfg(feature = "async")]` (a `BoxFuture` or
-  a plain return). Prefer a method that exists in both modes. A sync-only
-  method such as `set_read_timeout` is allowed only when it is the sync
-  counterpart of something the async runtime gives for free. Document what it
-  pairs with, and place it after the paired async/sync definitions, not
-  between them (#212).
+- **Transport traits mirror the modes, nothing more.** Each `smb-transport`
+  trait method is written once as `async fn`, with
+  `#[maybe_async::maybe_async]` on the trait and on every impl. In async
+  builds that adds `#[async_trait]`, which keeps `Box<dyn SmbTransport>`
+  working. Prefer a method that exists in both modes. A sync-only method such
+  as `set_read_timeout` is allowed only when it is the sync counterpart of
+  something the async runtime gives for free. Document what it pairs with,
+  and place it after the shared methods (#212).
+- **Don't write async/sync pairs by hand.** No
+  `#[cfg(feature = "async")] fn x<'a>(..) -> BoxFuture<'a, ..>` next to a
+  `#[cfg(not(feature = "async"))] fn x(..)`, and no private inherent method
+  that only exists to be wrapped by both. Write one `async fn` and let
+  `maybe_async` produce both modes. Keep `#[cfg]` splits for code whose
+  logic really differs per mode, such as `TcpTransport::connect_timeout`
+  (#212).
 - **`SmbTransportWrite::shutdown()` closes the connection in both modes.**
   Both backends call it when the send loop ends. In `multi_threaded` it is
   what wakes the blocked receive thread (#212).

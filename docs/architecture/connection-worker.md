@@ -50,10 +50,10 @@ check is a pair of `compile_error!`s at `crates/smb/src/lib.rs:4-19`.
     `Mutex`/`RwLock` wrappers that return `LockResult`, so `.lock().await?`
     compiles the same way in both modes.
 - **The transport crate has two modes only**: `async` (default) and
-  `is_sync`. Trait method signatures are duplicated under
-  `#[cfg(feature = "async")]` (returning `BoxFuture`) and
-  `#[cfg(not(feature = "async"))]`. `quic` and `rdma` refuse to compile
-  together with `is_sync` (`crates/smb-transport/src/lib.rs:61-71`).
+  `is_sync`. Its traits and their impls use `#[maybe_async::maybe_async]` in
+  its default (`Send`) mode, so each method is written once as `async fn`
+  (see section 7). `quic` and `rdma` refuse to compile together with
+  `is_sync` (`crates/smb-transport/src/lib.rs:61-71`).
 
 Notes:
 
@@ -372,19 +372,33 @@ is set or the channel disconnects). The notification path does not use
 
 ### Traits (`src/traits.rs`)
 
-- `SmbTransport: Send + SmbTransportRead + SmbTransportWrite` (`:11-30`):
+Each trait and each impl carries `#[maybe_async::maybe_async]` (default
+`Send` mode), and each I/O method is written once as `async fn`:
+
+- In async builds the macro adds `#[async_trait::async_trait]`, so a method
+  returns `Pin<Box<dyn Future + Send + '_>>`. The traits stay dyn-compatible,
+  and `Box<dyn SmbTransport>` works as before. Implementors outside the crate
+  must put `#[maybe_async::maybe_async]` (or `#[async_trait::async_trait]` in
+  async-only code) on their impls too.
+- Under `is_sync` the macro strips `async` and `.await`, giving plain `fn`s.
+- The `#[maybe_async(AFIT)]` mode the `smb` crate uses is not an option here:
+  native `async fn` in traits is not dyn-compatible.
+
+The traits:
+
+- `SmbTransport: Send + SmbTransportRead + SmbTransportWrite` (`:12-25`):
   `connect`, `default_port`, `split(self: Box<Self>) -> (Box<dyn SmbTransportRead>, Box<dyn SmbTransportWrite>)`,
   and `remote_address`.
-- `SmbTransportWrite` (`:32-74`): the required method is `send_raw(&[u8])`.
-  The provided `send(&IoVec)` writes a 4-byte `SmbTcpMessageHeader`
-  (`stream_protocol_length = data.total_size()`), then each iovec buffer
-  (async `:39-56`, sync `:59-73`).
-- `SmbTransportRead` (`:87-140`): the required method is
+- `SmbTransportWrite` (`:27-56`): the required methods are `send_raw(&[u8])`
+  and `shutdown()`. The provided `send(&IoVec)` writes a 4-byte
+  `SmbTcpMessageHeader` (`stream_protocol_length = data.total_size()`), then
+  each iovec buffer (`:31-45`).
+- `SmbTransportRead` (`:65-92`): the required method is
   `receive_exact(&mut [u8])`. The provided `receive()` reads the 4-byte
   header with `receive_exact`, allocates `stream_protocol_length` bytes, and
-  `receive_exact`s the body (async `:94-114`, sync `:117-134`). The sync-only
-  required method is `set_read_timeout(Duration)` (`:138-139`).
-- `SmbTransportReadExt` / `SmbTransportWriteExt` (`:76-85`, `:142-177`)
+  `receive_exact`s the body (`:69-85`). The sync-only required method is
+  `set_read_timeout(Duration)` (`:88-91`), after the shared methods.
+- `SmbTransportReadExt` / `SmbTransportWriteExt` (`:58-63`, `:94-116`)
   provide `receive` on `dyn` objects.
 
 ### Framing (`src/tcp/msg.rs:5-17`)
@@ -398,9 +412,9 @@ length, and all later messages are misparsed.
 
 - Async: `tokio::net::TcpStream` split into `OwnedReadHalf` /
   `OwnedWriteHalf`. Sync: `std::net::TcpStream`, which `split_socket`
-  (`:103-108`) duplicates with `try_clone()`, so both halves share
+  (`:90-94`) duplicates with `try_clone()`, so both halves share
   one OS socket.
-- `connect_timeout` (`:56-73` sync, `:79-92` async) uses the connection
+- `connect_timeout` (`:52-60` sync, `:66-80` async) uses the connection
   timeout. `Duration::ZERO` means no timeout. A connect timeout becomes
   `TransportError::ConnectTimeout`.
 - Async `receive_exact` is `reader.read_exact(buf)` with errors mapped by
@@ -425,10 +439,10 @@ length, and all later messages are misparsed.
   `socket2::SockRef` on the tokio write half, because tokio only offers a
   write-side shutdown. Both halves share the socket, so a read blocked on
   the read half ends. A socket the peer already closed is not an error.
-- `set_read_timeout` (sync, `:238-244`) calls
+- `set_read_timeout` (sync, `:212-219`) calls
   `reader.set_read_timeout(Some(timeout))` on the read half. Because of
   `try_clone`, this is the same socket as the write half.
-- `split` (`:188-201`) moves `reader` and `writer` into two new
+- `split` (`:148-161`) moves `reader` and `writer` into two new
   `TcpTransport`s.
 
 ### `NetBiosTransport` (`src/netbios/transport.rs`, feature `netbios-transport`, default on)
@@ -436,22 +450,22 @@ length, and all later messages are misparsed.
 It wraps a `TcpTransport`. `connect` does the NBSS session request and
 response, then all I/O is delegated to the TCP transport. NBSS session
 message framing is wire-compatible with the SMB TCP header. `split`
-returns the inner TCP halves (`:109-115`). Default port is 139.
+returns the inner TCP halves (`:91-97`). Default port is 139.
 
 ### `QuicTransport` (`src/quic/`, feature `quic`, async only)
 
-`receive_exact` is `recv_stream.read_exact` (`quic/transport.rs:168-172`).
+`receive_exact` is `recv_stream.read_exact` (`quic/transport.rs:245-252`).
 `From<QuicError> for TransportError` maps a lost connection or a
 finished/closed/reset stream to `TransportError::NotConnected`, like TCP,
 so the worker loops end. Other QUIC errors are
 `TransportError::QuicError(_)`. `shutdown` finishes the send stream and
-closes the endpoint, which ends a read on the other half. The sync methods
-are `unimplemented!`.
+closes the endpoint, which ends a read on the other half. There are no sync
+methods: the module has a `compile_error!` without `async`.
 
 ### `RdmaTransport` (`src/rdma/`, feature `rdma`, async only)
 
 It overrides `receive()` and `send()` directly
-(`rdma/transport.rs:612-633`). `receive_exact` and `send_raw` are
+(`rdma/transport.rs:610-623`). `receive_exact` and `send_raw` are
 `unimplemented!`. The `async-rdma` dependency is commented out in
 `crates/smb-transport/Cargo.toml`. Errors surface as
 `TransportError::RdmaError(_)`.
@@ -639,9 +653,9 @@ Options for writing one:
   `remote_address`, and in sync mode `set_read_timeout`. Because `receive()`
   and `send()` are provided methods built on these, a mock that returns
   `WouldBlock` in the middle of the body reproduces #207 directly against
-  `SmbTransportRead::receive()`. The signatures differ by mode (`BoxFuture`
-  vs plain), so gate the impl with `#[cfg(feature = "async")]` /
-  `#[cfg(not(feature = "async"))]`, or use `maybe_async`.
+  `SmbTransportRead::receive()`. Write the impl once with `async fn` and
+  `#[maybe_async::maybe_async]` on the `impl` block, as the real transports
+  do.
 - **Loopback TCP.** `std::net::TcpListener` / `tokio::net::TcpListener` on
   `127.0.0.1:0`, with `TcpTransport::new(..)` + `connect`. For #207, the
   server pauses in the middle of a message (see `serve` in

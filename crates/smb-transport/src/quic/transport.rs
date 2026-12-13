@@ -21,8 +21,6 @@ use crate::{
     QuicConfig, TransportError,
     traits::{SmbTransport, SmbTransportRead, SmbTransportWrite},
 };
-use futures_core::future::BoxFuture;
-use futures_util::FutureExt;
 use quinn::{Endpoint, crypto::rustls::QuicClientConfig};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
@@ -158,39 +156,25 @@ impl QuicTransport {
     pub fn can_write(&self) -> bool {
         self.send_stream.is_some()
     }
-
-    async fn send_raw(&mut self, buf: &[u8]) -> Result<()> {
-        let send_stream = self.send_stream.as_mut().ok_or(QuicError::NotConnected)?;
-        send_stream.write_all(buf).await?;
-        Ok(())
-    }
-
-    async fn receive_exact(&mut self, out_buf: &mut [u8]) -> Result<()> {
-        let recv_stream = self.recv_stream.as_mut().ok_or(QuicError::NotConnected)?;
-        recv_stream.read_exact(out_buf).await?;
-        Ok(())
-    }
 }
 
+#[maybe_async::maybe_async]
 impl SmbTransport for QuicTransport {
-    fn connect<'a>(
-        &'a mut self,
-        server_name: &'a str,
+    async fn connect(
+        &mut self,
+        server_name: &str,
         server_address: SocketAddr,
-    ) -> BoxFuture<'a, crate::error::Result<()>> {
+    ) -> crate::error::Result<()> {
         let timeout = self.timeout;
-        async move {
-            select! {
-                res = self.inner_connect(server_name, server_address) => {
-                    res
-                },
-                _ = tokio::time::sleep(timeout) => {
-                    log::debug!("QUIC Connection timed out after {:?}", timeout);
-                    Err(crate::TransportError::ConnectTimeout(timeout))
-                }
+        select! {
+            res = self.inner_connect(server_name, server_address) => {
+                res
+            },
+            _ = tokio::time::sleep(timeout) => {
+                log::debug!("QUIC Connection timed out after {:?}", timeout);
+                Err(crate::TransportError::ConnectTimeout(timeout))
             }
         }
-        .boxed()
     }
 
     fn split(
@@ -234,48 +218,36 @@ impl SmbTransport for QuicTransport {
     }
 }
 
+#[maybe_async::maybe_async]
 impl SmbTransportWrite for QuicTransport {
-    #[cfg(feature = "async")]
-    fn send_raw<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, crate::error::Result<()>> {
-        async { Ok(self.send_raw(buf).await?) }.boxed()
-    }
-    #[cfg(not(feature = "async"))]
-    fn send_raw(&mut self, buf: &[u8]) -> Result<()> {
-        unimplemented!("QUIC transport requires async feature to be enabled");
+    async fn send_raw(&mut self, buf: &[u8]) -> crate::error::Result<()> {
+        let send_stream = self.send_stream.as_mut().ok_or(QuicError::NotConnected)?;
+        send_stream.write_all(buf).await.map_err(QuicError::from)?;
+        Ok(())
     }
 
-    #[cfg(feature = "async")]
-    fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, crate::error::Result<()>> {
-        async {
-            let send_stream = self
-                .send_stream
-                .as_mut()
-                .ok_or(TransportError::NotConnected)?;
-            if let Err(e) = send_stream.finish() {
-                log::debug!("QUIC send stream already closed: {e}");
-            }
-            // Closing the endpoint closes the connection, which ends a read on the other half.
-            self.endpoint.close(0u32.into(), b"");
-            Ok(())
+    async fn shutdown(&mut self) -> crate::error::Result<()> {
+        let send_stream = self
+            .send_stream
+            .as_mut()
+            .ok_or(TransportError::NotConnected)?;
+        if let Err(e) = send_stream.finish() {
+            log::debug!("QUIC send stream already closed: {e}");
         }
-        .boxed()
-    }
-    #[cfg(not(feature = "async"))]
-    fn shutdown(&mut self) -> Result<()> {
-        unimplemented!("QUIC transport requires async feature to be enabled");
+        // Closing the endpoint closes the connection, which ends a read on the other half.
+        self.endpoint.close(0u32.into(), b"");
+        Ok(())
     }
 }
 
+#[maybe_async::maybe_async]
 impl SmbTransportRead for QuicTransport {
-    #[cfg(feature = "async")]
-    fn receive_exact<'a>(
-        &'a mut self,
-        out_buf: &'a mut [u8],
-    ) -> BoxFuture<'a, crate::error::Result<()>> {
-        async { Ok(self.receive_exact(out_buf).await?) }.boxed()
-    }
-    #[cfg(not(feature = "async"))]
-    fn receive_exact(&mut self, out_buf: &mut [u8]) -> Result<Vec<u8>> {
-        unimplemented!("QUIC transport requires async feature to be enabled");
+    async fn receive_exact(&mut self, out_buf: &mut [u8]) -> crate::error::Result<()> {
+        let recv_stream = self.recv_stream.as_mut().ok_or(QuicError::NotConnected)?;
+        recv_stream
+            .read_exact(out_buf)
+            .await
+            .map_err(QuicError::from)?;
+        Ok(())
     }
 }
