@@ -134,7 +134,7 @@ async fn _test_connection_timeout_fail(
 
     if !matches!(
         share_connect_result,
-        Err(smb::Error::TransportError(TransportError::Timeout(
+        Err(smb::Error::TransportError(TransportError::ConnectTimeout(
             CONNECT_TIMEOUT
         )))
     ) {
