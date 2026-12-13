@@ -126,8 +126,10 @@ impl AsyncBackend {
     ) -> crate::Result<()> {
         select! {
             // Send a message to the server.
-            message_to_send = send_channel.recv() => {
-                worker.outgoing_data_callback(message_to_send, wtransport).await
+            message_to_send = send_channel.recv() => match message_to_send {
+                Some(message) => worker.outgoing_data_callback(message, wtransport).await,
+                // The channel closes only once the worker, which holds the sender, is gone.
+                None => Err(Error::ConnectionStopped),
             },
             // Cancel the loop.
             _ = self.token.cancelled() => {

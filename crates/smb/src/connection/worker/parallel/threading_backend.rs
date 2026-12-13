@@ -8,6 +8,15 @@ use crate::{Error, msg_handler::IncomingMessage};
 
 use super::{backend_trait::MultiWorkerBackend, base::ParallelWorker};
 
+/// A message to the send thread.
+#[derive(Debug)]
+pub enum SendLoopMessage {
+    /// Sends this message to the server.
+    Send(IoVec),
+    /// Ends the send loop. Sent on stop and when the server closes the connection.
+    Stop,
+}
+
 #[derive(Debug)]
 pub struct ThreadingBackend {
     worker: Arc<ParallelWorker<Self>>,
@@ -66,7 +75,7 @@ impl ThreadingBackend {
         self.worker.stop_and_fail_waiters();
         // The worker is stopped now, so waking the send thread ends its loop, which then
         // shuts the connection down, as `stop` would.
-        if closed_by_server && self.worker.sender.send(None).is_err() {
+        if closed_by_server && self.worker.sender.send(SendLoopMessage::Stop).is_err() {
             log::debug!("Send loop already exited; nothing to wake.");
         }
     }
@@ -74,7 +83,7 @@ impl ThreadingBackend {
     fn loop_send(
         &self,
         mut wtransport: Box<dyn SmbTransportWrite>,
-        send_channel: mpsc::Receiver<Option<IoVec>>,
+        send_channel: mpsc::Receiver<SendLoopMessage>,
     ) {
         loop {
             match self.loop_send_next(send_channel.recv(), wtransport.as_mut()) {
@@ -98,15 +107,20 @@ impl ThreadingBackend {
     #[inline]
     fn loop_send_next(
         &self,
-        message: Result<Option<IoVec>, mpsc::RecvError>,
+        message: Result<SendLoopMessage, mpsc::RecvError>,
         wtransport: &mut dyn SmbTransportWrite,
     ) -> crate::Result<()> {
-        self.worker.outgoing_data_callback(message?, wtransport)
+        match message? {
+            SendLoopMessage::Send(message) => {
+                self.worker.outgoing_data_callback(message, wtransport)
+            }
+            SendLoopMessage::Stop => Err(Error::ConnectionStopped),
+        }
     }
 }
 
 impl MultiWorkerBackend for ThreadingBackend {
-    type SendMessage = Option<IoVec>;
+    type SendMessage = SendLoopMessage;
 
     type AwaitingNotifier = std::sync::mpsc::Sender<crate::Result<IncomingMessage>>;
     type AwaitingWaiter = std::sync::mpsc::Receiver<crate::Result<IncomingMessage>>;
@@ -154,7 +168,7 @@ impl MultiWorkerBackend for ThreadingBackend {
 
         // Wake up the sender to stop the loop. If the send loop has already exited
         // (e.g. the connection was closed), the channel is closed and there is nothing to wake.
-        if self.worker.sender.send(None).is_err() {
+        if self.worker.sender.send(SendLoopMessage::Stop).is_err() {
             log::debug!("Send loop already exited; nothing to wake.");
         }
 
@@ -173,7 +187,7 @@ impl MultiWorkerBackend for ThreadingBackend {
     }
 
     fn wrap_msg_to_send(msg: IoVec) -> Self::SendMessage {
-        Some(msg)
+        SendLoopMessage::Send(msg)
     }
 
     fn make_notifier_awaiter_pair() -> (Self::AwaitingNotifier, Self::AwaitingWaiter) {

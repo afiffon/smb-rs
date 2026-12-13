@@ -204,21 +204,9 @@ where
     /// to send a message to the server.
     pub async fn outgoing_data_callback(
         self: &Arc<Self>,
-        message: Option<IoVec>,
+        message: IoVec,
         wtransport: &mut dyn SmbTransportWrite,
     ) -> crate::Result<()> {
-        let message = match message {
-            Some(m) => m,
-            None => {
-                if self.stopped() {
-                    return Err(Error::ConnectionStopped);
-                } else {
-                    return Err(Error::MessageProcessingError(
-                        "Empty message cannot be sent to the server.".to_string(),
-                    ));
-                }
-            }
-        };
         wtransport.send(&message).await?;
 
         Ok(())
