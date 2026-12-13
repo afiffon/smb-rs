@@ -50,7 +50,8 @@ pub(crate) fn is_read_timeout_kind(kind: std::io::ErrorKind) -> bool {
 }
 
 /// Whether an I/O error kind means the connection is gone. `TimedOut` here is the
-/// connection timing out; check for a read timeout first (see [`is_read_timeout_kind`]).
+/// connection timing out; in sync builds, check for a read timeout first
+/// (`is_read_timeout_kind`).
 pub(crate) fn is_connection_closed_kind(kind: std::io::ErrorKind) -> bool {
     use std::io::ErrorKind::*;
     matches!(

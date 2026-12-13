@@ -202,12 +202,15 @@ parallel mode, each call registers a new waiter for the same `msg_id`.
 | `stopped: AtomicBool` | Set only by `ParallelWorker::stop()` (`:238`). Checked in `receive_next` (`:281`) and `outgoing_data_callback` (`:191`). |
 | `timeout: AtomicU64` (ms) | Connection timeout, used as the default per-receive wait. |
 
-There is an `Arc` cycle: `ParallelWorker.backend_impl -> Arc<Backend>`, and
-`ThreadingBackend.worker -> Arc<ParallelWorker>`
-(`threading_backend.rs:13`). The loop threads and tasks also hold clones. The
-cycle is broken only when `ParallelWorker::stop()` `take()`s `backend_impl`.
-Because the backend keeps the worker, and with it `sender`, alive, the send
-channel's receiver never sees "all senders dropped" while the backend runs.
+Ownership: `ParallelWorker.backend_impl -> Arc<Backend>`. The backend does
+not own the worker: `ThreadingBackend.worker` is a `Weak`, and
+`AsyncBackend` keeps none. The loop threads and tasks each hold an
+`Arc<ParallelWorker>` (and an `Arc<Backend>`) while they run, so there is no
+reference cycle: a worker dropped without `stop()` is freed, with its backend
+and the connection the backend holds, once both loops end
+(`drop_without_stop`). Because a running loop keeps the worker, and with it
+`sender`, alive, the send channel's receiver never sees "all senders
+dropped" while the loops run.
 
 ### Backend abstraction (`backend_trait.rs:12-43`, `MultiWorkerBackend`)
 
@@ -312,17 +315,18 @@ is set or the channel disconnects). The notification path does not use
   ```rust
   while !self.is_cancelled() {
       let next = rtransport.receive(); // blocks; no read timeout
-      match self.worker.incoming_data_callback(next) {
+      match worker.incoming_data_callback(next) {
           Ok(_) => {}
           // A closed connection: our own shutdown, or the server closed it.
           Err(Error::ConnectionStopped) => { closed_by_server = self.on_connection_stopped(); break; }
           Err(e) => log::error!(...),
       }
   }
-  self.worker.stop_and_fail_waiters(); // stopped = true, fail waiters
-  if closed_by_server { self.worker.sender.send(SendLoopMessage::Stop); } // wake the send thread
+  worker.stop_and_fail_waiters(); // stopped = true, fail waiters
+  if closed_by_server { worker.sender.send(SendLoopMessage::Stop); } // wake the send thread
   ```
 
+  `worker` is the loop's own `Arc<ParallelWorker>`, passed in by `start`.
   `on_connection_stopped` sets the backend's `stopped` and reports whether
   it was already set, that is, whether `stop()` caused this.
 
@@ -336,7 +340,8 @@ is set or the channel disconnects). The notification path does not use
   `ConnectionStopped`. When the loop breaks, the `mpsc::Receiver` is
   dropped, and every later `sender.send` returns `Err`.
 - `stop`: sets `self.stopped`, `take()`s the join handles
-  (`ConnectionStopped` if they are already gone), sends `Stop` to wake a
+  (`ConnectionStopped` if they are already gone), sends `Stop` (through the
+  upgraded `Weak` worker) to wake a
   send thread that waits for a message, and then **closes the connection
   through the shutdown handle**. That ends the receive thread's blocked read,
   and also a send thread blocked in `write_all` because the peer stopped
@@ -351,9 +356,10 @@ is set or the channel disconnects). The notification path does not use
 
 ### `AsyncBackend` (`async`): `parallel/async_backend.rs`
 
-- `start`: `transport.split()`, then spawns `loop_receive` and
-  `loop_send` with `tokio::spawn`. There is no read timeout: the async
-  transport has no `set_read_timeout`.
+- `start`: takes `transport.shutdown_handle()` (section 7), then
+  `transport.split()`, then spawns `loop_receive` and `loop_send` with
+  `tokio::spawn`, each with its own `Arc<ParallelWorker>`. There is no read
+  timeout: the async transport has no `set_read_timeout`.
 - Each loop step is one future raced against the token:
   `select! { <whole step> => result, token.cancelled() => Err(ConnectionStopped) }`.
   For the receive loop the step is `rtransport.receive()` followed by
@@ -370,9 +376,11 @@ is set or the channel disconnects). The notification path does not use
   `stop_and_fail_waiters()`. The send loop calls `send_channel.close()`, so
   later `ParallelWorker::send` calls fail fast with `ConnectionStopped`, and
   then `wtransport.shutdown()`, as the threaded backend does.
-- `stop`: sets `stopped`, `token.cancel()`, takes the handles (or returns
-  `ConnectionStopped`), and awaits both. It does not use a sentinel message
-  and has no `unwrap`.
+- `stop`: sets `stopped`, `token.cancel()`, closes the connection through
+  the shutdown handle, takes the handles (or returns `ConnectionStopped`),
+  and awaits both. Cancelling alone ends the loops; the handle closes the
+  connection at once, as in the threaded backend, instead of when the send
+  loop next runs. It does not use a sentinel message and has no `unwrap`.
 
 ## 7. Transport layer: `crates/smb-transport`
 
@@ -394,27 +402,25 @@ The traits:
 
 - `SmbTransport: Send + SmbTransportRead + SmbTransportWrite`:
   `connect`, `default_port`, `split(self: Box<Self>) -> (Box<dyn SmbTransportRead>, Box<dyn SmbTransportWrite>)`,
-  and `remote_address`. The sync-only required method is
-  `shutdown_handle() -> Box<dyn SmbTransportShutdown>`, after the shared
-  methods. Its handle's `shutdown(&self)` closes the connection in both
-  directions from any thread, also after `split`, so a read or write blocked
-  on either half fails with `NotConnected`. It is the sync counterpart of
-  cancelling a pending future, which async callers get for free, so it has
-  no async form, and QUIC and RDMA (async only) don't implement it. The
-  `multi_threaded` worker's `stop` uses it (section 6).
-- `SmbTransportWrite` (`:27-56`): the required methods are `send_raw(&[u8])`
-  and `shutdown()`. The provided `send(&IoVec)` writes a 4-byte
+  `remote_address`, and `shutdown_handle() -> Box<dyn SmbTransportShutdown>`,
+  a plain (non-async) method in both modes. Take the handle before `split`.
+  Its `shutdown(&self)` closes the connection in both directions from any
+  thread or task, also after `split`, never blocks, and is idempotent, so a
+  read or write blocked on either half fails with `NotConnected`. Both
+  backends' `stop` use it (section 6).
+- `SmbTransportWrite`: the required methods are `send_raw(&[u8])` and
+  `shutdown()`. The provided `send(&IoVec)` writes a 4-byte
   `SmbTcpMessageHeader` (`stream_protocol_length = data.total_size()`), then
-  each iovec buffer (`:31-45`).
-- `SmbTransportRead` (`:65-92`): the required method is
-  `receive_exact(&mut [u8])`. The provided `receive()` reads the 4-byte
-  header with `receive_exact`, allocates `stream_protocol_length` bytes, and
-  `receive_exact`s the body (`:69-85`). The sync-only required method is
-  `set_read_timeout(Duration)` (`:88-91`), after the shared methods.
-- `SmbTransportReadExt` / `SmbTransportWriteExt` (`:58-63`, `:94-116`)
-  provide `receive` on `dyn` objects.
+  each iovec buffer.
+- `SmbTransportRead`: the required method is `receive_exact(&mut [u8])`.
+  The provided `receive()` reads the 4-byte header with `receive_exact`,
+  allocates `stream_protocol_length` bytes, and `receive_exact`s the body.
+  The sync-only required method is `set_read_timeout(Duration)`, after the
+  shared methods.
+- `SmbTransportReadExt` / `SmbTransportWriteExt` provide `receive` on `dyn`
+  objects.
 
-### Framing (`src/tcp/msg.rs:5-17`)
+### Framing (`src/tcp/msg.rs`)
 
 `SmbTcpMessageHeader` is big-endian: a magic `0x00` byte followed by a 24-bit
 length. `SIZE = 4`. There is no resynchronization marker. If the reader loses
@@ -425,9 +431,8 @@ length, and all later messages are misparsed.
 
 - Async: `tokio::net::TcpStream` split into `OwnedReadHalf` /
   `OwnedWriteHalf`. Sync: `std::net::TcpStream`, which `split_socket`
-  (`:90-94`) duplicates with `try_clone()`, so both halves share
-  one OS socket.
-- `connect_timeout` (`:52-60` sync, `:66-80` async) uses the connection
+  duplicates with `try_clone()`, so both halves share one OS socket.
+- `connect_timeout` (one version per mode) uses the connection
   timeout. `Duration::ZERO` means no timeout. A connect timeout becomes
   `TransportError::ConnectTimeout`.
 - Async `receive_exact` is `reader.read_exact(buf)` with errors mapped by
@@ -452,12 +457,18 @@ length, and all later messages are misparsed.
   `socket2::SockRef` on the tokio write half, because tokio only offers a
   write-side shutdown. Both halves share the socket, so a read blocked on
   the read half ends. A socket the peer already closed is not an error.
-- `shutdown_handle` (sync): a handle that owns a `try_clone` of the socket
-  and calls the same shutdown as `shutdown`. NetBIOS delegates to it.
-- `set_read_timeout` (sync, `:212-219`) calls
+- `shutdown_handle` (both modes): a handle that owns a duplicate of the
+  socket (a second descriptor for the same connection) as a
+  `std::net::TcpStream`, and shuts it down in both directions. Sync
+  duplicates the write half with `try_clone()`; async duplicates the tokio
+  write half's socket with `socket2::SockRef::try_clone()`, before the tokio
+  halves are split off, so no `unsafe` is needed. The handle doesn't
+  register with tokio: it only calls `shutdown`, and tokio's reactor then
+  wakes the pending read and write. NetBIOS delegates to it.
+- `set_read_timeout` (sync) calls
   `reader.set_read_timeout(Some(timeout))` on the read half. Because of
   `try_clone`, this is the same socket as the write half.
-- `split` (`:148-161`) moves `reader` and `writer` into two new
+- `split` moves `reader` and `writer` into two new
   `TcpTransport`s.
 
 ### `NetBiosTransport` (`src/netbios/transport.rs`, feature `netbios-transport`, default on)
@@ -465,22 +476,26 @@ length, and all later messages are misparsed.
 It wraps a `TcpTransport`. `connect` does the NBSS session request and
 response, then all I/O is delegated to the TCP transport. NBSS session
 message framing is wire-compatible with the SMB TCP header. `split`
-returns the inner TCP halves (`:91-97`). Default port is 139.
+returns the inner TCP halves, and `shutdown_handle` is the inner TCP
+transport's. Default port is 139.
 
 ### `QuicTransport` (`src/quic/`, feature `quic`, async only)
 
-`receive_exact` is `recv_stream.read_exact` (`quic/transport.rs:245-252`).
+`receive_exact` is `recv_stream.read_exact`.
 `From<QuicError> for TransportError` maps a lost connection or a
 finished/closed/reset stream to `TransportError::NotConnected`, like TCP,
 so the worker loops end. Other QUIC errors are
 `TransportError::QuicError(_)`. `shutdown` finishes the send stream and
-closes the endpoint, which ends a read on the other half. There are no sync
-methods: the module has a `compile_error!` without `async`.
+closes the endpoint, which ends a read on the other half. `shutdown_handle`
+returns a handle on a clone of the endpoint, and its `shutdown` closes the
+endpoint the same way. There are no sync methods: the module has a
+`compile_error!` without `async`.
 
 ### `RdmaTransport` (`src/rdma/`, feature `rdma`, async only)
 
-It overrides `receive()` and `send()` directly
-(`rdma/transport.rs:610-623`). `receive_exact` and `send_raw` are
+It overrides `receive()` and `send()` directly. `shutdown` and
+`shutdown_handle` do nothing: the RDMA connection closes when the transport
+is dropped. `receive_exact` and `send_raw` are
 `unimplemented!`. The `async-rdma` dependency is commented out in
 `crates/smb-transport/Cargo.toml`. Errors surface as
 `TransportError::RdmaError(_)`.
@@ -535,8 +550,10 @@ reading) is ended from outside.
 1. As above.
 2. `AsyncBackend.stopped = true`, then `token.cancel()`. Each loop's current
    step, including a blocked write, is dropped, and the loop exits.
-3. The send loop closes the channel and calls `wtransport.shutdown()`.
-4. Both tasks are awaited.
+3. The shutdown handle closes the connection at once.
+4. The send loop closes the channel and calls `wtransport.shutdown()`, which
+   is a no-op now.
+5. Both tasks are awaited.
 
 Stop caused by the connection dying (no user stop):
 
@@ -635,12 +652,13 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
   thread on that shutdown.
 - **Fix.** The async loops race each whole step against the token. The
   threaded `stop()` closes the connection itself through
-  `SmbTransport::shutdown_handle` (sections 6, 7 and 9).
+  `SmbTransport::shutdown_handle`, and the async `stop()` does too
+  (sections 6, 7 and 9).
 - **Tests.** The "send blocked" case of
   `parallel::tests::stop_and_close_release_waiters_and_end_both_loops`
   (async and multi_threaded; failed in both before the fix), and
   `shutdown_handle_wakes_a_blocked_read_and_write` in `smb-transport`
-  (sync).
+  (sync and async).
 
 ### 11.4 Other observations
 
@@ -670,9 +688,9 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
 | `buffered_response_is_returned_after_stop` (#208), `stop_releases_waiters_before_stopping_the_backend` | `parallel/base.rs` | async + multi_threaded |
 | `slow_responses_keep_framing` (#207), `stop_on_an_idle_connection_returns_promptly`, `closed_connection_fails_fast_and_stops_cleanly` (#208): a real worker over a loopback socket | `connection/worker.rs` | all three |
 | `stop_and_close_release_waiters_and_end_both_loops`: a table of cases over a loopback socket. User stop when idle, mid-header, mid-body, and with a send blocked on a peer that doesn't read; server FIN mid-header, mid-body, and later; server RST. Each case checks that a waiting request gets `ConnectionStopped`, that every call returns within 2 s, and that both loops end (before `stop()` when the server closed) | `parallel/tests.rs` | async + multi_threaded |
-| `concurrent_stops` (two `stop()`s at once, on an open connection and racing a server close: one `Ok`, one `InvalidState`), `drop_without_stop` (the loops still end once the server closes) | `parallel/tests.rs` | async + multi_threaded |
+| `concurrent_stops` (two `stop()`s at once, on an open connection and racing a server close: one `Ok`, one `InvalidState`), `drop_without_stop` (the loops still end once the server closes, and the worker and backend are freed: no reference cycle) | `parallel/tests.rs` | async + multi_threaded |
 | `closed_response_channel_is_a_typed_disconnect`, `response_timeout_is_distinct_from_disconnect` | `parallel/tests.rs` | async + multi_threaded |
-| `pauses_keep_message_framing`, `shutdown_wakes_a_blocked_read`, `io_error_kinds_map_to_explicit_errors`, `read_timeout_maps_to_read_timeout` (sync), `shutdown_handle_wakes_a_blocked_read_and_write` (sync) | `crates/smb-transport/src/tcp/transport.rs` | transport sync / async |
+| `pauses_keep_message_framing`, `shutdown_wakes_a_blocked_read`, `io_error_kinds_map_to_explicit_errors`, `read_timeout_needs_a_configured_timeout` (sync), `shutdown_handle_wakes_a_blocked_read_and_write` | `crates/smb-transport/src/tcp/transport.rs` | transport sync / async |
 | `transport_errors_convert_to_one_error_per_condition`, `io_adapters_preserve_categories_and_typed_causes` | `crates/smb/src/error.rs` | all |
 | `SmbTcpMessageHeader` binrw round-trip | `crates/smb-transport/src/tcp/msg.rs:19-30` | transport |
 | QUIC fingerprint handshake against a loopback `quinn` server | `crates/smb-transport/tests/quic_fingerprint.rs` | transport `quic` |
@@ -700,7 +718,7 @@ Options for writing one:
 - **Implement the traits in a test module.** A mock must implement
   `receive_exact` (scripted chunks, injecting `WouldBlock`/`TimedOut` errors
   or `NotConnected`), `send_raw`, `split`, `connect`, `default_port`,
-  `remote_address`, and in sync mode `set_read_timeout` and `shutdown_handle`. Because `receive()`
+  `remote_address`, `shutdown_handle`, and in sync mode `set_read_timeout`. Because `receive()`
   and `send()` are provided methods built on these, a mock that returns
   `WouldBlock` in the middle of the body reproduces #207 directly against
   `SmbTransportRead::receive()`. Write the impl once with `async fn` and

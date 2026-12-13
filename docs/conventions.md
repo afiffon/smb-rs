@@ -43,9 +43,13 @@ The `smb` crate builds in exactly one of three modes: `async`,
 - **`SmbTransportWrite::shutdown()` closes the connection in both modes.**
   Both backends call it when the send loop ends. In `multi_threaded`, a
   send loop that ends on its own wakes the blocked receive thread with it.
-  `stop()` instead closes the connection through
-  `SmbTransport::shutdown_handle`, the sync counterpart of cancelling a
-  future (#212).
+  `stop()` instead closes the connection from outside the loops through
+  `SmbTransport::shutdown_handle`, a plain method in both modes: TCP keeps a
+  duplicate of the socket, QUIC a clone of the endpoint (#212).
+- **A backend doesn't own its worker.** The worker owns the backend, so the
+  backend holds at most a `Weak` to it, and the loops hold the strong
+  references they need. Otherwise a worker dropped without `stop()` is never
+  freed, and neither is the socket its backend holds (#212).
 - **Keep mode differences out of observable behavior.** The same failure
   should produce the same error in every mode (see [Errors](#errors)).
 - **Don't use a timeout to stop or wake a thread.** Use a signal: a channel

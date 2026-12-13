@@ -172,9 +172,10 @@ where
     ///
     /// Called by [`stop`][Worker::stop] before it stops the backend, so waiters are released
     /// even if a backend thread is stuck (e.g. a send blocked on a peer that stopped reading),
-    /// and by the backends when their receive loop exits, after which no response can arrive. Both happen under the state
-    /// lock, so a [`receive_next`][Worker::receive_next] call either sees the stopped flag or is
-    /// woken here, and never waits for its full timeout on a dead connection.
+    /// and by the backends when their receive loop exits, after which no response can arrive.
+    /// Both happen under the state lock, so a [`receive_next`][Worker::receive_next] call
+    /// either sees the stopped flag or is woken here, and never waits for its full timeout on
+    /// a dead connection.
     pub(crate) async fn stop_and_fail_waiters(&self) {
         match self.state.lock().await {
             Ok(mut state) => {
