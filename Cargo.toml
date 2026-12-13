@@ -33,31 +33,34 @@ binrw = "0.15.2"
 modular-bitfield = "0.11.2"
 
 # Utilities
-thiserror = "2.0"
+thiserror = "2.0.21"
 pastey = "0.1.1"
 getset = "0.1"
 hex-literal = "1.1"
 time = { version = "0.3.45", features = ["macros"] }
 rand = "0.8.5"
-log = "0.4.22"
+log = "0.4.35"
 # Tests
 const_format = "0.2"
 
 # Async
-tokio = { version = "1.43" }
-maybe-async = "0.2"
+tokio = { version = "1.54.2" }
+maybe-async = "0.2.11"
 async-trait = "0.1.92"
-futures-util = { version = "0.3" }
-futures-core = { version = "0.3" }
-tokio-util = { version = "0.7" }
+futures-util = { version = "0.3.34" }
+futures-core = { version = "0.3.34" }
+tokio-util = { version = "0.7.20" }
 tokio-stream = { version = "0.1" }
 futures = { version = "0.3" }
 
+# Networking
+socket2 = "0.6.7"
+
 # TLS
-quinn = { version = "0.11.9" }
+quinn = { version = "0.11.12" }
 reqwest = { version = "0.12", default-features = false }
-rustls = { version = "0.23", default-features = false }
-rustls-platform-verifier = { version = "0.6.1", default-features = false }
+rustls = { version = "0.23.47", default-features = false }
+rustls-platform-verifier = { version = "0.7.1", default-features = false }
 
 # Proc Macros
 quote = "1"
