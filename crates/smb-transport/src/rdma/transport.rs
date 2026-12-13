@@ -630,4 +630,10 @@ impl SmbTransportWrite for RdmaTransport {
     ) -> futures_core::future::BoxFuture<'a, crate::error::Result<()>> {
         async { Ok(self._send_fragmented_data(message).await?) }.boxed()
     }
+
+    fn shutdown<'a>(&'a mut self) -> futures_core::future::BoxFuture<'a, crate::error::Result<()>> {
+        // The worker calls this on every stop, so it must not panic. The RDMA connection
+        // is closed when the transport is dropped.
+        async { Ok(()) }.boxed()
+    }
 }

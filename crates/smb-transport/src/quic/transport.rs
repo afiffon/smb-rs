@@ -132,7 +132,7 @@ impl QuicTransport {
             .map_err(|e| match e {
                 quinn::ConnectionError::TimedOut => {
                     log::error!("Connection timed out after {:?}", self.timeout);
-                    crate::TransportError::Timeout(self.timeout)
+                    crate::TransportError::ConnectTimeout(self.timeout)
                 }
                 _ => {
                     log::error!("Failed to connect to {server_name} at {server_address}: {e}");
@@ -186,7 +186,7 @@ impl SmbTransport for QuicTransport {
                 },
                 _ = tokio::time::sleep(timeout) => {
                     log::debug!("QUIC Connection timed out after {:?}", timeout);
-                    Err(crate::TransportError::Timeout(timeout))
+                    Err(crate::TransportError::ConnectTimeout(timeout))
                 }
             }
         }
@@ -241,6 +241,27 @@ impl SmbTransportWrite for QuicTransport {
     }
     #[cfg(not(feature = "async"))]
     fn send_raw(&mut self, buf: &[u8]) -> Result<()> {
+        unimplemented!("QUIC transport requires async feature to be enabled");
+    }
+
+    #[cfg(feature = "async")]
+    fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, crate::error::Result<()>> {
+        async {
+            let send_stream = self
+                .send_stream
+                .as_mut()
+                .ok_or(TransportError::NotConnected)?;
+            if let Err(e) = send_stream.finish() {
+                log::debug!("QUIC send stream already closed: {e}");
+            }
+            // Closing the endpoint closes the connection, which ends a read on the other half.
+            self.endpoint.close(0u32.into(), b"");
+            Ok(())
+        }
+        .boxed()
+    }
+    #[cfg(not(feature = "async"))]
+    fn shutdown(&mut self) -> Result<()> {
         unimplemented!("QUIC transport requires async feature to be enabled");
     }
 }

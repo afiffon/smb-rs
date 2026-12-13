@@ -1,5 +1,5 @@
 use crate::{error::*, sync_helpers::*};
-use smb_transport::{IoVec, SmbTransport, SmbTransportRead, SmbTransportWrite, TransportError};
+use smb_transport::{IoVec, SmbTransport, SmbTransportRead, SmbTransportWrite};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -21,6 +21,16 @@ impl ThreadingBackend {
     fn is_cancelled(&self) -> bool {
         self.stopped.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    /// Called by a loop that ended on [`Error::ConnectionStopped`]. Returns whether the
+    /// server closed the connection (rather than [`stop`][MultiWorkerBackend::stop]).
+    fn on_connection_stopped(&self) -> bool {
+        let closed_by_server = !self.stopped.swap(true, std::sync::atomic::Ordering::SeqCst);
+        if closed_by_server {
+            log::error!("Connection was closed by the server.");
+        }
+        closed_by_server
+    }
 }
 
 impl ThreadingBackend {
@@ -29,20 +39,13 @@ impl ThreadingBackend {
     /// `receive()` blocks with no read timeout, like the async backend's receive task.
     /// The send loop wakes it on stop by shutting the connection down (see [`Self::loop_send`]).
     fn loop_receive(&self, mut rtransport: Box<dyn SmbTransportRead>) {
+        let mut closed_by_server = false;
         while !self.is_cancelled() {
             let next = rtransport.receive();
             match self.worker.incoming_data_callback(next) {
                 Ok(_) => {}
-                Err(Error::TransportError(TransportError::NotConnected)) if self.is_cancelled() => {
-                    break;
-                }
-                Err(Error::TransportError(TransportError::NotConnected)) => {
-                    log::error!("Connection closed.");
-                    self.stopped
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    break;
-                }
                 Err(Error::ConnectionStopped) => {
+                    closed_by_server = self.on_connection_stopped();
                     break;
                 }
                 Err(e) => {
@@ -52,6 +55,11 @@ impl ThreadingBackend {
         }
         log::debug!("Receive loop finished. Cleaning up.");
         self.worker.receive_loop_finished();
+        // The worker is stopped now, so waking the send thread ends its loop, which then
+        // shuts the connection down, as `stop` would.
+        if closed_by_server && self.worker.sender.send(None).is_err() {
+            log::debug!("Send loop already exited; nothing to wake.");
+        }
     }
 
     fn loop_send(
@@ -62,13 +70,8 @@ impl ThreadingBackend {
         loop {
             match self.loop_send_next(send_channel.recv(), wtransport.as_mut()) {
                 Ok(_) => {}
-                Err(Error::TransportError(TransportError::NotConnected)) => {
-                    log::error!("Connection closed.");
-                    self.stopped
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    break;
-                }
                 Err(Error::ConnectionStopped) => {
+                    self.on_connection_stopped();
                     break;
                 }
                 Err(e) => {
@@ -123,11 +126,7 @@ impl MultiWorkerBackend for ThreadingBackend {
         let handle2 =
             std::thread::spawn(move || backend_send.loop_send(wtransport, send_channel_recv));
 
-        backend
-            .loop_handles
-            .lock()
-            .unwrap()
-            .replace((handle1, handle2));
+        backend.loop_handles.lock()?.replace((handle1, handle2));
 
         Ok(backend)
     }
@@ -140,8 +139,7 @@ impl MultiWorkerBackend for ThreadingBackend {
 
         let handles = self
             .loop_handles
-            .lock()
-            .unwrap()
+            .lock()?
             .take()
             .ok_or(Error::ConnectionStopped)?;
 
@@ -155,12 +153,12 @@ impl MultiWorkerBackend for ThreadingBackend {
         handles
             .0
             .join()
-            .map_err(|_| Error::JoinError("Error stopping receivedr".to_string()))?;
+            .map_err(|_| Error::JoinError("Receive thread panicked".to_string()))?;
 
         handles
             .1
             .join()
-            .map_err(|_| Error::JoinError("Error stopping sender".to_string()))?;
+            .map_err(|_| Error::JoinError("Send thread panicked".to_string()))?;
 
         Ok(())
     }

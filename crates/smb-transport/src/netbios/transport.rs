@@ -144,6 +144,10 @@ impl SmbTransportWrite for NetBiosTransport {
         self.tcp.send_raw(buf)
     }
 
+    #[cfg(feature = "async")]
+    fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, Result<()>> {
+        self.tcp.shutdown()
+    }
     #[cfg(not(feature = "async"))]
     fn shutdown(&mut self) -> Result<()> {
         self.tcp.shutdown()

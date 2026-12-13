@@ -2896,6 +2896,7 @@ dependencies = [
  "smb-dtyp",
  "smb-msg",
  "smb-tests",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",

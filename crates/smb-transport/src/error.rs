@@ -9,24 +9,27 @@ pub enum TransportError {
     InvalidMessage,
     #[error("Failed to parse transport message {0}")]
     ParseError(#[from] binrw::Error),
+    /// The connection is closed (by either side), or was never opened.
     #[error("Not connected")]
     NotConnected,
     #[error("Connection already split")]
     AlreadySplit,
-    #[error("Timed out after {}s", .0.as_secs())]
-    Timeout(std::time::Duration),
+    /// Connecting did not finish within the transport's timeout.
+    #[error("Connecting timed out after {0:?}")]
+    ConnectTimeout(std::time::Duration),
     /// No data arrived within the socket read timeout set with
     /// [`SmbTransportRead::set_read_timeout`][crate::SmbTransportRead] (sync only).
-    #[error("Read timed out")]
-    ReadTimeout,
+    #[error("Read timed out after {0:?}")]
+    ReadTimeout(std::time::Duration),
     #[error("Invalid address: {0}")]
     InvalidAddress(String),
     #[error("IO Error: {0}")]
     IoError(#[from] std::io::Error),
 
+    /// A QUIC error other than a closed connection, which is [`TransportError::NotConnected`].
     #[cfg(feature = "quic")]
     #[error("QUIC error: {0}")]
-    QuicError(#[from] crate::quic::QuicError),
+    QuicError(crate::quic::QuicError),
 
     #[cfg(feature = "rdma")]
     #[error("RDMA error: {0}")]
@@ -34,12 +37,21 @@ pub enum TransportError {
 }
 
 /// Whether an I/O error kind is a socket read timeout: [`std::io::ErrorKind::WouldBlock`]
-/// on Unix, [`std::io::ErrorKind::TimedOut`] on Windows.
+/// on Unix, [`std::io::ErrorKind::TimedOut`] on Windows. On Unix, `TimedOut` means the
+/// connection itself timed out, so it is a closed connection there.
+#[cfg(not(feature = "async"))]
 pub(crate) fn is_read_timeout_kind(kind: std::io::ErrorKind) -> bool {
+    kind == std::io::ErrorKind::WouldBlock
+        || (cfg!(windows) && kind == std::io::ErrorKind::TimedOut)
+}
+
+/// Whether an I/O error kind means the connection is gone.
+pub(crate) fn is_connection_closed_kind(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::*;
     matches!(
         kind,
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-    )
+        ConnectionAborted | ConnectionReset | BrokenPipe | NotConnected | UnexpectedEof
+    ) || (!cfg!(windows) && kind == TimedOut)
 }
 
 pub type Result<T> = std::result::Result<T, TransportError>;

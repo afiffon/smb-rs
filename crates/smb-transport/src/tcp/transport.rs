@@ -56,20 +56,11 @@ impl TcpTransport {
     fn connect_timeout(&mut self, endpoint: &SocketAddr) -> Result<TcpStream> {
         if self.timeout == Duration::ZERO {
             log::debug!("Connecting to {endpoint}.");
-            return TcpStream::connect(endpoint).map_err(Into::into);
+            return TcpStream::connect(endpoint).map_err(|e| self.map_connect_error(e));
         }
 
         log::debug!("Connecting to {endpoint} with timeout {:?}.", self.timeout);
-        TcpStream::connect_timeout(endpoint, self.timeout).map_err(|e| match e.kind() {
-            io::ErrorKind::TimedOut => {
-                log::error!("Connection timed out after {:?}", self.timeout);
-                TransportError::Timeout(self.timeout)
-            }
-            _ => {
-                log::error!("Failed to connect to {endpoint}: {e}");
-                e.into()
-            }
-        })
+        TcpStream::connect_timeout(endpoint, self.timeout).map_err(|e| self.map_connect_error(e))
     }
 
     /// Connects to a NetBios server in the specified endpoint with a timeout.
@@ -79,32 +70,31 @@ impl TcpTransport {
     async fn connect_timeout(&mut self, endpoint: &SocketAddr) -> Result<TcpStream> {
         if self.timeout == Duration::ZERO {
             log::debug!("Connecting to {endpoint}.",);
-            return TcpStream::connect(&endpoint).await.map_err(Into::into);
+            return TcpStream::connect(&endpoint)
+                .await
+                .map_err(|e| self.map_connect_error(e));
         }
 
         log::debug!("Connecting to {endpoint} with timeout {:?}.", self.timeout);
         select! {
-            res = TcpStream::connect(&endpoint) => res.map_err(Into::into),
+            res = TcpStream::connect(&endpoint) => res.map_err(|e| self.map_connect_error(e)),
             _ = tokio::time::sleep(self.timeout) => Err(
-                TransportError::Timeout(self.timeout)
+                TransportError::ConnectTimeout(self.timeout)
             ),
         }
     }
 
     /// Async implementation of split socket to read and write halves.
     #[cfg(feature = "async")]
-    fn split_socket(socket: TcpStream) -> (TcpRead, TcpWrite) {
-        let (r, w) = socket.into_split();
-        (r, w)
+    fn split_socket(socket: TcpStream) -> Result<(TcpRead, TcpWrite)> {
+        Ok(socket.into_split())
     }
 
     /// Sync implementation of split socket to read and write halves.
     #[cfg(not(feature = "async"))]
-    fn split_socket(socket: TcpStream) -> (TcpRead, TcpWrite) {
-        let rsocket = socket.try_clone().unwrap();
-        let wsocket = socket;
-
-        (rsocket, wsocket)
+    fn split_socket(socket: TcpStream) -> Result<(TcpRead, TcpWrite)> {
+        let rsocket = socket.try_clone()?;
+        Ok((rsocket, socket))
     }
 
     /// For synchronous implementations, gets the read timeout for the connection.
@@ -117,21 +107,47 @@ impl TcpTransport {
             .map_err(|e| e.into())
     }
 
-    /// Maps a TCP error to a crate error.
-    /// Connection aborts and unexpected EOFs are mapped to [Error::NotConnected].
-    #[inline]
-    fn map_tcp_error(e: io::Error) -> TransportError {
-        if e.kind() == io::ErrorKind::ConnectionAborted || e.kind() == io::ErrorKind::UnexpectedEof
-        {
-            log::error!("Got IO error: {e} -- Connection Error, notify NotConnected!");
+    /// Maps an I/O error on an open connection to a [`TransportError`]. This is the only
+    /// place the TCP transport inspects I/O error kinds:
+    /// - a closed or reset connection is [`TransportError::NotConnected`];
+    /// - a socket read timeout is [`TransportError::ReadTimeout`] (sync only);
+    /// - anything else stays [`TransportError::IoError`].
+    fn map_tcp_error(&self, e: io::Error) -> TransportError {
+        #[cfg(not(feature = "async"))]
+        if is_read_timeout_kind(e.kind()) {
+            log::trace!("Read timed out: {e}");
+            let timeout = self.read_timeout().ok().flatten().unwrap_or_default();
+            return TransportError::ReadTimeout(timeout);
+        }
+        if is_connection_closed_kind(e.kind()) {
+            log::debug!("Connection closed: {e}");
             return TransportError::NotConnected;
         }
-        if is_read_timeout_kind(e.kind()) {
-            log::trace!("Got IO error: {e} -- read timeout.");
-            return TransportError::ReadTimeout;
-        }
-        log::error!("Got IO error: {e} -- Mapping to IO error.",);
+        log::error!("TCP I/O error: {e}");
         e.into()
+    }
+
+    /// Maps an error from connecting. A connect timeout is [`TransportError::ConnectTimeout`].
+    fn map_connect_error(&self, e: io::Error) -> TransportError {
+        log::error!("Failed to connect: {e}");
+        match e.kind() {
+            io::ErrorKind::TimedOut => TransportError::ConnectTimeout(self.timeout),
+            _ => e.into(),
+        }
+    }
+
+    /// Shuts down both directions of the socket. Both halves share it, so this also ends
+    /// a read blocked on the read half.
+    fn shutdown_socket(&self) -> Result<()> {
+        let writer = self.writer.as_ref().ok_or(TransportError::NotConnected)?;
+        #[cfg(feature = "async")]
+        let result = socket2::SockRef::from(writer.as_ref()).shutdown(std::net::Shutdown::Both);
+        #[cfg(not(feature = "async"))]
+        let result = writer.shutdown(std::net::Shutdown::Both);
+        match result {
+            Err(e) if e.kind() != io::ErrorKind::NotConnected => Err(self.map_tcp_error(e)),
+            _ => Ok(()),
+        }
     }
 
     #[maybe_async]
@@ -139,10 +155,8 @@ impl TcpTransport {
     async fn receive_exact(&mut self, out_buf: &mut [u8]) -> Result<()> {
         let reader = self.reader.as_mut().ok_or(TransportError::NotConnected)?;
         log::trace!("Reading {} bytes.", out_buf.len());
-        reader
-            .read_exact(out_buf)
-            .await
-            .map_err(Self::map_tcp_error)?;
+        let result = reader.read_exact(out_buf).await;
+        result.map_err(|e| self.map_tcp_error(e))?;
         log::trace!("Read {} bytes OK.", out_buf.len());
         Ok(())
     }
@@ -152,10 +166,8 @@ impl TcpTransport {
     async fn send_raw(&mut self, message: &[u8]) -> Result<()> {
         log::trace!("Sending {} bytes.", message.len());
         let writer = self.writer.as_mut().ok_or(TransportError::NotConnected)?;
-        writer
-            .write_all(message)
-            .await
-            .map_err(Self::map_tcp_error)?;
+        let result = writer.write_all(message).await;
+        result.map_err(|e| self.map_tcp_error(e))?;
         Ok(())
     }
 
@@ -164,7 +176,7 @@ impl TcpTransport {
     async fn do_connect(&mut self, _server_name: &str, server_address: SocketAddr) -> Result<()> {
         let socket = self.connect_timeout(&server_address).await?;
         socket.set_nodelay(true)?;
-        let (r, w) = Self::split_socket(socket);
+        let (r, w) = Self::split_socket(socket)?;
         self.reader = Some(r);
         self.writer = Some(w);
         Ok(())
@@ -223,15 +235,13 @@ impl SmbTransportWrite for TcpTransport {
         self.send_raw(buf)
     }
 
+    #[cfg(feature = "async")]
+    fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, Result<()>> {
+        async { self.shutdown_socket() }.boxed()
+    }
     #[cfg(not(feature = "async"))]
     fn shutdown(&mut self) -> Result<()> {
-        let writer = self.writer.as_ref().ok_or(TransportError::NotConnected)?;
-        // Both halves share one socket (see `split_socket`), so this also wakes a read
-        // blocked on the read half. A socket the peer already closed is not an error here.
-        match writer.shutdown(std::net::Shutdown::Both) {
-            Err(e) if e.kind() != io::ErrorKind::NotConnected => Err(Self::map_tcp_error(e)),
-            _ => Ok(()),
-        }
+        self.shutdown_socket()
     }
 }
 
@@ -323,36 +333,59 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// Unix reports a socket read timeout as `WouldBlock`, Windows as `TimedOut`.
+    /// A reset or closed connection is `NotConnected`; other I/O errors stay `IoError`.
     #[test]
-    fn read_timeout_kinds_map_to_read_timeout() {
-        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+    fn io_error_kinds_map_to_explicit_errors() {
+        let transport = TcpTransport::new(Duration::from_secs(1));
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::UnexpectedEof,
+        ] {
             assert!(matches!(
-                TcpTransport::map_tcp_error(kind.into()),
-                TransportError::ReadTimeout
+                transport.map_tcp_error(kind.into()),
+                TransportError::NotConnected
             ));
         }
         assert!(matches!(
-            TcpTransport::map_tcp_error(io::ErrorKind::ConnectionReset.into()),
+            transport.map_tcp_error(io::ErrorKind::PermissionDenied.into()),
             TransportError::IoError(_)
         ));
     }
 
-    /// The threaded worker stops its receive thread by shutting down the write half:
-    /// a read blocked on the read half must return at once.
+    /// Unix reports a socket read timeout as `WouldBlock` (Windows as `TimedOut`).
     #[cfg(not(feature = "async"))]
     #[test]
-    fn shutdown_wakes_a_blocked_read() {
+    fn read_timeout_maps_to_read_timeout() {
+        let transport = TcpTransport::new(Duration::from_secs(1));
+        assert!(matches!(
+            transport.map_tcp_error(io::ErrorKind::WouldBlock.into()),
+            TransportError::ReadTimeout(_)
+        ));
+    }
+
+    /// Shutting down the write half must end a read blocked on the read half at once.
+    /// The `multi_threaded` worker relies on this to stop its receive thread.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn shutdown_wakes_a_blocked_read() {
         let (addr, server) = serve(vec![], Duration::ZERO, Duration::from_secs(5));
         let mut transport = Box::new(TcpTransport::new(Duration::from_secs(5)));
-        transport.connect("localhost", addr).unwrap();
+        transport.connect("localhost", addr).await.unwrap();
         let (mut rtransport, mut wtransport) = transport.split().unwrap();
 
+        #[cfg(not(feature = "async"))]
         let reader = std::thread::spawn(move || rtransport.receive());
+        #[cfg(feature = "async")]
+        let reader = tokio::spawn(async move { rtransport.receive().await });
         std::thread::sleep(Duration::from_millis(100));
         let start = std::time::Instant::now();
-        wtransport.shutdown().unwrap();
+        let shutdown = wtransport.shutdown().await;
+        shutdown.unwrap();
+        #[cfg(not(feature = "async"))]
         let result = reader.join().unwrap();
+        #[cfg(feature = "async")]
+        let result = reader.await.unwrap();
 
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(

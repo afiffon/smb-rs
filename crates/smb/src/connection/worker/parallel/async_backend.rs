@@ -1,6 +1,6 @@
 use crate::msg_handler::IncomingMessage;
 use crate::{error::*, sync_helpers::*};
-use smb_transport::{IoVec, SmbTransport, SmbTransportRead, SmbTransportWrite, TransportError};
+use smb_transport::{IoVec, SmbTransport, SmbTransportRead, SmbTransportWrite};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::{select, sync::oneshot};
@@ -31,12 +31,8 @@ impl AsyncBackend {
                 .await
             {
                 Ok(_) => {}
-                Err(Error::TransportError(TransportError::NotConnected)) => {
-                    log::error!("Connection was force-closed by the server.");
-                    self_ref.token.cancel();
-                    break;
-                }
                 Err(Error::ConnectionStopped) => {
+                    self_ref.on_connection_stopped();
                     break;
                 }
                 Err(e) => {
@@ -64,12 +60,8 @@ impl AsyncBackend {
                 .await
             {
                 Ok(_) => {}
-                Err(Error::TransportError(TransportError::NotConnected)) => {
-                    log::error!("Connection was force-closed by the server.");
-                    self_ref.token.cancel();
-                    break;
-                }
                 Err(Error::ConnectionStopped) => {
+                    self_ref.on_connection_stopped();
                     break;
                 }
                 Err(e) => {
@@ -79,13 +71,25 @@ impl AsyncBackend {
         }
 
         send_channel.close();
+        if let Err(e) = wtransport.shutdown().await {
+            log::debug!("Failed to shut down the connection: {e}");
+        }
+    }
+
+    /// Called by a loop that ended on [`Error::ConnectionStopped`]. If the backend was not
+    /// stopped, the server closed the connection: cancel the other loop too.
+    fn on_connection_stopped(&self) {
+        if !self.token.is_cancelled() {
+            log::error!("Connection was closed by the server.");
+            self.token.cancel();
+        }
     }
 
     /// Handles the next message in the receive loop:
     /// receives a message, transforms it, and sends it to the correct awaiting task.
     ///
     /// - If the connection is stopped using the `stop` method, this will return `Error::ConnectionStopped`.
-    /// - A [`TransportError`] might be returned if the underlying transport fails.
+    /// - An [`Error::TransportError`] might be returned if the underlying transport fails.
     async fn handle_next_recv(
         &self,
         rtransport: &mut dyn SmbTransportRead,
