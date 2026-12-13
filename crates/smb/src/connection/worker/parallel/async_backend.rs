@@ -2,6 +2,7 @@ use crate::msg_handler::IncomingMessage;
 use crate::{error::*, sync_helpers::*};
 use smb_transport::{IoVec, SmbTransport, SmbTransportRead, SmbTransportWrite};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::{select, sync::oneshot};
 
@@ -14,6 +15,8 @@ pub struct AsyncBackend {
     loop_handles: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
 
     token: CancellationToken,
+    /// Set once, by `stop` or by the first loop to see the connection close.
+    stopped: AtomicBool,
 }
 
 impl AsyncBackend {
@@ -86,9 +89,10 @@ impl AsyncBackend {
     }
 
     /// Called by a loop that ended on [`Error::ConnectionStopped`]. If the backend was not
-    /// stopped, the server closed the connection: cancel the other loop too.
+    /// stopped, the server closed the connection: cancel the other loop too. Runs once, even
+    /// when both loops end at the same time.
     fn on_connection_stopped(&self) {
-        if !self.token.is_cancelled() {
+        if !self.stopped.swap(true, Ordering::SeqCst) {
             log::error!("Connection was closed by the server.");
             self.token.cancel();
         }
@@ -177,6 +181,7 @@ impl MultiWorkerBackend for AsyncBackend {
 
     async fn stop(&self) -> crate::Result<()> {
         log::debug!("Stopping worker.");
+        self.stopped.store(true, Ordering::SeqCst);
         self.token.cancel();
         let loop_handles = self
             .loop_handles
