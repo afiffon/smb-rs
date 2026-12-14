@@ -153,8 +153,9 @@ To go through review comments, use the `address-review` skill
 Run each phase in its own subagent: a read-only triage that groups the
 comments into prioritized action items (structural changes first), the
 user's decisions on anything risky, implementation phases, then a read-only
-verifier that checks every thread against the code. The main session pushes
-and replies in each thread with the real commit hash.
+verifier that checks every thread against the code. Commits from phases in
+separate worktrees go onto the PR branch before the verifier runs. The main
+session pushes and replies in each thread with the real commit hash.
 
 ## Docs
 

@@ -401,8 +401,8 @@ Each trait and each impl carries `#[maybe_async::maybe_async]` (default
 The traits:
 
 - `SmbTransport: Send + SmbTransportRead + SmbTransportWrite`:
-  `connect`, `default_port`, `split(self: Box<Self>) -> (Box<dyn SmbTransportRead>, Box<dyn SmbTransportWrite>)`,
-  `remote_address`, and `shutdown_handle() -> Box<dyn SmbTransportShutdown>`,
+  `connect`, `default_port`, `split(self: Box<Self>) -> Result<(Box<dyn SmbTransportRead>, Box<dyn SmbTransportWrite>)>`,
+  `remote_address`, and `shutdown_handle() -> Result<Box<dyn SmbTransportShutdown>>`,
   a plain (non-async) method in both modes. Take the handle before `split`.
   Its `shutdown(&self)` closes the connection in both directions from any
   thread or task, also after `split`, never blocks, and is idempotent, so a
@@ -417,8 +417,9 @@ The traits:
   allocates `stream_protocol_length` bytes, and `receive_exact`s the body.
   The sync-only required method is `set_read_timeout(Duration)`, after the
   shared methods.
-- `SmbTransportReadExt` / `SmbTransportWriteExt` provide `receive` on `dyn`
-  objects.
+- `SmbTransportReadExt` provides `receive` on `dyn SmbTransportRead` and
+  `dyn SmbTransport` objects. `SmbTransportWriteExt` declares
+  `send(&[u8])`, which sends a message with its transport header.
 
 ### Framing (`src/tcp/msg.rs`)
 
@@ -564,8 +565,11 @@ Stop caused by the connection dying (no user stop):
   `ThreadingBackend.stopped`, exits, and calls `stop_and_fail_waiters()`,
   which sets `ParallelWorker.stopped` and fails all waiters. Later `send()`
   and `receive_next()` calls return `ConnectionStopped` at once. It then
-  sends `Stop` to wake the send thread, which exits and shuts the socket
-  down, so no thread is left waiting for `stop()`. If the **send** loop
+  sends `Stop` to wake the send thread. A send thread waiting on the channel
+  exits and shuts the socket down, so no thread is left waiting for
+  `stop()`. A send thread blocked in `write_all` sees `Stop` only once that
+  write returns; until then, only an explicit `stop()`, which closes the
+  socket through the shutdown handle, ends it. If the **send** loop
   sees the closed connection first, it sets `ThreadingBackend.stopped`,
   shuts the connection down (which ends the receive loop), and drops the
   channel receiver. A later `stop()` logs the closed channel at debug level.
@@ -690,7 +694,7 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
 | `closed_send_channel_is_a_typed_disconnect`: builds a `ParallelWorker` with `base::tests::worker_for_test` and a dropped channel receiver, and expects `send()` to return `ConnectionStopped` | `parallel/base.rs` | async + multi_threaded (the `Backend` alias is picked by `cfg`) |
 | `buffered_response_is_returned_after_stop` (#208), `stop_releases_waiters_before_stopping_the_backend` | `parallel/base.rs` | async + multi_threaded |
 | `slow_responses_keep_framing` (#207), `stop_on_an_idle_connection_returns_promptly`, `closed_connection_fails_fast_and_stops_cleanly` (#208): a real worker over a loopback socket | `connection/worker.rs` | all three |
-| `stop_and_close_release_waiters_and_end_both_loops`: a table of cases over a loopback socket. User stop when idle, mid-header, mid-body, and with a send blocked on a peer that doesn't read; server FIN mid-header, mid-body, and later; server RST. Each case checks that a waiting request gets `ConnectionStopped`, that every call returns within 2 s, and that both loops end (before `stop()` when the server closed) | `parallel/tests.rs` | async + multi_threaded |
+| `stop_and_close_release_waiters_and_end_both_loops`: a table of cases over a loopback socket. User stop when idle, mid-header, mid-body, and with a send blocked on a peer that doesn't read; server FIN mid-header, mid-body, and later; server RST. Each case checks that a waiting request gets `ConnectionStopped`, that `stop()` and the waiting request return within 2 s (the initial send and `queue_blocking_send` are awaited without that deadline), and that both loops end (before `stop()` when the server closed) | `parallel/tests.rs` | async + multi_threaded |
 | `concurrent_stops` (two `stop()`s at once, on an open connection and racing a server close: one `Ok`, one `InvalidState`), `drop_without_stop` (the loops still end once the server closes, and the worker and backend are freed: no reference cycle) | `parallel/tests.rs` | async + multi_threaded |
 | `closed_response_channel_is_a_typed_disconnect`, `response_timeout_is_distinct_from_disconnect` | `parallel/tests.rs` | async + multi_threaded |
 | `pauses_keep_message_framing`, `shutdown_wakes_a_blocked_read`, `io_error_kinds_map_to_explicit_errors`, `read_timeout_needs_a_configured_timeout` (sync), `shutdown_handle_wakes_a_blocked_read_and_write` | `crates/smb-transport/src/tcp/transport.rs` | transport sync / async |
@@ -707,7 +711,8 @@ which builds a plain SMB2 ECHO response that the transformer accepts,
 bytes, pause, wait for client data; it closes at the end, with RST if the
 client sent data it never read), and `start_worker(addr)`. `parallel/tests.rs`
 adds `spawn!` and `finish`, which run a call in a task or thread and fail
-the test if it takes longer than 2 s, so a hang fails instead of stalling
+the test if it takes longer than 2 s (the tests use them for `stop()` and
+for waiting requests), so a hang fails instead of stalling
 the run.
 
 ### No mock transport exists

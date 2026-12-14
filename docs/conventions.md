@@ -26,8 +26,11 @@ The `smb` crate builds in exactly one of three modes: `async`,
   request. That broke message framing (#207). The fix made it stop the way
   the async backend does, with a signal. It did not patch the transport.
 - **Transport traits mirror the modes, nothing more.** Each `smb-transport`
-  trait method is written once as `async fn`, with
-  `#[maybe_async::maybe_async]` on the trait and on every impl. In async
+  I/O trait method is written once as `async fn`, with
+  `#[maybe_async::maybe_async]` on the trait and on every impl. The
+  exceptions are `SmbTransport::shutdown_handle` and
+  `SmbTransportShutdown::shutdown`: plain synchronous methods in both modes,
+  which must not block or await, so a stop can call them from anywhere. In async
   builds that adds `#[async_trait]`, which keeps `Box<dyn SmbTransport>`
   working. Prefer a method that exists in both modes. A sync-only method such
   as `set_read_timeout` is allowed only when it is the sync counterpart of

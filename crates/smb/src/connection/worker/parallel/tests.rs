@@ -3,8 +3,8 @@
 //! [`ThreadingBackend`](super::threading_backend::ThreadingBackend) under `multi_threaded`.
 //!
 //! Each case runs the real worker against a loopback server and checks three things: the
-//! error a waiting request gets, that every call returns within [`LIMIT`], and that both
-//! loops end. Cases that also apply to `single_threaded` live in `worker.rs`.
+//! error a waiting request gets, that `stop()` and the waiting request return within
+//! [`LIMIT`], and that both loops end. Cases that also apply to `single_threaded` live in `worker.rs`.
 
 use super::{Backend, ParallelWorker, backend_trait::MultiWorkerBackend, base};
 use crate::{

@@ -31,13 +31,16 @@ whole round.
    the work that builds on them. Phases that touch the same files run one
    after another; independent ones may run in parallel in separate worktrees.
    Each subagent verifies (step 4 below) and makes focused, signed commits,
-   but does not push.
+   but does not push. When phases ran in separate worktrees, integrate their
+   commits onto the PR branch before the verifier checks it and before the
+   push.
 4. **Verifier (read-only).** A fresh subagent checks every unresolved thread
    against the code at HEAD, not against the implementers' reports. It runs
    the full verification, looks for bugs the changes introduced, and drafts
    one reply per thread with the real commit hashes.
 5. **Fix-up.** If the verifier finds gaps, run another implementation phase
-   for them, then send the verifier back to recheck.
+   for them, integrate its commits onto the PR branch the same way, then
+   send the verifier back to recheck.
 6. **Finish in the main session:** push, reply in each thread (step 5
    below), and update the PR description.
 
