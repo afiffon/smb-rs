@@ -436,20 +436,23 @@ length, and all later messages are misparsed.
   timeout. `Duration::ZERO` means no timeout. A connect timeout becomes
   `TransportError::ConnectTimeout`.
 - Async `receive_exact` is `reader.read_exact(buf)` with errors mapped by
-  `map_tcp_error`. There is no read timeout in async mode.
+  `map_read_error`. There is no read timeout in async mode.
 - Sync `receive_exact` is `read_exact` too. Sync `receive()` is the trait's
   default (header, then body). It is only safe to stop a sync read on a
   timeout between messages: a timeout in the middle of `read_exact` loses the
   bytes read so far. That is why `multi_threaded` sets no read timeout (see
   section 11.1).
-- `map_tcp_error` is the only place the TCP transport inspects I/O error
-  kinds. A closed connection (`ConnectionAborted`, `ConnectionReset`,
-  `BrokenPipe`, `NotConnected`, `UnexpectedEof`, `TimedOut`) becomes
-  `TransportError::NotConnected`. A socket read timeout (`WouldBlock` on
-  Unix, `TimedOut` on Windows; sync only) becomes
-  `TransportError::ReadTimeout(read_timeout)`, but only when a read timeout
-  is set: Windows also reports a connection dropped by the network as
-  `TimedOut`, and `multi_threaded` sets no read timeout. Everything else stays
+- `map_read_error` (reads) and `map_io_error` (writes and shutdowns; it is
+  also `map_read_error`'s fallback) are the only places the TCP transport
+  inspects I/O error kinds. A closed connection (`ConnectionAborted`,
+  `ConnectionReset`, `BrokenPipe`, `NotConnected`, `UnexpectedEof`,
+  `TimedOut`) becomes `TransportError::NotConnected`. On a read only, a
+  socket read timeout (`WouldBlock` on Unix, `TimedOut` on Windows; sync
+  only) becomes `TransportError::ReadTimeout(read_timeout)`, but only when a
+  read timeout is set: Windows also reports a connection dropped by the
+  network as `TimedOut`, and `multi_threaded` sets no read timeout. A
+  write's `TimedOut` is always `NotConnected`, even with a read timeout set
+  (`single_threaded`). Everything else stays
   `TransportError::IoError(e)`. Connect errors go through
   `map_connect_error`, which gives `ConnectTimeout(timeout)`.
 - `shutdown` (both modes): shuts down both directions of the socket. Sync

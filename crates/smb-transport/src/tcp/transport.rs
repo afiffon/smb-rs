@@ -105,12 +105,10 @@ impl TcpTransport {
             .map_err(|e| e.into())
     }
 
-    /// Maps an I/O error on an open connection to a [`TransportError`]. This is the only
-    /// place the TCP transport inspects I/O error kinds:
-    /// - a closed or reset connection is [`TransportError::NotConnected`];
+    /// Maps an I/O error from a read on an open connection to a [`TransportError`]:
     /// - a socket read timeout is [`TransportError::ReadTimeout`] (sync only);
-    /// - anything else stays [`TransportError::IoError`].
-    fn map_tcp_error(&self, e: io::Error) -> TransportError {
+    /// - anything else is mapped as in [`map_io_error`].
+    fn map_read_error(&self, e: io::Error) -> TransportError {
         #[cfg(not(feature = "async"))]
         if is_read_timeout_kind(e.kind())
             && let Some(timeout) = self.read_timeout().ok().flatten()
@@ -118,12 +116,7 @@ impl TcpTransport {
             log::trace!("Read timed out: {e}");
             return TransportError::ReadTimeout(timeout);
         }
-        if is_connection_closed_kind(e.kind()) {
-            log::debug!("Connection closed: {e}");
-            return TransportError::NotConnected;
-        }
-        log::error!("TCP I/O error: {e}");
-        e.into()
+        map_io_error(e)
     }
 
     /// Maps an error from connecting. A connect timeout is [`TransportError::ConnectTimeout`].
@@ -195,6 +188,23 @@ impl SmbTransportShutdown for TcpShutdownHandle {
     }
 }
 
+/// Maps an I/O error on an open connection to a [`TransportError`]. With
+/// [`TcpTransport::map_read_error`], this is the only place the TCP transport inspects I/O
+/// error kinds:
+/// - a closed or reset connection is [`TransportError::NotConnected`];
+/// - anything else stays [`TransportError::IoError`].
+///
+/// Writes and shutdowns use this directly, never the read-timeout check: on Windows a
+/// write's `TimedOut` is a dropped connection, even with a read timeout set on the socket.
+fn map_io_error(e: io::Error) -> TransportError {
+    if is_connection_closed_kind(e.kind()) {
+        log::debug!("Connection closed: {e}");
+        return TransportError::NotConnected;
+    }
+    log::error!("TCP I/O error: {e}");
+    e.into()
+}
+
 /// Maps the result of shutting a socket down: one that is not connected anymore is not an
 /// error, and any other error goes through `map_error`.
 fn map_shutdown_result(
@@ -213,7 +223,7 @@ impl SmbTransportWrite for TcpTransport {
         log::trace!("Sending {} bytes.", buf.len());
         let writer = self.writer.as_mut().ok_or(TransportError::NotConnected)?;
         let result = writer.write_all(buf).await;
-        result.map_err(|e| self.map_tcp_error(e))?;
+        result.map_err(map_io_error)?;
         Ok(())
     }
 
@@ -232,7 +242,7 @@ impl TcpTransport {
         let result = socket2::SockRef::from(writer.as_ref()).shutdown(std::net::Shutdown::Both);
         #[cfg(not(feature = "async"))]
         let result = writer.shutdown(std::net::Shutdown::Both);
-        map_shutdown_result(result, |e| self.map_tcp_error(e))
+        map_shutdown_result(result, map_io_error)
     }
 }
 
@@ -242,7 +252,7 @@ impl SmbTransportRead for TcpTransport {
         let reader = self.reader.as_mut().ok_or(TransportError::NotConnected)?;
         log::trace!("Reading {} bytes.", out_buf.len());
         let result = reader.read_exact(out_buf).await;
-        result.map_err(|e| self.map_tcp_error(e))?;
+        result.map_err(|e| self.map_read_error(e))?;
         log::trace!("Read {} bytes OK.", out_buf.len());
         Ok(())
     }
@@ -260,7 +270,7 @@ impl SmbTransportRead for TcpTransport {
 #[cfg(test)]
 mod tests {
     // Not `use super::*`: it would bring `maybe_async::test` into scope next to `#[test]`.
-    use super::TcpTransport;
+    use super::{TcpTransport, map_io_error};
     use crate::{SmbTcpMessageHeader, SmbTransport, SmbTransportRead, TransportError};
     use binrw::BinWrite;
     use std::io;
@@ -330,7 +340,8 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// A reset or closed connection is `NotConnected`; other I/O errors stay `IoError`.
+    /// A reset or closed connection is `NotConnected`, on a read or a write; other I/O
+    /// errors stay `IoError`.
     #[test]
     fn io_error_kinds_map_to_explicit_errors() {
         let transport = TcpTransport::new(Duration::from_secs(1));
@@ -341,19 +352,28 @@ mod tests {
             io::ErrorKind::UnexpectedEof,
         ] {
             assert!(matches!(
-                transport.map_tcp_error(kind.into()),
+                transport.map_read_error(kind.into()),
+                TransportError::NotConnected
+            ));
+            assert!(matches!(
+                map_io_error(kind.into()),
                 TransportError::NotConnected
             ));
         }
         assert!(matches!(
-            transport.map_tcp_error(io::ErrorKind::PermissionDenied.into()),
+            transport.map_read_error(io::ErrorKind::PermissionDenied.into()),
+            TransportError::IoError(_)
+        ));
+        assert!(matches!(
+            map_io_error(io::ErrorKind::PermissionDenied.into()),
             TransportError::IoError(_)
         ));
     }
 
-    /// A read-timeout error kind (`WouldBlock` on Unix, `TimedOut` on Windows) is a
-    /// `ReadTimeout` only when a read timeout is set. Without one, `TimedOut` is the
-    /// connection timing out, which Windows also reports for a dropped connection.
+    /// A read-timeout error kind (`WouldBlock` on Unix, `TimedOut` on Windows) from a read
+    /// is a `ReadTimeout` only when a read timeout is set. Without one, `TimedOut` is the
+    /// connection timing out, which Windows also reports for a dropped connection. A write's
+    /// `TimedOut` is always a dropped connection, even with a read timeout set.
     #[cfg(not(feature = "async"))]
     #[test]
     fn read_timeout_needs_a_configured_timeout() {
@@ -367,15 +387,19 @@ mod tests {
         };
 
         assert!(matches!(
-            transport.map_tcp_error(io::ErrorKind::TimedOut.into()),
+            transport.map_read_error(io::ErrorKind::TimedOut.into()),
             TransportError::NotConnected
         ));
         transport
             .set_read_timeout(Duration::from_millis(500))
             .unwrap();
         assert!(matches!(
-            transport.map_tcp_error(timeout_kind.into()),
+            transport.map_read_error(timeout_kind.into()),
             TransportError::ReadTimeout(d) if d == Duration::from_millis(500)
+        ));
+        assert!(matches!(
+            map_io_error(io::ErrorKind::TimedOut.into()),
+            TransportError::NotConnected
         ));
         drop(server);
     }

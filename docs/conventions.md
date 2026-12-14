@@ -59,7 +59,7 @@ The `smb` crate builds in exactly one of three modes: `async`,
 ## Errors
 
 - **Map native errors once, in the transport.** Each transport converts its
-  native errors in one place: `TcpTransport::map_tcp_error` for TCP, and
+  native errors in one place: `TcpTransport::map_read_error` and `map_io_error` for TCP, and
   `From<QuicError> for TransportError` for QUIC. Callers never inspect
   `TransportError::IoError(e)` or `e.kind()`. Keep `IoError` for errors
   nobody handles specially.
@@ -70,7 +70,9 @@ The `smb` crate builds in exactly one of three modes: `async`,
   `TransportError::ConnectTimeout(Duration)` and
   `TransportError::ReadTimeout(Duration)` (sync only). Example: a socket read
   timeout is `WouldBlock` on Unix and `TimedOut` on Windows, and
-  `map_tcp_error` maps both to `ReadTimeout`.
+  `map_read_error` maps both to `ReadTimeout`. Only reads check for a read
+  timeout: a write's `TimedOut` on Windows is a dropped connection, even with
+  a read timeout set, so writes map it to `NotConnected`.
 - **Convert transport errors in one place.** In `smb`,
   `From<TransportError> for Error` is the only conversion: `NotConnected`
   becomes `Error::ConnectionStopped`, `ReadTimeout(d)` becomes
