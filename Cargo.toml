@@ -49,7 +49,7 @@ sha2 = "0.11"
 
 # Async
 tokio = { version = "1.54" }
-# 0.2.10: first release that accepts `#[maybe_async(AFIT)]` on inherent impls.
+# 0.2.10: first release that keeps `#[async_trait]` off inherent impls under plain `#[maybe_async]` (e.g. `impl Session`).
 maybe-async = "0.2.10"
 # 0.1.50: first release that compiles `self` inside `tokio::select!` (quic transport).
 async-trait = "0.1.50"
