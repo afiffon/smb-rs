@@ -32,11 +32,11 @@ const NUM_FILES: usize = 100;
 async fn test_smb_iterating_long_directory() -> Result<(), Box<dyn std::error::Error>> {
     let (client, share_path) = make_server_connection(
         TestConstants::DEFAULT_SHARE,
-        ConnectionConfig {
-            encryption_mode: EncryptionMode::Disabled,
+        {
+            let config = ConnectionConfig::default().with_encryption_mode(EncryptionMode::Disabled);
             #[cfg(feature = "posix")]
-            posix_extension_mode: PosixExtensionMode::Required,
-            ..Default::default()
+            let config = config.with_posix_extension_mode(PosixExtensionMode::Required);
+            config
         }
         .into(),
     )

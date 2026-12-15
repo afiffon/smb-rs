@@ -46,11 +46,9 @@ async fn do_test_smb_notify(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (client, share_path) = make_server_connection(
         TestConstants::DEFAULT_SHARE,
-        ConnectionConfig {
-            encryption_mode: EncryptionMode::Disabled,
-            ..Default::default()
-        }
-        .into(),
+        ConnectionConfig::default()
+            .with_encryption_mode(EncryptionMode::Disabled)
+            .into(),
     )
     .await?;
 
@@ -114,11 +112,9 @@ async fn delete_many_files(share_path: &'static str, rng_numbers: &[u32]) -> smb
 
     let (client, share_path) = make_server_connection(
         share_path,
-        ConnectionConfig {
-            encryption_mode: EncryptionMode::Disabled,
-            ..Default::default()
-        }
-        .into(),
+        ConnectionConfig::default()
+            .with_encryption_mode(EncryptionMode::Disabled)
+            .into(),
     )
     .await?;
 
@@ -155,11 +151,9 @@ fn delete_many_files(share_path: &'static str, rng_numbers: &[u32]) -> smb::Resu
     // Connect the client:
     let (client, share_path) = make_server_connection(
         share_path,
-        ConnectionConfig {
-            encryption_mode: EncryptionMode::Disabled,
-            ..Default::default()
-        }
-        .into(),
+        ConnectionConfig::default()
+            .with_encryption_mode(EncryptionMode::Disabled)
+            .into(),
     )
     .unwrap();
     let client = Arc::new(client);

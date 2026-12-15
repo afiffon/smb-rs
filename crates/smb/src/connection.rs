@@ -138,7 +138,7 @@ impl Connection {
     /// # Arguments
     /// * `transport` - The transport to use for the connection.
     /// * `server` - The name or address of the server to connect to.
-    /// * `config` - The connection configuration. Note that the [`ConnectionConfig::transport`] field is NOT used when
+    /// * `config` - The connection configuration. Note that its [`transport`][ConnectionConfig::transport] setting is NOT used when
     ///   creating the connection.
     /// # Returns
     /// A new [`Connection`] object with the specified transport and configuration.
@@ -153,7 +153,7 @@ impl Connection {
     /// # #[tokio::main]
     /// # async fn main() -> Result<()> {
     /// let custom_tcp_transport = Box::new(TcpTransport::new(Duration::from_millis(10))); // you may also implement you own transport!
-    /// let my_connection_config = ConnectionConfig { ..Default::default() };
+    /// let my_connection_config = ConnectionConfig::default();
     /// let connection = Connection::from_transport(custom_tcp_transport, "server", Guid::generate(), my_connection_config).await?;
     /// # Ok(())}
     /// ```
