@@ -29,23 +29,46 @@ smb-fscc = { path = "crates/smb-fscc", version = "=0.14.0" }
 smb-transport = { path = "crates/smb-transport", version = "=0.14.0", default-features = false }
 
 # Binary encoding/decoding
-binrw = "0.15.2"
-modular-bitfield = "0.11.2"
+binrw = "0.15"
+modular-bitfield = "0.11"
 
 # Utilities
 thiserror = "2.0"
-pastey = "0.1.1"
+url = "2.5"
+byteorder = "1.5"
+hex = "0.4"
+pastey = "0.1"
 getset = "0.1"
 hex-literal = "1.1"
 time = { version = "0.3.45", features = ["macros"] }
-rand = "0.8.5"
+rand = "0.8"
 log = "0.4"
 # Tests
 const_format = "0.2"
 rcgen = "0.14"
+test-log = "0.2"
+serial_test = "3.2"
+temp-env = "0.3"
+
+# Authentication
+# Exact pin: sspi patch releases have moved its pinned RustCrypto and picky
+# dependencies (e.g. 0.23.1), so each upgrade is taken on purpose.
+sspi = { version = "=0.23.1", default-features = false }
 
 # Crypto
 sha2 = "0.11"
+hmac = "0.13"
+# Release candidate: Cargo matches pre-releases only when the requirement names one.
+kbkdf = "0.1.0-rc.1"
+crypto-common = "0.2"
+aes = "0.9"
+aes-gcm = "0.11"
+cmac = "0.8"
+ccm = "0.6"
+aead = "0.6"
+
+# Compression
+lz4_flex = { version = "0.11", default-features = false }
 
 # Async
 tokio = { version = "1.54" }
@@ -67,6 +90,12 @@ quinn = { version = "0.11" }
 reqwest = { version = "0.12", default-features = false }
 rustls = { version = "0.23", default-features = false }
 rustls-platform-verifier = { version = "0.7", default-features = false }
+
+# CLI
+indicatif = "0.18"
+clap = "4.5"
+ctrlc = "3.5"
+env_logger = "0.11"
 
 # Proc Macros
 quote = "1"
