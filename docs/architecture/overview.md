@@ -12,14 +12,15 @@ For the connection worker and transport internals, see
 
 | Crate | Path | Responsibility |
 | --- | --- | --- |
-| `smb` | `crates/smb` | The client: `Client`, `Connection`, `Session`, `Tree`, and resources (`File`, `Directory`, `Pipe`). Also negotiation, authentication (NTLM/Kerberos via `sspi`), signing and encryption (`crypto/`), compression, credits and message ids, and the connection worker. Re-exports `smb-msg`, `smb-dtyp`, `smb-fscc`, and `smb_transport as transport`. |
+| `smb` | `crates/smb` | The client: `Client`, `Connection`, `Session`, `Tree`, and resources (`File`, `Directory`, `Pipe`). Also negotiation, authentication (NTLM/Kerberos via `sspi`), signing and encryption (`crypto/`), compression, credits and message ids, and the connection worker. Re-exports `smb-msg`, `smb-dtyp`, `smb-fscc`, `smb_transport as transport`, and `smb_rpc as rpc`. |
 | `smb-transport` | `crates/smb-transport` | Byte transports: TCP (445), NetBIOS over TCP (139), QUIC (443, async only), and RDMA (async only, incomplete). Defines the `SmbTransport`, `SmbTransportRead`, and `SmbTransportWrite` traits, the 4-byte SMB TCP framing header, and `IoVec`. |
 | `smb-msg` | `crates/smb-msg` | SMB2 wire messages (header, negotiate, session setup, create, read/write, ioctl, notify, oplock, compressed and encrypted envelopes, and so on) as `binrw` structs. Features `client`, `server`, and `both` (default) select request/response directions. |
 | `smb-msg-derive` | `crates/smb-msg-derive` | Proc macros for `smb-msg`. |
 | `smb-fscc` | `crates/smb-fscc` | MS-FSCC structures: file, directory, and filesystem information classes, attributes, notify, quota, and POSIX info. |
 | `smb-dtyp` | `crates/smb-dtyp` | MS-DTYP common types: `Guid`, security descriptors, ACEs, access masks, `binrw` helpers. |
 | `smb-dtyp-derive` | `crates/smb-dtyp-derive` | Proc macros for `smb-dtyp` and other crates (for example `mbitfield`, which wraps `bitfield-struct`). |
-| `smb-rpc` | `crates/smb-rpc` | MS-RPC (DCE/RPC PDUs, NDR64, interfaces) used over named pipes. Has an `is_sync` feature. |
+| `smb-rpc` | `crates/smb-rpc` | MS-RPC (DCE/RPC PDUs, the NDR20 and NDR64 codec, interfaces) used over named pipes. Has an `is_sync` feature. See [rpc-ndr.md](rpc-ndr.md). |
+| `smb-rpc-derive` | `crates/smb-rpc-derive` | Proc macros for `smb-rpc`: `#[derive(Ndr)]` and `#[derive(NdrParams)]`. |
 | `smb-tests` | `crates/smb-tests` | Test-only helpers: `binrw` round-trip macros (`test_binrw!`, `test_binrw_read!`, and others) and hex helpers. It is a dev-dependency of the other crates. |
 | `smb-cli` | `smb-cli` | `clap` CLI (`info`, `copy`, `watch`, `security`, and other subcommands) over `smb`. |
 
@@ -31,6 +32,7 @@ smb-cli ──> smb ──> smb-transport ──(rdma only)──> smb-msg, smb-
              ├──> smb-msg ──> smb-fscc ──> smb-dtyp ──> smb-dtyp-derive
              │       └──────> smb-msg-derive
              ├──> smb-rpc ──> smb-dtyp
+             │       └──────> smb-rpc-derive
              ├──> smb-fscc
              └──> smb-dtyp
 (smb-tests: dev-dependency only)
@@ -57,7 +59,7 @@ happen in `smb` (`crates/smb/src/connection/transformer.rs`).
 - `kerberos`: pulls in `reqwest` for the KDC transport.
 - `std-fs-impls` (default): trait impls for `std::fs::File` / `tokio::fs::File`.
 - `posix`: SMB3 POSIX extensions and their integration tests.
-- Test gates: `test-multichannel`, `test-ndr64`, `test-quic`, `test-rdma`.
+- Test gates: `test-multichannel`, `test-quic`, `test-rdma`.
   Debug: `__debug-dump-keys`. Compatibility: `ksmbd-multichannel-compat`.
 
 Because `async` is a default feature, sync builds need

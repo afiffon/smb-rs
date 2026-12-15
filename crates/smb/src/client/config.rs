@@ -1,4 +1,5 @@
 use smb_dtyp::Guid;
+use smb_rpc::ndr::NdrSyntaxes;
 
 use crate::ConnectionConfig;
 
@@ -20,6 +21,13 @@ pub struct ClientConfig {
 
     #[cfg(feature = "rdma")]
     pub rdma_type: Option<crate::transport::RdmaType>,
+
+    /// The NDR transfer syntaxes the client offers when it binds an RPC
+    /// pipe itself, as in [`Client::list_shares`][crate::Client::list_shares].
+    /// The server picks one of them; NDR64 is preferred when it accepts both.
+    ///
+    /// The default offers NDR20 and NDR64. Samba accepts only NDR20.
+    pub rpc_syntaxes: NdrSyntaxes,
 }
 
 impl Default for ClientConfig {
@@ -30,6 +38,7 @@ impl Default for ClientConfig {
             client_guid: Guid::generate(),
             #[cfg(feature = "rdma")]
             rdma_type: None,
+            rpc_syntaxes: NdrSyntaxes::all(),
         }
     }
 }

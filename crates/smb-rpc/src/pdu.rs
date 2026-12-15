@@ -10,9 +10,12 @@ use smb_dtyp::binrw_util::prelude::*;
 use smb_dtyp::make_guid;
 
 pub const DCE_RPC_VERSION: DceRpcVersion = DceRpcVersion { major: 5, minor: 0 };
+/// The bind-time feature negotiation transfer syntax, offering security
+/// context multiplexing and keeping the connection on orphaned calls. Its
+/// version is 1.0 (MS-RPCE 3.3.1.5.3).
 pub const BIND_TIME_NEGOTIATION: DceRpcSyntaxId = DceRpcSyntaxId {
     uuid: make_guid!("6cb71c2c-9812-4540-0300-000000000000"),
-    version: 2,
+    version: 1,
 };
 pub const BIND_TIME_NEGOTIATION_PREFIX: &str = "6cb71c2c-9812-4540-";
 

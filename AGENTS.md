@@ -8,6 +8,8 @@ this file does not repeat them.
   feature flags, tests, CI.
 - [docs/architecture/connection-worker.md](docs/architecture/connection-worker.md):
   connection worker and transport internals.
+- [docs/architecture/rpc-ndr.md](docs/architecture/rpc-ndr.md): DCE/RPC
+  binds and the NDR20/NDR64 codec in `smb-rpc`.
 - [docs/conventions.md](docs/conventions.md): coding rules settled in review.
 - [.github/copilot-instructions.md](.github/copilot-instructions.md): how to
   document wire structures.
