@@ -3,20 +3,14 @@
 //! In an optimal world, this file would have been generated
 //! from IDLs.
 
+// Lets `#[derive(Ndr)]` refer to `::smb_rpc` from inside this crate too.
+extern crate self as smb_rpc;
+
+mod error;
 pub mod interface;
-pub mod ndr64;
+pub mod ndr;
 pub mod pdu;
 
-#[derive(thiserror::Error, Debug)]
-pub enum SmbRpcError {
-    #[error("Send/Receive provider error: {0}")]
-    SendReceiveError(String),
-
-    #[error("Invalid response data: {0}")]
-    InvalidResponseData(&'static str),
-
-    #[error("Failed to parse response data: {0}")]
-    FailedToParseRpcResponse(binrw::Error),
-}
+pub use error::*;
 
 type Result<T> = std::result::Result<T, SmbRpcError>;

@@ -25,6 +25,7 @@ smb-msg-derive = { path = "crates/smb-msg-derive", version = "=0.14.0" }
 smb-dtyp = { path = "crates/smb-dtyp", version = "=0.14.0" }
 smb-dtyp-derive = { path = "crates/smb-dtyp-derive", version = "=0.14.0" }
 smb-rpc = { path = "crates/smb-rpc", version = "=0.14.0" }
+smb-rpc-derive = { path = "crates/smb-rpc-derive", version = "=0.14.0" }
 smb-fscc = { path = "crates/smb-fscc", version = "=0.14.0" }
 smb-transport = { path = "crates/smb-transport", version = "=0.14.0", default-features = false }
 

@@ -115,8 +115,10 @@ pub enum Error {
     #[error("Channel {1} for session {0} not found.")]
     ChannelNotFound(u64, u32),
 
+    /// An RPC operation failed. An SMB failure under an RPC call is not
+    /// wrapped here: it is returned as itself (see `From<SmbRpcError>`).
     #[error("RPC error: {0}")]
-    RpcError(#[from] smb_rpc::SmbRpcError),
+    RpcError(smb_rpc::SmbRpcError),
     #[error("SMB message error: {0}")]
     SmbMessageError(#[from] smb_msg::SmbMsgError),
     #[error("SMB FSCC error: {0}")]
@@ -141,6 +143,21 @@ impl From<TransportError> for Error {
                 Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, timeout)
             }
             error => Error::TransportError(error),
+        }
+    }
+}
+
+/// Unwraps an SMB error that an RPC call carried as
+/// [`SmbRpcError::Transport`](smb_rpc::SmbRpcError::Transport), so the same
+/// failure gives the same error whether it happened during a bind or a call.
+impl From<smb_rpc::SmbRpcError> for Error {
+    fn from(error: smb_rpc::SmbRpcError) -> Self {
+        match error {
+            smb_rpc::SmbRpcError::Transport(source) => match source.downcast::<Error>() {
+                Ok(error) => *error,
+                Err(source) => Error::RpcError(smb_rpc::SmbRpcError::Transport(source)),
+            },
+            error => Error::RpcError(error),
         }
     }
 }
@@ -260,5 +277,19 @@ mod tests {
             Error::from(TransportError::InvalidMessage),
             Error::TransportError(TransportError::InvalidMessage)
         ));
+    }
+
+    #[test]
+    fn rpc_transport_errors_unwrap_smb_errors() {
+        use smb_rpc::SmbRpcError;
+        let from_smb = Error::from(SmbRpcError::Transport(Box::new(Error::ConnectionStopped)));
+        assert!(matches!(from_smb, Error::ConnectionStopped), "{from_smb:?}");
+
+        let other = std::io::Error::from(ErrorKind::BrokenPipe);
+        let from_other = Error::from(SmbRpcError::Transport(Box::new(other)));
+        assert!(
+            matches!(from_other, Error::RpcError(SmbRpcError::Transport(_))),
+            "{from_other:?}"
+        );
     }
 }

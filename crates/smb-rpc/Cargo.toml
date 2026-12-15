@@ -12,6 +12,7 @@ categories.workspace = true
 
 [dependencies]
 smb-dtyp = { workspace = true }
+smb-rpc-derive = { workspace = true }
 
 binrw = { workspace = true }
 modular-bitfield = { workspace = true }

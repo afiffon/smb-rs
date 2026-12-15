@@ -1,6 +1,7 @@
 use crate::{copy::CopyCmd, info::InfoCmd, security::SecurityCmd, watch::WatchCmd};
 use clap::{Parser, Subcommand, ValueEnum};
 use smb::connection::MultiChannelConfig;
+use smb::rpc::ndr::NdrSyntaxes;
 use smb::transport::config::*;
 use smb::{
     ClientConfig, ConnectionConfig,
@@ -55,6 +56,11 @@ pub struct Cli {
     #[arg(long)]
     pub disable_message_signing: bool,
 
+    /// The NDR transfer syntax to offer when binding an RPC pipe, as in
+    /// listing shares. Repeat to offer several. Offers all when omitted.
+    #[arg(long)]
+    pub rpc_syntax: Vec<CliRpcSyntax>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -68,6 +74,22 @@ pub enum CliUseTransport {
     Quic,
     #[cfg(feature = "rdma")]
     Rdma,
+}
+
+/// An NDR transfer syntax for RPC.
+#[derive(ValueEnum, Copy, Clone, Debug)]
+pub enum CliRpcSyntax {
+    Ndr20,
+    Ndr64,
+}
+
+impl From<CliRpcSyntax> for NdrSyntaxes {
+    fn from(value: CliRpcSyntax) -> Self {
+        match value {
+            CliRpcSyntax::Ndr20 => NdrSyntaxes::NDR20,
+            CliRpcSyntax::Ndr64 => NdrSyntaxes::NDR64,
+        }
+    }
 }
 
 /// Describes the SMB multi-channel mode to use.
@@ -138,6 +160,12 @@ impl Cli {
             #[cfg(feature = "rdma")]
             rdma_type: self.rdma_type.map(|x| x.into()),
             client_guid: Guid::generate(),
+            rpc_syntaxes: self
+                .rpc_syntax
+                .iter()
+                .map(|&syntax| NdrSyntaxes::from(syntax))
+                .reduce(|a, b| a | b)
+                .unwrap_or_default(),
             connection: ConnectionConfig {
                 max_dialect: Some(Dialect::MAX),
                 encryption_mode: EncryptionMode::Allowed,

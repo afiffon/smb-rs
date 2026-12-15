@@ -7,7 +7,12 @@ use super::ResourceHandle;
 use crate::msg_handler::{OutgoingMessage, ReceiveOptions};
 use maybe_async::*;
 use smb_msg::{IoctlBuffer, PipeTransceiveRequest, ReadRequest, WriteRequest};
-use smb_rpc::{SmbRpcError, interface::*, ndr64::NDR64_SYNTAX_ID, pdu::*};
+use smb_rpc::{
+    BindError, InvalidPdu, SmbRpcError, SyntaxResult,
+    interface::*,
+    ndr::{NdrSyntax, NdrSyntaxes},
+    pdu::*,
+};
 pub struct Pipe {
     handle: ResourceHandle,
 }
@@ -18,11 +23,35 @@ impl Pipe {
         Pipe { handle }
     }
 
-    pub async fn bind<I>(self) -> crate::Result<I>
+    /// Binds the interface `I` on this pipe, offering the NDR transfer
+    /// syntaxes in `syntaxes`. See [`PipeRpcConnection::bind`].
+    pub async fn bind<I>(self, syntaxes: NdrSyntaxes) -> crate::Result<I>
     where
         I: RpcInterface<PipeRpcConnection>,
     {
-        PipeRpcConnection::bind::<I>(self).await
+        PipeRpcConnection::bind::<I>(self, syntaxes).await
+    }
+}
+
+/// A transfer syntax offered in a bind, in its own presentation context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfferedSyntax {
+    /// An NDR transfer syntax, which the server may select.
+    Ndr(NdrSyntax),
+    /// Bind time feature negotiation ([MS-RPCE] 3.3.1.5.3): not a syntax
+    /// to select, but a request for the server's feature bitmask.
+    ///
+    /// [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/ca4d3552-4647-4f40-830b-fd2090adec8f
+    BindTimeNegotiation,
+}
+
+impl OfferedSyntax {
+    /// The transfer syntax ID of the presentation context.
+    fn syntax_id(self) -> DceRpcSyntaxId {
+        match self {
+            OfferedSyntax::Ndr(syntax) => syntax.syntax_id(),
+            OfferedSyntax::BindTimeNegotiation => BIND_TIME_NEGOTIATION,
+        }
     }
 }
 
@@ -31,6 +60,8 @@ pub struct PipeRpcConnection {
     next_call_id: u32,
     /// Selected, accepted, context ID from binding.
     context_id: u16,
+    /// Transfer syntax of the selected context.
+    syntax: NdrSyntax,
 
     server_max_xmit_frag: u16,
     _server_max_recv_frag: u16,
@@ -38,12 +69,17 @@ pub struct PipeRpcConnection {
 
 #[maybe_async(AFIT)]
 impl PipeRpcConnection {
-    pub async fn bind<I>(mut pipe: Pipe) -> crate::Result<I>
+    /// Binds the interface `I` on `pipe`.
+    ///
+    /// The bind offers one presentation context per syntax in `syntaxes`, in
+    /// preference order (NDR64 first), then bind time feature negotiation,
+    /// and uses the most preferred syntax the server accepts.
+    pub async fn bind<I>(mut pipe: Pipe, syntaxes: NdrSyntaxes) -> crate::Result<I>
     where
         I: RpcInterface<PipeRpcConnection>,
     {
-        let tranfer_syntaxes: [DceRpcSyntaxId; 2] = [NDR64_SYNTAX_ID, BIND_TIME_NEGOTIATION];
-        let context_elements = Self::make_bind_contexts(I::SYNTAX_ID, &tranfer_syntaxes);
+        let offered = Self::offered_syntaxes(syntaxes);
+        let context_elements = Self::make_bind_contexts(I::SYNTAX_ID, &offered);
 
         const START_CALL_ID: u32 = 2;
         const DEFAULT_FRAG_LIMIT: u16 = 4280;
@@ -61,24 +97,35 @@ impl PipeRpcConnection {
         )
         .await?;
 
-        let bind_ack = match bind_ack.content() {
+        let bind_ack = match bind_ack.into_content() {
             DcRpcCoPktResponseContent::BindAck(bind_ack) => {
                 log::debug!("Bounded to pipe with port spec {}", bind_ack.port_spec);
                 bind_ack
             }
-            _ => {
-                return Err(crate::Error::InvalidMessage(format!(
-                    "Expected BindAck, got: {bind_ack:?}",
-                )));
+            DcRpcCoPktResponseContent::BindNak(bind_nak) => {
+                return Err(SmbRpcError::from(BindError::Nak {
+                    reason: bind_nak.reason,
+                    protocols: bind_nak.protocols,
+                })
+                .into());
+            }
+            content => {
+                return Err(SmbRpcError::from(InvalidPdu::UnexpectedType {
+                    expected: DceRpcCoPktResponseType::BindAck,
+                    actual: content.get_type(),
+                })
+                .into());
             }
         };
 
-        let context_id = Self::check_bind_results(bind_ack, &tranfer_syntaxes)?;
+        let (context_id, syntax) =
+            Self::check_bind_results(&bind_ack, &offered).map_err(SmbRpcError::from)?;
 
         Ok(I::new(PipeRpcConnection {
             pipe,
             next_call_id: START_CALL_ID + 1,
             context_id,
+            syntax,
             server_max_xmit_frag: bind_ack.max_xmit_frag,
             _server_max_recv_frag: bind_ack.max_recv_frag,
         }))
@@ -86,7 +133,7 @@ impl PipeRpcConnection {
 
     fn make_bind_contexts(
         syntax_id: DceRpcSyntaxId,
-        transfer_syntaxes: &[DceRpcSyntaxId],
+        transfer_syntaxes: &[OfferedSyntax],
     ) -> Vec<DcRpcCoPktBindContextElement> {
         let mut result = vec![];
 
@@ -94,65 +141,120 @@ impl PipeRpcConnection {
             result.push(DcRpcCoPktBindContextElement {
                 context_id: i as u16,
                 abstract_syntax: syntax_id.clone(),
-                transfer_syntaxes: vec![syntax.clone()],
+                transfer_syntaxes: vec![syntax.syntax_id()],
             });
         }
 
         result
     }
 
+    /// Transfer syntaxes offered in the bind, one presentation context each,
+    /// as Windows clients do: the NDR syntaxes in preference order (NDR64,
+    /// then NDR20), then bind time feature negotiation ([MS-RPCE]
+    /// 3.3.1.5.3). The server accepts at most one of the NDR syntaxes
+    /// ([MS-RPCE] 3.3.1.5.6).
+    ///
+    /// [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/ca4d3552-4647-4f40-830b-fd2090adec8f
+    fn offered_syntaxes(syntaxes: NdrSyntaxes) -> Vec<OfferedSyntax> {
+        syntaxes
+            .iter()
+            .map(OfferedSyntax::Ndr)
+            .chain([OfferedSyntax::BindTimeNegotiation])
+            .collect()
+    }
+
+    /// Picks the presentation context to use from the bind_ack results.
+    ///
+    /// The results are in the order of the offered contexts ([C706] 12.6.3.1,
+    /// [MS-RPCE] 3.3.1.5.6), and the NDR syntaxes are offered in preference
+    /// order, so the first accepted one is selected. If no NDR syntax was
+    /// accepted, the bind fails ([MS-RPCE] 3.3.1.5.6).
+    ///
+    /// [C706]: https://pubs.opengroup.org/onlinepubs/9629399/chap12.htm
+    /// [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/ca4d3552-4647-4f40-830b-fd2090adec8f
     fn check_bind_results(
         bind_ack: &DcRpcCoPktBindAck,
-        transfer_syntaxes: &[DceRpcSyntaxId],
-    ) -> crate::Result<u16> {
+        transfer_syntaxes: &[OfferedSyntax],
+    ) -> Result<(u16, NdrSyntax), BindError> {
         if bind_ack.results.len() != transfer_syntaxes.len() {
-            return Err(crate::Error::InvalidMessage(format!(
-                "BindAck results length {} does not match transfer syntaxes length {}",
-                bind_ack.results.len(),
-                transfer_syntaxes.len()
-            )));
+            return Err(BindError::ResultCountMismatch {
+                offered: transfer_syntaxes.len(),
+                results: bind_ack.results.len(),
+            });
         }
-        let mut context_id_selected = None;
+        let mut accepted = vec![];
+        let mut results = vec![];
         for (indx, (ack_context, syntax)) in
             bind_ack.results.iter().zip(transfer_syntaxes).enumerate()
         {
-            if syntax
-                .uuid
-                .to_string()
-                .starts_with(BIND_TIME_NEGOTIATION_PREFIX)
-            {
-                // Bind time feature negotiation element. Currently ignored.
+            let OfferedSyntax::Ndr(ndr_syntax) = *syntax else {
+                // Bind time feature negotiation: the accepted features are in
+                // `reason`, as a BindTimeFeatureNegotiationResponseBitmask
+                // ([MS-RPCE] 3.3.1.5.3). Currently ignored.
                 log::debug!(
-                    "Bind time feature negotiation flags: {:?}",
-                    ack_context.result as u16
+                    "Bind time feature negotiation: result {:?}, response bitmask {:#x}",
+                    ack_context.result,
+                    ack_context.reason as u16
+                );
+                continue;
+            };
+            results.push(SyntaxResult {
+                syntax: ndr_syntax,
+                result: ack_context.result,
+                reason: ack_context.reason,
+                echoed: ack_context.syntax.clone(),
+            });
+            if ack_context.result != DceRpcCoPktBindAckDefResult::Acceptance {
+                continue;
+            }
+            if ack_context.syntax != ndr_syntax.syntax_id() {
+                log::debug!(
+                    "BindAck accepted syntax {} for context {indx}, but {ndr_syntax:?} was offered; ignoring it",
+                    ack_context.syntax
                 );
                 continue;
             }
-            if ack_context.result != DceRpcCoPktBindAckDefResult::Acceptance {
-                return Err(crate::Error::InvalidMessage(format!(
-                    "BindAck result for syntax {syntax} was not acceptance: {ack_context:?}"
-                )));
-            }
-            if &ack_context.syntax != syntax {
-                return Err(crate::Error::InvalidMessage(format!(
-                    "BindAck abstract syntax {} does not match expected {}",
-                    ack_context.syntax, syntax
-                )));
-            }
-            context_id_selected = Some(indx as u16);
+            accepted.push((indx as u16, ndr_syntax));
         }
 
-        if let Some(context_id) = context_id_selected {
-            log::debug!("Selected context ID: {context_id}");
-            Ok(context_id)
-        } else {
-            Err(crate::Error::InvalidMessage(
-                "No accepted context ID found in BindAck".to_string(),
-            ))
+        match accepted.first() {
+            Some(&(context_id, syntax)) => {
+                log::debug!("Selected context ID {context_id} with {syntax:?}");
+                Ok((context_id, syntax))
+            }
+            None => Err(BindError::NoSyntaxAccepted { results }),
         }
     }
 
     pub const PACKED_DREP: u32 = 0x10;
+
+    /// Parses a received PDU and checks what every reply needs: the packed
+    /// DREP this crate encodes ([C706] 14.1), and a single fragment
+    /// ([C706] 12.6.3.1).
+    ///
+    /// [C706]: https://pubs.opengroup.org/onlinepubs/9629399/chap12.htm
+    fn _parse_reply(data: &[u8]) -> Result<DceRpcCoResponsePkt, SmbRpcError> {
+        let reply = DceRpcCoResponsePkt::try_from(data).map_err(SmbRpcError::ParsePdu)?;
+
+        if reply.packed_drep() != Self::PACKED_DREP {
+            return Err(InvalidPdu::UnsupportedPackedDrep {
+                drep: reply.packed_drep(),
+            }
+            .into());
+        }
+
+        let flags = reply.pfc_flags();
+        if !flags.first_frag() || !flags.last_frag() {
+            return Err(InvalidPdu::FragmentedResponse {
+                first_frag: flags.first_frag(),
+                last_frag: flags.last_frag(),
+            }
+            .into());
+        }
+
+        Ok(reply)
+    }
+
     /// Performs a read+write operation on the pipe, sending a request and receiving it's response.
     #[maybe_async]
     async fn rpc_rw(
@@ -170,7 +272,8 @@ impl PipeRpcConnection {
                 .with_last_frag(true),
             Self::PACKED_DREP,
         )
-        .try_into()?;
+        .try_into()
+        .map_err(SmbRpcError::EncodePdu)?;
         let exp_write_size = dcerpc_request_buffer.len() as u32;
         let write_result = pipe
             .sendo_recvo(
@@ -187,10 +290,13 @@ impl PipeRpcConnection {
                 ReceiveOptions::default().with_allow_async(true),
             )
             .await?;
-        if write_result.message.content.to_write()?.count != exp_write_size {
-            return Err(crate::Error::InvalidMessage(
-                "Failed to write the full request to the pipe".to_string(),
-            ));
+        let written = write_result.message.content.to_write()?.count;
+        if written != exp_write_size {
+            return Err(SmbRpcError::IncompleteWrite {
+                written,
+                expected: exp_write_size,
+            }
+            .into());
         }
 
         let read_result = pipe
@@ -207,22 +313,7 @@ impl PipeRpcConnection {
             )
             .await?;
         let content = read_result.message.content.to_read()?;
-        let response = DceRpcCoResponsePkt::try_from(content.buffer.as_ref())?;
-
-        if response.packed_drep() != Self::PACKED_DREP {
-            return Err(crate::Error::InvalidMessage(format!(
-                "Currently Unsupported packed DREP: {}",
-                response.packed_drep()
-            )));
-        }
-
-        if !response.pfc_flags().first_frag() || !response.pfc_flags().last_frag() {
-            return Err(crate::Error::InvalidMessage(
-                "Expected first and last fragment flags to be set".to_string(),
-            ));
-        }
-
-        Ok(response)
+        Ok(Self::_parse_reply(content.buffer.as_ref())?)
     }
 
     pub fn pipe(&self) -> &Pipe {
@@ -231,6 +322,10 @@ impl PipeRpcConnection {
 }
 
 impl BoundRpcConnection for PipeRpcConnection {
+    fn syntax(&self) -> NdrSyntax {
+        self.syntax
+    }
+
     #[maybe_async]
     async fn send_receive_raw(
         &mut self,
@@ -254,9 +349,7 @@ impl BoundRpcConnection for PipeRpcConnection {
         );
         self.next_call_id += 1;
 
-        let req_data: Vec<u8> = req.try_into().map_err(|e| {
-            SmbRpcError::SendReceiveError(format!("Failed to serialize RPC request: {e}"))
-        })?;
+        let req_data: Vec<u8> = req.try_into().map_err(SmbRpcError::EncodePdu)?;
 
         let res = self
             .pipe
@@ -266,40 +359,25 @@ impl BoundRpcConnection for PipeRpcConnection {
                 self.server_max_xmit_frag as u32,
             )
             .await
-            .map_err(|e| {
-                SmbRpcError::SendReceiveError(format!("Failed to send RPC request via FSCTL: {e}"))
-            })?;
+            .map_err(|e| SmbRpcError::Transport(Box::new(e)))?;
 
-        let rpc_reply = DceRpcCoResponsePkt::try_from(res.as_ref())
-            .map_err(SmbRpcError::FailedToParseRpcResponse)?;
-
-        if rpc_reply.packed_drep() != Self::PACKED_DREP {
-            return Err(SmbRpcError::SendReceiveError(format!(
-                "Currently Unsupported packed DREP: {}",
-                rpc_reply.packed_drep()
-            )));
-        }
-
-        if !rpc_reply.pfc_flags().first_frag() || !rpc_reply.pfc_flags().last_frag() {
-            return Err(SmbRpcError::SendReceiveError(
-                "Expected first and last fragment flags to be set".to_string(),
-            ));
-        }
-
-        let response = match rpc_reply.into_content() {
+        let response = match Self::_parse_reply(res.as_ref())?.into_content() {
             DcRpcCoPktResponseContent::Response(dc_rpc_co_pkt_response) => dc_rpc_co_pkt_response,
             content => {
-                return Err(SmbRpcError::SendReceiveError(format!(
-                    "Expected DceRpcCoPktResponseContent::Response, got: {content:?}",
-                )));
+                return Err(InvalidPdu::UnexpectedType {
+                    expected: DceRpcCoPktResponseType::Response,
+                    actual: content.get_type(),
+                }
+                .into());
             }
         };
 
         if response.context_id != self.context_id {
-            return Err(SmbRpcError::SendReceiveError(format!(
-                "Response context ID {} does not match expected {}",
-                response.context_id, self.context_id
-            )));
+            return Err(InvalidPdu::ContextIdMismatch {
+                expected: self.context_id,
+                actual: response.context_id,
+            }
+            .into());
         }
 
         Ok(response.stub_data)
@@ -317,5 +395,197 @@ impl Deref for Pipe {
 impl DerefMut for Pipe {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.handle
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BindError, DcRpcCoPktBindAck, DcRpcCoPktBindAckReason, DcRpcCoPktBindAckResult,
+        DceRpcCoPktBindAckDefResult, DceRpcSyntaxId, NdrSyntax, NdrSyntaxes, OfferedSyntax,
+        PipeRpcConnection, SyntaxResult,
+    };
+    use DcRpcCoPktBindAckReason::*;
+    use DceRpcCoPktBindAckDefResult::*;
+
+    const NDR64: NdrSyntax = NdrSyntax::Ndr64;
+    const NDR20: NdrSyntax = NdrSyntax::Ndr20;
+
+    fn rejected() -> DcRpcCoPktBindAckResult {
+        DcRpcCoPktBindAckResult {
+            result: ProviderRejection,
+            reason: ProposedTransferSyntaxesNotSupported,
+            syntax: DceRpcSyntaxId::ZERO,
+        }
+    }
+
+    fn accepted(syntax: NdrSyntax) -> DcRpcCoPktBindAckResult {
+        DcRpcCoPktBindAckResult {
+            result: Acceptance,
+            reason: NotSpecified,
+            syntax: syntax.syntax_id(),
+        }
+    }
+
+    /// The bind time feature negotiation result: `reason` holds the
+    /// response bitmask, here 0x3.
+    fn btfn_ack() -> DcRpcCoPktBindAckResult {
+        DcRpcCoPktBindAckResult {
+            result: NegotiateAck,
+            reason: LocalLimitExceeded,
+            syntax: DceRpcSyntaxId::ZERO,
+        }
+    }
+
+    /// The error entry of an NDR context that `rejected()` answered.
+    fn rejected_result(syntax: NdrSyntax) -> SyntaxResult {
+        SyntaxResult {
+            syntax,
+            result: ProviderRejection,
+            reason: ProposedTransferSyntaxesNotSupported,
+            echoed: DceRpcSyntaxId::ZERO,
+        }
+    }
+
+    fn check(
+        offered: NdrSyntaxes,
+        results: Vec<DcRpcCoPktBindAckResult>,
+    ) -> Result<(u16, NdrSyntax), BindError> {
+        let bind_ack = DcRpcCoPktBindAck {
+            max_xmit_frag: 4280,
+            max_recv_frag: 4280,
+            assoc_group_id: 0x1234,
+            port_spec: "\\PIPE\\srvsvc\0".into(),
+            results,
+        };
+        let offered = PipeRpcConnection::offered_syntaxes(offered);
+        PipeRpcConnection::check_bind_results(&bind_ack, &offered)
+    }
+
+    #[test]
+    fn test_offered_syntaxes() {
+        use OfferedSyntax::*;
+        let cases = [
+            (
+                NdrSyntaxes::all(),
+                vec![Ndr(NDR64), Ndr(NDR20), BindTimeNegotiation],
+            ),
+            (NdrSyntaxes::NDR20, vec![Ndr(NDR20), BindTimeNegotiation]),
+            (NdrSyntaxes::NDR64, vec![Ndr(NDR64), BindTimeNegotiation]),
+        ];
+        for (syntaxes, expected) in cases {
+            assert_eq!(
+                PipeRpcConnection::offered_syntaxes(syntaxes),
+                expected,
+                "{syntaxes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_check_bind_results_selects_context() {
+        let all = NdrSyntaxes::all();
+        let cases = [
+            (
+                "only NDR64 accepted",
+                all,
+                vec![accepted(NDR64), rejected(), btfn_ack()],
+                (0, NDR64),
+            ),
+            (
+                "only NDR20 accepted (Samba)",
+                all,
+                vec![rejected(), accepted(NDR20), btfn_ack()],
+                (1, NDR20),
+            ),
+            (
+                "both accepted",
+                all,
+                vec![accepted(NDR64), accepted(NDR20), btfn_ack()],
+                (0, NDR64),
+            ),
+            (
+                "NDR64 accepted with a different echoed syntax",
+                all,
+                vec![accepted(NDR20), accepted(NDR20), btfn_ack()],
+                (1, NDR20),
+            ),
+            (
+                "only NDR20 offered",
+                NdrSyntaxes::NDR20,
+                vec![accepted(NDR20), btfn_ack()],
+                (0, NDR20),
+            ),
+        ];
+        for (name, offered, results, expected) in cases {
+            assert_eq!(check(offered, results), Ok(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_check_bind_results_fails() {
+        let all = NdrSyntaxes::all();
+        let cases = [
+            (
+                "neither accepted",
+                all,
+                vec![rejected(), rejected(), btfn_ack()],
+                BindError::NoSyntaxAccepted {
+                    results: vec![rejected_result(NDR64), rejected_result(NDR20)],
+                },
+            ),
+            (
+                "result count mismatch",
+                all,
+                vec![accepted(NDR64), btfn_ack()],
+                BindError::ResultCountMismatch {
+                    offered: 3,
+                    results: 2,
+                },
+            ),
+            (
+                "only accepted entry echoes another syntax",
+                all,
+                vec![
+                    DcRpcCoPktBindAckResult {
+                        syntax: DceRpcSyntaxId::ZERO,
+                        ..accepted(NDR64)
+                    },
+                    rejected(),
+                    btfn_ack(),
+                ],
+                BindError::NoSyntaxAccepted {
+                    results: vec![
+                        SyntaxResult {
+                            syntax: NDR64,
+                            result: Acceptance,
+                            reason: NotSpecified,
+                            echoed: DceRpcSyntaxId::ZERO,
+                        },
+                        rejected_result(NDR20),
+                    ],
+                },
+            ),
+            (
+                "only NDR20 offered, and rejected",
+                NdrSyntaxes::NDR20,
+                vec![rejected(), btfn_ack()],
+                BindError::NoSyntaxAccepted {
+                    results: vec![rejected_result(NDR20)],
+                },
+            ),
+            (
+                "only NDR20 offered, server answers for three contexts",
+                NdrSyntaxes::NDR20,
+                vec![accepted(NDR64), accepted(NDR20), btfn_ack()],
+                BindError::ResultCountMismatch {
+                    offered: 2,
+                    results: 3,
+                },
+            ),
+        ];
+        for (name, offered, results, expected) in cases {
+            assert_eq!(check(offered, results), Err(expected), "{name}");
+        }
     }
 }

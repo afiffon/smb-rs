@@ -61,7 +61,7 @@ pub async fn info(cmd: &InfoCmd, cli: &Cli) -> Result<(), Box<dyn Error>> {
         let shares_info = client.list_shares(cmd.path.server()).await?;
         log::info!("Available shares on {}: ", cmd.path.server());
         for share in shares_info {
-            log::info!("  - {}", **share.netname.as_ref().unwrap());
+            log::info!("  - {}", share.netname.as_ref().unwrap());
         }
         return Ok(());
     }
