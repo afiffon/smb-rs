@@ -241,8 +241,18 @@ The `smb` crate builds in exactly one of three modes: `async`,
   newer `smb-tests` image, change the Dockerfile and ask the maintainer to
   build it. Keep the test containers' configuration shared and consistent
   (#180, #197).
-- **Prefer compatible version ranges.** Depend on `"0.1"` rather than an
-  exact patch version unless a specific release is required (#199).
+- **Declare dependency versions once, as compatible ranges.**
+  - Third-party versions live in the root `Cargo.toml`
+    `[workspace.dependencies]`. Crates write `{ workspace = true }` and add
+    `features` or `optional` locally. This applies to new or touched
+    dependencies; the remaining per-crate ones move in a follow-up (#212).
+  - Write versions as `major.minor` (`"0.7"`, `"1.54"`), also when bumping,
+    not an exact patch: semver keeps patch releases compatible. Add a patch
+    only when a specific release is needed, with a comment saying why
+    (#199, #212).
+  - `Cargo.lock` holds the resolved versions. CI's `test` job builds with the
+    committed lockfile; the `build` job deletes it, so the newest compatible
+    versions must build too (#212).
 
 ## Before pushing
 
