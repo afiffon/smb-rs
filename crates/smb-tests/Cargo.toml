@@ -11,5 +11,5 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-hex = "0.4"
+hex = { workspace = true }
 pastey = { workspace = true }

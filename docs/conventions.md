@@ -244,12 +244,15 @@ The `smb` crate builds in exactly one of three modes: `async`,
 - **Declare dependency versions once, as compatible ranges.**
   - Third-party versions live in the root `Cargo.toml`
     `[workspace.dependencies]`. Crates write `{ workspace = true }` and add
-    `features` or `optional` locally. This applies to new or touched
-    dependencies; the remaining per-crate ones move in a follow-up (#212).
+    `features` or `optional` locally. When crates need different default
+    features, the workspace entry sets `default-features = false` and each
+    crate adds back what it uses (#212).
   - Write versions as `major.minor` (`"0.7"`, `"1.54"`), also when bumping,
     not an exact patch: semver keeps patch releases compatible. Add a patch
     only when a specific release is needed, with a comment saying why
-    (#199, #212).
+    (#199, #212). Check floors with
+    `cargo +nightly update -Z direct-minimal-versions` and a build in each
+    mode.
   - `Cargo.lock` holds the resolved versions. CI's `test` job builds with the
     committed lockfile; the `build` job deletes it, so the newest compatible
     versions must build too (#212).

@@ -39,34 +39,32 @@ thiserror = { workspace = true }
 pastey = { workspace = true }
 getset = { workspace = true }
 
-url = "2.5.0"
-byteorder = { version = "1.5.0", optional = true }
+url = { workspace = true }
+byteorder = { workspace = true, optional = true }
 
 # APIs
-sspi = { version = "=0.23.1", features = ["ring"], default-features = false }
+sspi = { workspace = true, features = ["ring"] }
 reqwest = { workspace = true, optional = true }
 
 # Crypto; RustCrypto provides support for RC versions only.
-hmac = "^0.13"
+hmac = { workspace = true }
 sha2 = { workspace = true }
-kbkdf = { version = "0.1.0-rc.1" }
-crypto-common = { version = "0.2.1" }
-aes = "^0.9"
-aes-gcm = { version = "^0.11", optional = true }
-cmac = { version = "^0.8", optional = true }
-ccm = { version = "^0.6", optional = true }
-aead = { version = "^0.6", optional = true }
+kbkdf = { workspace = true }
+crypto-common = { workspace = true }
+aes = { workspace = true }
+aes-gcm = { workspace = true, optional = true }
+cmac = { workspace = true, optional = true }
+ccm = { workspace = true, optional = true }
+aead = { workspace = true, optional = true }
 
 # Compression
-lz4_flex = { version = "0.11", default-features = false, features = [
-    "std",
-], optional = true }
+lz4_flex = { workspace = true, features = ["std"], optional = true }
 
 # Dev - Tests
 [dev-dependencies]
-test-log = "0.2"
-serial_test = "3.2"
-temp-env = { version = "0.3.6", features = ["async_closure"] }
+test-log = { workspace = true }
+serial_test = { workspace = true }
+temp-env = { workspace = true, features = ["async_closure"] }
 # Standalone integration tests use tokio::test(flavor = "multi_thread").
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
