@@ -38,17 +38,23 @@ url = "2.5"
 byteorder = "1.5"
 hex = "0.4"
 pastey = "0.1"
-getset = "0.1"
+# 0.1.4: first release with `WithSetters` (`#[getset(set_with)]`).
+getset = "0.1.4"
 hex-literal = "1.1"
-time = { version = "0.3.45", features = ["macros"] }
+# 0.3.46: sspi 0.23 calls `Duration::nanoseconds_i128`, private in 0.3.45.
+time = { version = "0.3.46", features = ["macros"] }
 rand = "0.8"
-log = "0.4"
+# 0.4.17: required by reqwest 0.12.5.
+log = "0.4.17"
 # Tests
-const_format = "0.2"
+# 0.2.6: 0.2.5 fails to expand `concatcp!` on current compilers.
+const_format = "0.2.6"
 rcgen = "0.14"
-test-log = "0.2"
+# 0.2.14: earlier releases need `env_logger` as a direct dev-dependency.
+test-log = "0.2.14"
 serial_test = "3.2"
-temp-env = "0.3"
+# 0.3.5: first release whose `async_with_vars` returns the future's output.
+temp-env = "0.3.5"
 
 # Authentication
 # Exact pin: sspi patch releases have moved its pinned RustCrypto and picky
@@ -77,18 +83,25 @@ maybe-async = "0.2.10"
 # 0.1.50: first release that compiles `self` inside `tokio::select!` (quic transport).
 async-trait = "0.1.50"
 futures-util = { version = "0.3" }
-futures-core = { version = "0.3" }
+# 0.3.31: futures-util releases before 0.3.31 are yanked, and 0.3.31 needs it.
+futures-core = { version = "0.3.31" }
 tokio-util = { version = "0.7" }
-tokio-stream = { version = "0.1" }
-futures = { version = "0.3" }
+# 0.1.1: first release with `tokio_stream::wrappers`.
+tokio-stream = { version = "0.1.1" }
+# 0.3.21: required by temp-env.
+futures = { version = "0.3.21" }
 
 # Networking
-socket2 = "0.6"
+# 0.6.3: required by tokio 1.54.
+socket2 = "0.6.3"
 
 # TLS
-quinn = { version = "0.11" }
-reqwest = { version = "0.12", default-features = false }
-rustls = { version = "0.23", default-features = false }
+# 0.11.1: required by reqwest 0.12.5.
+quinn = { version = "0.11.1" }
+# 0.12.5: first release with the `rustls-tls-no-provider` feature sspi enables.
+reqwest = { version = "0.12.5", default-features = false }
+# 0.23.27: required by rustls-platform-verifier 0.7.
+rustls = { version = "0.23.27", default-features = false }
 rustls-platform-verifier = { version = "0.7", default-features = false }
 
 # CLI
@@ -98,9 +111,12 @@ ctrlc = "3.5"
 env_logger = "0.11"
 
 # Proc Macros
-quote = "1"
-proc-macro2 = { version = "1", features = ["span-locations"] }
-syn = { version = "2", features = ["full", "extra-traits"] }
+# 1.0.35: required by thiserror 2.0.
+quote = "1.0.35"
+# 1.0.91: required by syn 3 (via tokio-macros and sspi).
+proc-macro2 = { version = "1.0.91", features = ["span-locations"] }
+# 2.0.87: required by thiserror 2.0.
+syn = { version = "2.0.87", features = ["full", "extra-traits"] }
 
 # Profiling: release (optimized) with debug info
 [profile.profiling]
