@@ -4,10 +4,6 @@ use super::msg::*;
 use crate::{TcpTransport, TransportError, traits::*};
 
 use binrw::{BinRead, BinWrite};
-#[cfg(feature = "async")]
-use futures_core::future::BoxFuture;
-#[cfg(feature = "async")]
-use futures_util::FutureExt;
 use maybe_async::*;
 pub struct NetBiosTransport {
     tcp: Box<dyn SmbTransport>,
@@ -19,19 +15,6 @@ impl NetBiosTransport {
         NetBiosTransport {
             tcp: Box::new(TcpTransport::new(timeout)),
         }
-    }
-
-    /// Starts the underlying TCP connection, and sends NetBIOS session request and expects a session response.
-    #[maybe_async]
-    async fn do_connect(&mut self, server_name: &str, address: SocketAddr) -> Result<()> {
-        log::debug!("Connecting to NetBIOS Session services TCP...");
-        self.tcp.connect(server_name, address).await?;
-
-        log::info!("Performing NetBIOS session setup...");
-        self.netbios_session_setup().await?;
-
-        log::debug!("NetBIOS session setup completed.");
-        Ok(())
     }
 
     #[maybe_async]
@@ -87,19 +70,18 @@ impl NetBiosTransport {
     }
 }
 
+#[maybe_async]
 impl SmbTransport for NetBiosTransport {
-    #[cfg(feature = "async")]
-    fn connect<'a>(
-        &'a mut self,
-        server_name: &'a str,
-        address: SocketAddr,
-    ) -> futures_core::future::BoxFuture<'a, Result<()>> {
-        self.do_connect(server_name, address).boxed()
-    }
+    /// Starts the underlying TCP connection, and sends NetBIOS session request and expects a session response.
+    async fn connect(&mut self, server_name: &str, address: SocketAddr) -> Result<()> {
+        log::debug!("Connecting to NetBIOS Session services TCP...");
+        self.tcp.connect(server_name, address).await?;
 
-    #[cfg(not(feature = "async"))]
-    fn connect(&mut self, server_name: &str, address: SocketAddr) -> Result<()> {
-        self.do_connect(server_name, address)
+        log::info!("Performing NetBIOS session setup...");
+        self.netbios_session_setup().await?;
+
+        log::debug!("NetBIOS session setup completed.");
+        Ok(())
     }
 
     fn default_port(&self) -> u16 {
@@ -117,16 +99,16 @@ impl SmbTransport for NetBiosTransport {
     fn remote_address(&self) -> Result<std::net::SocketAddr> {
         self.tcp.remote_address()
     }
+
+    fn shutdown_handle(&self) -> Result<Box<dyn SmbTransportShutdown>> {
+        self.tcp.shutdown_handle()
+    }
 }
 
+#[maybe_async]
 impl SmbTransportRead for NetBiosTransport {
-    #[cfg(feature = "async")]
-    fn receive_exact<'a>(&'a mut self, out_buf: &'a mut [u8]) -> BoxFuture<'a, Result<()>> {
-        self.tcp.receive_exact(out_buf)
-    }
-    #[cfg(not(feature = "async"))]
-    fn receive_exact(&mut self, out_buf: &mut [u8]) -> Result<()> {
-        self.tcp.receive_exact(out_buf)
+    async fn receive_exact(&mut self, out_buf: &mut [u8]) -> Result<()> {
+        self.tcp.receive_exact(out_buf).await
     }
 
     #[cfg(not(feature = "async"))]
@@ -134,13 +116,14 @@ impl SmbTransportRead for NetBiosTransport {
         self.tcp.set_read_timeout(timeout)
     }
 }
+
+#[maybe_async]
 impl SmbTransportWrite for NetBiosTransport {
-    #[cfg(feature = "async")]
-    fn send_raw<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, Result<()>> {
-        self.tcp.send_raw(buf)
+    async fn send_raw(&mut self, buf: &[u8]) -> Result<()> {
+        self.tcp.send_raw(buf).await
     }
-    #[cfg(not(feature = "async"))]
-    fn send_raw(&mut self, buf: &[u8]) -> Result<()> {
-        self.tcp.send_raw(buf)
+
+    async fn shutdown(&mut self) -> Result<()> {
+        self.tcp.shutdown().await
     }
 }

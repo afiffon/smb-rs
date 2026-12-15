@@ -13,7 +13,6 @@ use async_rdma::{
     ConnectionType, LocalMr, LocalMrReadAccess, LocalMrWriteAccess, Rdma, RdmaBuilder,
 };
 use binrw::prelude::*;
-use futures_util::FutureExt;
 use tokio::sync::Semaphore;
 use tokio::{select, sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -559,13 +558,14 @@ impl RdmaTransport {
     }
 }
 
+#[maybe_async::maybe_async]
 impl SmbTransport for RdmaTransport {
-    fn connect<'a>(
-        &'a mut self,
-        _server_name: &'a str,
+    async fn connect(
+        &mut self,
+        _server_name: &str,
         server_address: SocketAddr,
-    ) -> futures_core::future::BoxFuture<'a, crate::error::Result<()>> {
-        async move { Ok(self.connect_and_negotiate(server_address).await?) }.boxed()
+    ) -> crate::error::Result<()> {
+        Ok(self.connect_and_negotiate(server_address).await?)
     }
 
     fn default_port(&self) -> u16 {
@@ -599,35 +599,48 @@ impl SmbTransport for RdmaTransport {
             _ => Err(TransportError::NotConnected),
         }
     }
+
+    fn shutdown_handle(&self) -> crate::error::Result<Box<dyn SmbTransportShutdown>> {
+        Ok(Box::new(RdmaShutdownHandle))
+    }
 }
 
+/// The [`SmbTransportShutdown`] of an [`RdmaTransport`]. It does nothing, like
+/// [`SmbTransportWrite::shutdown`] there: the RDMA connection is closed when the transport
+/// is dropped.
+#[derive(Debug)]
+struct RdmaShutdownHandle;
+
+impl SmbTransportShutdown for RdmaShutdownHandle {
+    fn shutdown(&self) -> crate::error::Result<()> {
+        Ok(())
+    }
+}
+
+#[maybe_async::maybe_async]
 impl SmbTransportRead for RdmaTransport {
-    fn receive_exact<'a>(
-        &'a mut self,
-        _out_buf: &'a mut [u8],
-    ) -> futures_core::future::BoxFuture<'a, crate::error::Result<()>> {
+    async fn receive_exact(&mut self, _out_buf: &mut [u8]) -> crate::error::Result<()> {
         unimplemented!("RDMA does not support receive_exact directly. Use receive instead.");
     }
 
-    fn receive<'a>(
-        &'a mut self,
-    ) -> futures_core::future::BoxFuture<'a, crate::error::Result<Vec<u8>>> {
-        async { Ok(self._receive_fragmented_data().await?) }.boxed()
+    async fn receive(&mut self) -> crate::error::Result<Vec<u8>> {
+        Ok(self._receive_fragmented_data().await?)
     }
 }
 
+#[maybe_async::maybe_async]
 impl SmbTransportWrite for RdmaTransport {
-    fn send_raw<'a>(
-        &'a mut self,
-        _buf: &'a [u8],
-    ) -> futures_core::future::BoxFuture<'a, crate::error::Result<()>> {
+    async fn send_raw(&mut self, _buf: &[u8]) -> crate::error::Result<()> {
         unimplemented!("RDMA does not support send_raw directly. Use send instead.");
     }
 
-    fn send<'a>(
-        &'a mut self,
-        message: &'a IoVec,
-    ) -> futures_core::future::BoxFuture<'a, crate::error::Result<()>> {
-        async { Ok(self._send_fragmented_data(message).await?) }.boxed()
+    async fn send(&mut self, message: &IoVec) -> crate::error::Result<()> {
+        Ok(self._send_fragmented_data(message).await?)
+    }
+
+    async fn shutdown(&mut self) -> crate::error::Result<()> {
+        // The worker calls this on every stop, so it must not panic. The RDMA connection
+        // is closed when the transport is dropped.
+        Ok(())
     }
 }

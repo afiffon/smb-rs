@@ -20,3 +20,6 @@ pub mod async_backend;
 use async_backend::AsyncBackend as Backend;
 
 pub type ParallelWorker = base::ParallelWorker<Backend>;
+
+#[cfg(test)]
+mod tests;

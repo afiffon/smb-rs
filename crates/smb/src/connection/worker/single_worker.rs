@@ -3,7 +3,7 @@ use crate::{
     error::*,
     msg_handler::{IncomingMessage, OutgoingMessage, ReceiveOptions, SendMessageResult},
 };
-use smb_transport::{SmbTransport, TransportError};
+use smb_transport::SmbTransport;
 use std::sync::OnceLock;
 use std::{
     sync::{Arc, Mutex},
@@ -19,7 +19,6 @@ pub struct SingleWorker {
     // which is useful in the async worker.
     transport: Mutex<OnceLock<Box<dyn SmbTransport>>>,
     transformer: Transformer,
-    timeout: Mutex<Option<Duration>>,
 }
 
 impl Worker for SingleWorker {
@@ -28,7 +27,6 @@ impl Worker for SingleWorker {
         Ok(Arc::new(Self {
             transport: Mutex::new(OnceLock::from(transport)),
             transformer: Transformer::default(),
-            timeout: Mutex::new(Some(timeout)),
         }))
     }
 
@@ -47,9 +45,9 @@ impl Worker for SingleWorker {
         let msg_to_send = self.transformer.transform_outgoing(msg)?;
 
         let mut t = self.transport.lock()?;
-        t.get_mut()
-            .ok_or(crate::Error::ConnectionStopped)?
-            .send(&msg_to_send)?;
+        let transport = t.get_mut().ok_or(crate::Error::ConnectionStopped)?;
+        let result = transport.send(&msg_to_send).map_err(Error::from);
+        Self::drop_if_closed(&mut t, result)?;
 
         let raw_msg = if return_raw_data {
             Some(msg_to_send)
@@ -70,22 +68,8 @@ impl Worker for SingleWorker {
             unimplemented!("Receive with timeout is not supported in SingleWorker");
         }
 
-        let msg = transport.receive().map_err(|e| match e {
-            TransportError::IoError(ioe) => {
-                if ioe.kind() == std::io::ErrorKind::WouldBlock {
-                    Error::OperationTimeout(
-                        TimedOutTask::ReceiveNextMessage,
-                        self.timeout
-                            .lock()
-                            .map(|v| v.unwrap_or(Duration::ZERO))
-                            .unwrap_or(Duration::MAX),
-                    )
-                } else {
-                    crate::Error::IoError(ioe)
-                }
-            }
-            _ => e.into(),
-        })?;
+        let msg = transport.receive().map_err(Error::from);
+        let msg = Self::drop_if_closed(&mut self_mut, msg)?;
         // Transform the message
         let im = self.transformer.transform_incoming(msg)?;
         // Make sure this is our message.
@@ -104,10 +88,22 @@ impl Worker for SingleWorker {
     }
 }
 
+impl SingleWorker {
+    /// Drops the transport once the connection is gone, so later calls fail at once.
+    fn drop_if_closed<T>(
+        transport: &mut OnceLock<Box<dyn SmbTransport>>,
+        result: crate::Result<T>,
+    ) -> crate::Result<T> {
+        if let Err(Error::ConnectionStopped) = result {
+            log::error!("Connection closed.");
+            transport.take();
+        }
+        result
+    }
+}
+
 impl std::fmt::Debug for SingleWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SingleWorker")
-            .field("timeout", &self.timeout)
-            .finish()
+        f.debug_struct("SingleWorker").finish_non_exhaustive()
     }
 }

@@ -241,7 +241,7 @@ pub struct ReferralEntryValueV2 {
 
     #[br(seek_before = _restore_position.seek_from(0))]
     #[bw(calc = ())]
-    __: (),
+    _restore_seek: (),
 }
 
 #[binrw::binrw]
@@ -332,7 +332,7 @@ pub struct EntryV3V4DfsPaths {
 
     #[br(seek_before = _restore_position.seek_from(0))]
     #[bw(calc = ())]
-    __: (),
+    _restore_seek: (),
 }
 
 /// 2.2.5.3.2 NameListReferral Flag Set to 1
@@ -364,7 +364,7 @@ pub struct EntryV3DCRefs {
 
     #[br(seek_before = _restore_position.seek_from(0))]
     #[bw(calc = ())]
-    __: (),
+    _restore_seek: (),
 }
 
 #[binrw::binrw]

@@ -22,9 +22,12 @@ pub enum Error {
     #[error("Int parsing Error: {0}")]
     ParsingError(#[from] TryFromIntError),
 
-    /// Indicates connection stopped - due to error or closed by user.
-    /// See [`TransportError::NotConnected`] for transport-level disconnection.
-    /// Usually, this is the actual error returned when trying to use a stopped connection, anyway.
+    /// The connection is gone: stopped by the user, or closed by the server.
+    ///
+    /// Every threading model reports a dead connection this way: the transport's
+    /// [`TransportError::NotConnected`] converts to this (see [`From<TransportError>`]).
+    ///
+    /// [`From<TransportError>`]: #impl-From%3CTransportError%3E-for-Error
     #[error("Client connection is stopped")]
     ConnectionStopped,
 
@@ -119,11 +122,27 @@ pub enum Error {
     #[error("SMB FSCC error: {0}")]
     FsccError(#[from] smb_fscc::SmbFsccError),
 
+    /// A transport error other than a closed connection or a read timeout, which convert
+    /// to [`Error::ConnectionStopped`] and [`Error::OperationTimeout`].
     #[error("Transport error: {0}")]
-    TransportError(#[from] TransportError),
+    TransportError(TransportError),
 
     #[error("Other error: {0}")]
     Other(&'static str),
+}
+
+/// The one place transport errors become [`enum@Error`]s, so callers match on the same
+/// variants whatever the transport or threading model.
+impl From<TransportError> for Error {
+    fn from(error: TransportError) -> Self {
+        match error {
+            TransportError::NotConnected => Error::ConnectionStopped,
+            TransportError::ReadTimeout(timeout) => {
+                Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, timeout)
+            }
+            error => Error::TransportError(error),
+        }
+    }
 }
 
 impl<T> From<PoisonError<T>> for Error {
@@ -139,12 +158,9 @@ impl From<Error> for std::io::Error {
         let kind = match &error {
             Error::IoError(e) => e.kind(),
             Error::TransportError(TransportError::IoError(e)) => e.kind(),
-            Error::ConnectionStopped | Error::TransportError(TransportError::NotConnected) => {
-                ErrorKind::NotConnected
-            }
-            Error::OperationTimeout(..) | Error::TransportError(TransportError::Timeout(_)) => {
-                ErrorKind::TimedOut
-            }
+            Error::ConnectionStopped => ErrorKind::NotConnected,
+            Error::OperationTimeout(..)
+            | Error::TransportError(TransportError::ConnectTimeout(_)) => ErrorKind::TimedOut,
             Error::TranformFailed(transform) if !transform.outgoing => ErrorKind::InvalidData,
             Error::MissingPermissions(_) => ErrorKind::PermissionDenied,
             Error::ReceivedErrorMessage(status, _) | Error::UnexpectedMessageStatus(status)
@@ -181,10 +197,6 @@ mod tests {
         let cases = [
             (Error::ConnectionStopped, ErrorKind::NotConnected),
             (
-                Error::TransportError(TransportError::NotConnected),
-                ErrorKind::NotConnected,
-            ),
-            (
                 Error::TransportError(TransportError::IoError(std::io::Error::from(
                     ErrorKind::ConnectionReset,
                 ))),
@@ -195,7 +207,7 @@ mod tests {
                 ErrorKind::TimedOut,
             ),
             (
-                Error::TransportError(TransportError::Timeout(Duration::from_secs(1))),
+                Error::TransportError(TransportError::ConnectTimeout(Duration::from_secs(1))),
                 ErrorKind::TimedOut,
             ),
             (
@@ -232,5 +244,21 @@ mod tests {
             let cause = io.get_ref().unwrap().downcast_ref::<Error>().unwrap();
             assert_eq!(format!("{cause:?}"), original);
         }
+    }
+
+    #[test]
+    fn transport_errors_convert_to_one_error_per_condition() {
+        assert!(matches!(
+            Error::from(TransportError::NotConnected),
+            Error::ConnectionStopped
+        ));
+        assert!(matches!(
+            Error::from(TransportError::ReadTimeout(Duration::from_secs(3))),
+            Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, d) if d == Duration::from_secs(3)
+        ));
+        assert!(matches!(
+            Error::from(TransportError::InvalidMessage),
+            Error::TransportError(TransportError::InvalidMessage)
+        ));
     }
 }
