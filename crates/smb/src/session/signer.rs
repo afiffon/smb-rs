@@ -71,7 +71,7 @@ impl MessageSigner {
             self.signing_algo.update(buf);
         }
 
-        Ok(self.signing_algo.finalize())
+        Ok(self.signing_algo.finalize()?)
     }
 }
 
@@ -86,6 +86,8 @@ impl Clone for MessageSigner {
 #[cfg(all(test, feature = "sign_gmac"))]
 mod tests {
     use crate::crypto::make_signing_algo;
+    use smb_msg::SigningAlgorithmId;
+    use smb_transport::IoVecBuf;
 
     use super::*;
 
@@ -94,33 +96,85 @@ mod tests {
         0xD7,
     ];
 
+    /// Some random session logoff request for testing, signed with AES-GMAC.
+    const LOGOFF_HEADER: [u8; Header::STRUCT_SIZE] = [
+        0xfe, 0x53, 0x4d, 0x42, 0x40, 0x0, 0x1, 0x0, 0x0, 0x0, 0x0, 0x0, 0x2, 0x0, 0x1, 0x0, 0x18,
+        0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x9, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+        0x0, 0x0, 0x0, 0x0, 0x0, 0x53, 0x20, 0xc, 0x21, 0x0, 0x0, 0x0, 0x0, 0x76, 0x23, 0x4b, 0x3c,
+        0x81, 0x2f, 0x51, 0xab, 0x8a, 0x5c, 0xf9, 0xfa, 0x43, 0xd4, 0xeb, 0x28,
+    ];
+    const LOGOFF_BODY: [u8; 4] = [0x4, 0x0, 0x0, 0x0];
+    const LOGOFF_SIGNATURE: u128 = 0x28ebd443faf95c8aab512f813c4b2376;
+    /// Offset of MessageId in the SMB2 header (MS-SMB2 2.2.1).
+    const MESSAGE_ID_OFFSET: usize = 24;
+
+    /// The logoff request with its MessageId patched, and the header parsed from it.
+    fn logoff_request(message_id: Option<u64>) -> (Header, IoVec) {
+        let mut header_data = LOGOFF_HEADER;
+        if let Some(message_id) = message_id {
+            header_data[MESSAGE_ID_OFFSET..MESSAGE_ID_OFFSET + 8]
+                .copy_from_slice(&message_id.to_le_bytes());
+        }
+        let header = Header::read_le(&mut Cursor::new(&header_data)).unwrap();
+        let iovec = IoVec::from(vec![
+            IoVecBuf::from(header_data.to_vec()),
+            IoVecBuf::from(LOGOFF_BODY.to_vec()),
+        ]);
+        (header, iovec)
+    }
+
+    fn signer(algo: SigningAlgorithmId) -> MessageSigner {
+        MessageSigner::new(make_signing_algo(algo, &TEST_SIGNING_KEY).unwrap())
+    }
+
     #[test]
-    #[cfg(feature = "sign_gmac")]
     fn test_calc_signature() {
-        // Some random session logoff request for testing.
+        let (mut header, iovec) = logoff_request(None);
+        let signature = signer(SigningAlgorithmId::AesGmac)
+            ._calculate_signature(&mut header, &iovec)
+            .unwrap();
+        assert_eq!(signature, LOGOFF_SIGNATURE);
+    }
 
-        use smb_msg::SigningAlgorithmId;
-        use smb_transport::{IoVec, IoVecBuf};
+    /// A received message may carry any MessageId, including 0 and 0xFFFFFFFFFFFFFFFF
+    /// (MS-SMB2 2.2.1). Its signature check fails; it must not panic.
+    #[test]
+    fn test_gmac_verify_any_message_id() {
+        for message_id in [0, u64::MAX] {
+            let (mut header, iovec) = logoff_request(Some(message_id));
+            let result = signer(SigningAlgorithmId::AesGmac).verify_signature(&mut header, &iovec);
+            assert!(
+                matches!(result, Err(Error::SignatureVerificationFailed)),
+                "MessageId {message_id:#x}: {result:?}"
+            );
+        }
+    }
 
-        let header_data = vec![
-            0xfeu8, 0x53, 0x4d, 0x42, 0x40, 0x0, 0x1, 0x0, 0x0, 0x0, 0x0, 0x0, 0x2, 0x0, 0x1, 0x0,
-            0x18, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x9, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
-            0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x53, 0x20, 0xc, 0x21, 0x0, 0x0, 0x0, 0x0, 0x76,
-            0x23, 0x4b, 0x3c, 0x81, 0x2f, 0x51, 0xab, 0x8a, 0x5c, 0xf9, 0xfa, 0x43, 0xd4, 0xeb,
-            0x28,
-        ];
-        let next_data = vec![0x4, 0x0, 0x0, 0x0];
-        let mut header = Header::read_le(&mut Cursor::new(
-            &header_data.as_slice()[..Header::STRUCT_SIZE],
-        ))
-        .unwrap();
+    /// One signer may verify many messages, one after another.
+    #[test]
+    #[cfg(all(feature = "sign_cmac", feature = "sign_hmac"))]
+    fn test_signer_reuse() {
+        for algo in [
+            SigningAlgorithmId::AesGmac,
+            SigningAlgorithmId::AesCmac,
+            SigningAlgorithmId::HmacSha256,
+        ] {
+            let mut signer = signer(algo);
+            let (mut header, iovec) = logoff_request(None);
+            let first = signer._calculate_signature(&mut header, &iovec).unwrap();
+            let second = signer._calculate_signature(&mut header, &iovec).unwrap();
+            assert_eq!(first, second, "{algo:?}");
+        }
+    }
 
-        let mut signer = MessageSigner::new(
-            make_signing_algo(SigningAlgorithmId::AesGmac, &TEST_SIGNING_KEY).unwrap(),
-        );
-
-        let iovec = IoVec::from(vec![IoVecBuf::from(header_data), IoVecBuf::from(next_data)]);
-        let signature = signer._calculate_signature(&mut header, &iovec).unwrap();
-        assert_eq!(signature, 0x28ebd443faf95c8aab512f813c4b2376);
+    /// GMAC needs the header for its nonce: finalizing without starting fails.
+    #[test]
+    fn test_gmac_finalize_without_start() {
+        let mut algo = make_signing_algo(SigningAlgorithmId::AesGmac, &TEST_SIGNING_KEY).unwrap();
+        algo.update(&LOGOFF_BODY);
+        assert!(matches!(
+            algo.finalize(),
+            Err(crypto::CryptoError::SigningNotStarted)
+        ));
     }
 }

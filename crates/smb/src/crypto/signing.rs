@@ -44,20 +44,19 @@ pub trait SigningAlgo: std::fmt::Debug + Send + Sync {
     /// Start a new signing session. This is called before any data is passed to the signer,
     /// and [SigningAlgo::update] must feed the header data to the signer, in addition to this call.
     ///
-    /// An algorithm may implement this function to perform any necessary initialization,
-    /// that requires the header data.
-    /// This function must be called once per signing session.
-    fn start(&mut self, _header: &Header) {
-        // Default implementation does nothing.
-    }
+    /// Any data fed since the previous session is discarded, so the same algo may be used
+    /// for many messages, one session after another.
+    fn start(&mut self, header: &Header);
 
     /// Update the signing session with new data.
     fn update(&mut self, data: &[u8]);
 
     /// Finalize the signing session and return the signature.
     ///
-    /// This function must be called once per signing session.
-    fn finalize(&mut self) -> u128;
+    /// Call [SigningAlgo::start] again before signing the next message.
+    /// Fails with [CryptoError::SigningNotStarted] if the algorithm needs the header
+    /// and [SigningAlgo::start] was not called for this session.
+    fn finalize(&mut self) -> Result<u128, CryptoError>;
 
     /// Clone the algo into a boxed trait object.
     /// See [EncryptionAlgo::clone_box](super::encryption::EncryptingAlgo::clone_box) for more information.
@@ -66,34 +65,44 @@ pub trait SigningAlgo: std::fmt::Debug + Send + Sync {
 
 #[cfg(feature = "sign_hmac")]
 mod hmac_signer {
-    use hmac::{Hmac, KeyInit, Mac};
+    use hmac::{HmacReset, KeyInit, Mac};
     use sha2::Sha256;
 
     use super::*;
 
-    type HmacSha256 = Hmac<Sha256>;
+    type HmacSha256 = HmacReset<Sha256>;
 
     #[derive(Debug, Clone)]
     pub struct HmacSha256Signer {
-        hmac: Option<HmacSha256>,
+        hmac: HmacSha256,
     }
 
     impl HmacSha256Signer {
         pub fn build(signing_key: &SigningKey) -> Box<dyn SigningAlgo> {
             Box::new(HmacSha256Signer {
-                hmac: Some(HmacSha256::new_from_slice(signing_key).unwrap()),
+                hmac: HmacSha256::new_from_slice(signing_key)
+                    .expect("HMAC accepts keys of any length"),
             })
         }
     }
 
     impl SigningAlgo for HmacSha256Signer {
-        fn update(&mut self, data: &[u8]) {
-            self.hmac.as_mut().unwrap().update(data);
+        fn start(&mut self, _header: &Header) {
+            Mac::reset(&mut self.hmac);
         }
 
-        fn finalize(&mut self) -> u128 {
-            let result = self.hmac.take().unwrap().finalize().into_bytes();
-            u128::from_le_bytes(result[0..16].try_into().unwrap())
+        fn update(&mut self, data: &[u8]) {
+            self.hmac.update(data);
+        }
+
+        fn finalize(&mut self) -> Result<u128, CryptoError> {
+            let result = self.hmac.finalize_reset().into_bytes();
+            // MS-SMB2 3.1.4.1: the signature is the first 16 bytes of the HMAC-SHA256 output.
+            Ok(u128::from_le_bytes(
+                result[0..16]
+                    .try_into()
+                    .expect("HMAC-SHA256 output is 32 bytes"),
+            ))
         }
 
         fn clone_box(&self) -> Box<dyn SigningAlgo> {
@@ -111,24 +120,30 @@ mod cmac_signer {
 
     #[derive(Debug, Clone)]
     pub struct Cmac128Signer {
-        cmac: Option<Cmac<Aes128>>,
+        cmac: Cmac<Aes128>,
     }
 
     impl Cmac128Signer {
         pub fn build(signing_key: &SigningKey) -> Result<Box<dyn SigningAlgo>, CryptoError> {
             Ok(Box::new(Cmac128Signer {
-                cmac: Some(Cmac::new_from_slice(signing_key)?),
+                cmac: Cmac::new_from_slice(signing_key)?,
             }))
         }
     }
 
     impl SigningAlgo for Cmac128Signer {
-        fn update(&mut self, data: &[u8]) {
-            self.cmac.as_mut().unwrap().update(data);
+        fn start(&mut self, _header: &Header) {
+            Mac::reset(&mut self.cmac);
         }
 
-        fn finalize(&mut self) -> u128 {
-            u128::from_le_bytes(self.cmac.take().unwrap().finalize().into_bytes().into())
+        fn update(&mut self, data: &[u8]) {
+            self.cmac.update(data);
+        }
+
+        fn finalize(&mut self) -> Result<u128, CryptoError> {
+            Ok(u128::from_le_bytes(
+                self.cmac.finalize_reset().into_bytes().into(),
+            ))
         }
 
         fn clone_box(&self) -> Box<dyn SigningAlgo> {
@@ -139,8 +154,6 @@ mod cmac_signer {
 
 #[cfg(feature = "sign_gmac")]
 mod gmac_signer {
-    use crate::sync_helpers::OnceCell;
-
     use aes::Aes128;
     use aes_gcm::{
         Aes128Gcm, Key,
@@ -156,7 +169,9 @@ mod gmac_signer {
     #[derive(Clone)]
     pub struct Gmac128Signer {
         gmac: Aes128Gcm,
-        nonce: OnceCell<Gmac128Nonce>,
+        /// Set by [SigningAlgo::start], taken by [SigningAlgo::finalize]:
+        /// one nonce per message.
+        nonce: Option<Gmac128Nonce>,
         // no online mode implemented un RustCrypto,
         // so we'll buffer the input until finalized().
         buffer: Vec<u8>,
@@ -183,14 +198,16 @@ mod gmac_signer {
             let key = Key::<Aes128>::from(*key);
             Box::new(Gmac128Signer {
                 gmac: Aes128Gcm::new(&key),
-                nonce: OnceCell::new(),
+                nonce: None,
                 buffer: vec![],
             })
         }
 
+        /// MS-SMB2 3.1.4.1: the nonce is the MessageId, followed by the role and cancel bits.
+        ///
+        /// The header may be a received one, so any MessageId is accepted here:
+        /// a forged one only makes the signature check fail.
         fn make_nonce(header: &Header) -> Gmac128Nonce {
-            debug_assert!(header.message_id > 0 && header.message_id != u64::MAX);
-
             gmac_nonce::NonceSuffixFlags::new()
                 .with_msg_id(header.message_id)
                 .with_is_cancel(header.command == Command::Cancel)
@@ -202,29 +219,26 @@ mod gmac_signer {
     impl super::SigningAlgo for Gmac128Signer {
         fn start(&mut self, header: &Header) {
             // The nonce is derived from the message ID.
-            self.nonce.set(Self::make_nonce(header)).unwrap();
+            self.nonce = Some(Self::make_nonce(header));
+            self.buffer.clear();
         }
 
         fn update(&mut self, data: &[u8]) {
-            debug_assert!(self.nonce.get().is_some());
-
             // Currently buffered until finalized.
             self.buffer.extend_from_slice(data);
         }
 
-        fn finalize(&mut self) -> u128 {
-            debug_assert!(self.nonce.get().is_some());
+        fn finalize(&mut self) -> Result<u128, CryptoError> {
+            let buffer = std::mem::take(&mut self.buffer);
+            // Taking the nonce makes sure it is never used for two messages.
+            let nonce = self.nonce.take().ok_or(CryptoError::SigningNotStarted)?;
 
             let mut empty_data: Vec<u8> = vec![];
             let result = self
                 .gmac
-                .encrypt_inout_detached(
-                    self.nonce.get().unwrap().into(),
-                    &self.buffer,
-                    empty_data.as_mut_slice().into(),
-                )
-                .unwrap();
-            u128::from_le_bytes(result.into())
+                .encrypt_inout_detached((&nonce).into(), &buffer, empty_data.as_mut_slice().into())
+                .expect("AES-GCM only fails for AAD over 2^36 bytes, far above any SMB message");
+            Ok(u128::from_le_bytes(result.into()))
         }
 
         fn clone_box(&self) -> Box<dyn SigningAlgo> {
