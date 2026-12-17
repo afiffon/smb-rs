@@ -92,3 +92,20 @@ test_binrw! {
     00010000000000132400ff011f00010500000000000515000000173da72e95
     5653f915dff280ea030000"
 }
+
+/// MS-DTYP 2.4.4.1: AceSize includes the 4-byte ACE_HEADER, so a value below 4
+/// is malformed. It must fail to parse instead of underflowing the body size.
+#[test]
+fn ace_size_smaller_than_header_is_error() {
+    use binrw::io::Cursor;
+
+    // The first ACE of `dacl_only_sd`: header 00 13 2400, then its body.
+    let mut bytes = hex_to_u8_array! {"00132400ff011f00010500000000000515000000173da72e955653f915dff280e9030000"};
+    // Patch AceSize (offset 2, u16 LE) to 0.
+    bytes[2..4].copy_from_slice(&0u16.to_le_bytes());
+    let err = ACE::read_le(&mut Cursor::new(&bytes)).unwrap_err();
+    assert!(
+        err.to_string().contains("AceSize 0"),
+        "unexpected error: {err}"
+    );
+}
