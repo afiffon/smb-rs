@@ -213,6 +213,16 @@ mod impls {
 #[cfg(feature = "std-fs-impls")]
 pub use impls::*;
 
+/// The error for a source whose `read_at_channel` reports more bytes than the
+/// buffer it was given can hold.
+fn source_overread(bytes_read: usize, buf_len: usize) -> crate::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("Source reported reading {bytes_read} bytes into a {buf_len}-byte buffer"),
+    )
+    .into()
+}
+
 #[cfg(not(feature = "single_threaded"))]
 mod copy {
     use super::*;
@@ -440,7 +450,11 @@ mod copy {
             }
         }
 
-        handles.join_all().await;
+        // Check every task's result: a failed read or write must fail the copy.
+        // Returning early drops the `JoinSet`, which aborts the remaining tasks.
+        while let Some(result) = handles.join_next().await {
+            result??;
+        }
         Ok(())
     }
 
@@ -473,7 +487,9 @@ mod copy {
         }
 
         for handle in handles {
-            handle.join().unwrap()?;
+            handle
+                .join()
+                .map_err(|_| crate::Error::JoinError("copy thread panicked".to_string()))??;
         }
 
         Ok(())
@@ -515,6 +531,9 @@ mod copy {
             let bytes_read = from
                 .read_at_channel(&mut curr_chunk[..chunk_size], offset, channel_id)
                 .await?;
+            if bytes_read > chunk_size {
+                return Err(source_overread(bytes_read, chunk_size));
+            }
             if bytes_read == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -593,6 +612,9 @@ mod copy {
             };
             let bytes_read =
                 from.read_at_channel(&mut curr_chunk[..chunk_size], offset, channel)?;
+            if bytes_read > chunk_size {
+                return Err(source_overread(bytes_read, chunk_size));
+            }
             if bytes_read == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -616,3 +638,147 @@ mod copy {
 }
 
 pub use copy::*;
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: it brings in `maybe_async::test`, which clashes with `#[test]`.
+    use super::{GetLen, ReadAtChannel, SetLen, WriteAtChannel, block_copy};
+    use maybe_async::maybe_async;
+
+    /// Two full chunks, so every read asks for the whole chunk buffer.
+    const SOURCE_LEN: u64 = 2 * 2u64.pow(16);
+
+    /// A source of zeros. With `overread`, it reports reading twice the
+    /// buffer it was given, breaking the `ReadAtChannel` contract. With
+    /// `panic`, every read panics.
+    struct Source {
+        overread: bool,
+        panic: bool,
+    }
+
+    impl ReadAtChannel for Source {
+        #[maybe_async]
+        async fn read_at_channel(
+            &self,
+            buf: &mut [u8],
+            _offset: u64,
+            _channel: Option<u32>,
+        ) -> crate::Result<usize> {
+            assert!(!self.panic, "test source read panicked");
+            buf.fill(0);
+            Ok(if self.overread {
+                buf.len() * 2
+            } else {
+                buf.len()
+            })
+        }
+    }
+
+    impl GetLen for Source {
+        #[maybe_async]
+        async fn get_len(&self) -> crate::Result<u64> {
+            Ok(SOURCE_LEN)
+        }
+    }
+
+    /// A destination whose writes all fail when `fail` is set.
+    struct Sink {
+        fail: bool,
+    }
+
+    impl WriteAtChannel for Sink {
+        #[maybe_async]
+        async fn write_at_channel(
+            &self,
+            buf: &[u8],
+            _offset: u64,
+            _channel: Option<u32>,
+        ) -> crate::Result<usize> {
+            if self.fail {
+                Err(crate::Error::InvalidState("test sink write failed".into()))
+            } else {
+                Ok(buf.len())
+            }
+        }
+    }
+
+    impl SetLen for Sink {
+        #[maybe_async]
+        async fn set_len(&self, _len: u64) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[maybe_async]
+    async fn run_copy(from: Source, to: Sink) -> crate::Result<()> {
+        #[cfg(not(feature = "single_threaded"))]
+        return block_copy(from, to, 0).await;
+        #[cfg(feature = "single_threaded")]
+        return block_copy(from, to);
+    }
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_block_copy_write_error_fails_copy() {
+        let result = run_copy(
+            Source {
+                overread: false,
+                panic: false,
+            },
+            Sink { fail: true },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(crate::Error::InvalidState(ref m)) if m == "test sink write failed"),
+            "expected the sink's write error, got {result:?}"
+        );
+    }
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_block_copy_source_overread_is_error() {
+        let result = run_copy(
+            Source {
+                overread: true,
+                panic: false,
+            },
+            Sink { fail: false },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(crate::Error::IoError(ref e)) if e.kind() == std::io::ErrorKind::InvalidData),
+            "expected an InvalidData error, got {result:?}"
+        );
+    }
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_block_copy_succeeds() {
+        run_copy(
+            Source {
+                overread: false,
+                panic: false,
+            },
+            Sink { fail: false },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A panic in a copy task or thread is an error, not a panic in the
+    /// caller. `single_threaded` runs the copy on the caller's thread, so a
+    /// panic there is the caller's own.
+    #[cfg(not(feature = "single_threaded"))]
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_block_copy_worker_panic_is_error() {
+        let result = run_copy(
+            Source {
+                overread: false,
+                panic: true,
+            },
+            Sink { fail: false },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(crate::Error::JoinError(_))),
+            "expected a join error, got {result:?}"
+        );
+    }
+}
