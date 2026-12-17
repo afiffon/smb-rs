@@ -18,10 +18,15 @@ impl Decompressor {
         Decompressor { caps: caps.clone() }
     }
 
+    /// Decompresses a received message.
+    ///
+    /// The decompressed bytes must be a plain SMB2 message: a compressed
+    /// or encrypted message nested in a compressed one is rejected
+    /// with [`CompressionError::InvalidDecompressedMessage`].
     pub fn decompress(
         &self,
         original: &CompressedMessage,
-    ) -> Result<(Response, Vec<u8>), CompressionError> {
+    ) -> Result<(PlainResponse, Vec<u8>), CompressionError> {
         let method: Box<dyn CompressionMethod> = match original {
             CompressedMessage::Unchained(_) => Box::new(UnchainedCompression),
             CompressedMessage::Chained(_) => {
@@ -35,7 +40,7 @@ impl Decompressor {
         let bytes = method.decompress(original)?;
         let mut cursor = std::io::Cursor::new(&bytes);
         Ok((
-            Response::read(&mut cursor)
+            PlainResponse::read(&mut cursor)
                 .map_err(|_| CompressionError::InvalidDecompressedMessage)?,
             bytes,
         ))
@@ -336,7 +341,7 @@ pub enum CompressionError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     use super::*;
 
@@ -360,10 +365,10 @@ mod tests {
             .unwrap();
     }
 
-    #[cfg(feature = "compress_pattern_v1")]
-    #[test]
-    pub fn test_chained_decompression() {
-        let parsed_message = CompressedMessage::Chained(CompressedChainedMessage {
+    /// A captured chained compressed read response
+    /// (a plain header and read response, then a PatternV1 payload).
+    pub(crate) fn captured_chained_read_response() -> CompressedMessage {
+        CompressedMessage::Chained(CompressedChainedMessage {
             original_size: 1104,
             items: vec![
                 CompressedChainedItem {
@@ -386,7 +391,13 @@ mod tests {
                     payload_data: vec![0x64, 0x0, 0x0, 0x0, 0x0, 0x4, 0x0, 0x0],
                 },
             ],
-        });
+        })
+    }
+
+    #[cfg(feature = "compress_pattern_v1")]
+    #[test]
+    pub fn test_chained_decompression() {
+        let parsed_message = captured_chained_read_response();
 
         let decompressor = Decompressor::new(&CompressionCapabilities {
             flags: CompressionCapsFlags::new().with_chained(true),
@@ -406,11 +417,8 @@ mod tests {
             ]
         );
         assert_eq!(draw[80..], vec![0x64; 0x400]);
-        // This is a compressed read response, let's unwrap it.
-        let plain_unwrapped = match dmsg {
-            Response::Plain(p) => p,
-            _ => panic!("Expected plain message"),
-        };
+        // This is a compressed read response.
+        let plain_unwrapped = dmsg;
         // Validate header
         assert_eq!(
             plain_unwrapped.header,
