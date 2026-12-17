@@ -253,8 +253,20 @@ impl Resource {
             }),
         };
 
+        // An open this client can't use is closed on the server before failing.
+        let mut rejection = None;
         #[cfg(feature = "posix")]
         if create_args.posix_mode.is_some() && handle.posix_info.is_none() {
+            rejection = Some(Error::UnsupportedOperation(
+                "Server did not acknowledge the POSIX create context".into(),
+            ));
+        }
+        if share_type == ShareType::Print && !is_dir {
+            rejection = Some(Error::UnsupportedOperation(format!(
+                "Printer resources are not supported (opened '{name}' on a print share)"
+            )));
+        }
+        if let Some(rejection) = rejection {
             let upstream = upstream.clone();
             let cleanup = async move {
                 if let Err(error) = handle.close().await {
@@ -262,14 +274,12 @@ impl Resource {
                     // without resending an uncertain FileId.
                     if let Err(disconnect_error) = upstream.disconnect().await {
                         log::warn!(
-                            "Failed to disconnect tree after POSIX cleanup: {disconnect_error}"
+                            "Failed to disconnect tree after closing a rejected open: {disconnect_error}"
                         );
                     }
                     return Err(error);
                 }
-                Err(Error::UnsupportedOperation(
-                    "Server did not acknowledge the POSIX create context".into(),
-                ))
+                Err(rejection)
             };
             // Dropping create must not cancel cleanup of a successful server open.
             #[cfg(feature = "async")]
@@ -286,7 +296,9 @@ impl Resource {
             match share_type {
                 ShareType::Disk => Resource::File(File::new(handle, response.endof_file)),
                 ShareType::Pipe => Resource::Pipe(Pipe::new(handle)),
-                ShareType::Print => unimplemented!("Printer resources are not yet implemented"),
+                ShareType::Print => {
+                    unreachable!("non-directory print opens are closed and rejected above")
+                }
             }
         };
         Ok(resource)
@@ -314,6 +326,12 @@ impl Resource {
         self.as_dir().is_some()
     }
 
+    /// Returns the [`File`] in this resource.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the resource is not a file. Use [`TryInto<File>`] to get an
+    /// error instead.
     pub fn unwrap_file(self) -> File {
         match self {
             Resource::File(f) => f,
@@ -321,6 +339,12 @@ impl Resource {
         }
     }
 
+    /// Returns the [`Directory`] in this resource.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the resource is not a directory. Use [`TryInto<Directory>`]
+    /// to get an error instead.
     pub fn unwrap_dir(self) -> Directory {
         match self {
             Resource::Directory(d) => d,
@@ -487,7 +511,12 @@ impl ResourceHandle {
 
         match result {
             Ok(response) => {
-                let status = response.message.header.status.try_into().unwrap();
+                let status = response
+                    .message
+                    .header
+                    .status
+                    .try_into()
+                    .expect("send_recvo only returns the statuses listed above");
                 match status {
                     Status::Success => {
                         Ok(response.message.content.to_queryinfo()?.parse(info_type)?)
@@ -504,7 +533,9 @@ impl ResourceHandle {
                                 Status::InfoLengthMismatch => {
                                     crate::Result::Ok(ctx.as_u64()? as usize)
                                 }
-                                _ => unreachable!(),
+                                _ => unreachable!(
+                                    "matched BufferOverflow or InfoLengthMismatch above"
+                                ),
                             })
                             .transpose()?;
                         Err(Error::BufferTooSmall {
@@ -518,7 +549,7 @@ impl ResourceHandle {
                         required: None,
                         provided: buffer_length as usize,
                     }),
-                    _ => unreachable!(), // already filtered by send_recvo
+                    _ => unreachable!("send_recvo only returns the statuses listed above"),
                 }
             }
             Err(e) => Err(e),
