@@ -161,23 +161,48 @@ The `smb` crate builds in exactly one of three modes: `async`,
 
 - **`pub(crate)` unless it is public API.** Ask whether every new `pub` item
   really needs to be public (#197, #206).
-- **`getset` is for the public API.** Config structs keep their fields
-  `pub(crate)` and expose `getset` accessors to users. Code inside the crate
-  reads the fields directly (#199, #206).
-- **Getters on `Copy` fields use `get_copy`,** so they return `bool` or
-  `Option<u32>` rather than `&bool`. Keep `get` for other fields (#217).
+- **Public config structs use `getset`, not `pub` fields.** This covers
+  config and options structs such as `ClientConfig`, `ConnectionConfig` and
+  `ReceiveOptions`. Reason: callers can't build them with struct literals,
+  so adding a field doesn't break them (see [API stability](#api-stability))
+  (#199, #206, #217).
+  - Fields are `pub(crate)`. The struct derives `Getters`/`CopyGetters`,
+    `Setters` and `WithSetters`, plus `MutGetters` for nested configs such as
+    `connection_mut()`.
+  - Getters on `Copy` fields use `get_copy`, so they return `bool` or
+    `Option<u32>` rather than `&bool`. Other fields use `get`.
+  - Users start from `Default`, build with `with_*`, and change a value with
+    `set_*` or `*_mut()`.
+  - When a field has an effective-value accessor, such as
+    `ConnectionConfig::timeout()` or `default_transaction_size()`, skip the
+    generated getter for it. Don't change what that method returns.
+  - Code inside the crate reads the fields directly.
 - **Name a bool config field for the feature,** such as `compression` or
   `notifications`, with no `_enabled` suffix or `disable_` prefix, so the
   accessors read `with_compression(true)` (#217).
-- **Keep a renamed public accessor as a `#[deprecated]` method** that maps
-  to the new one, and name the replacement in the note. If the meaning is
-  inverted (`disable_notifications` became `notifications`), say so in the
-  note, so a caller doesn't rename the call without flipping the value
-  (#217).
-- **The public config API is checked by `crates/smb/tests/config_api.rs`.**
-  A new public config field adds its accessors and default there (#217).
 - **Prefix private helpers with `_`** as the surrounding code does, for
   example `_recv_upstream` (#199).
+
+## API stability
+
+- **Adding a config field must not break callers.** That is why config
+  fields are private and reached through accessors (#217).
+- **Renaming or removing a public accessor, or changing a default, is a
+  breaking change.** List it under breaking changes in the PR description
+  (#217).
+- **Keep a renamed accessor as a deprecated method.** Use
+  `#[deprecated(since = "...", note = "...")]`, map it to the new accessor,
+  and name the replacement in the note. If the meaning is inverted
+  (`disable_notifications` became `notifications`), say so in the note.
+  Reason: a caller who renames the call without flipping the value gets a
+  silent bug (#217).
+- **Update `crates/smb/tests/config_api.rs` with every new public config
+  field or accessor.** It calls each accessor with explicit types and checks
+  the defaults, so a removal, a type change or a new default fails it.
+  Additions don't (#217).
+- **CI runs `cargo-semver-checks`** on the published crates against their
+  last release. A reported break needs a version bump, or a reason in the
+  PR (#217).
 
 ## Features and configuration
 
