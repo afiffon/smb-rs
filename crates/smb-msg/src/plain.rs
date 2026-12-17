@@ -250,13 +250,17 @@ impl RequestContent {
     /// Otherwise, it returns 0.
     ///
     /// This method shall be used for calculating credits request & charge.
+    /// A sum of two sizes saturates at `u32::MAX` instead of overflowing.
     pub fn req_payload_size(&self) -> u32 {
         use RequestContent::*;
         match self {
             // 3.3.5.13
             Write(req) => req.length,
             // 3.3.5.15: InputCount + OutputCount
-            Ioctl(req) => req.buffer.get_size() + req.max_output_response,
+            Ioctl(req) => req
+                .buffer
+                .get_size()
+                .saturating_add(req.max_output_response),
             _ => 0,
         }
     }
@@ -264,6 +268,7 @@ impl RequestContent {
     /// it returns that expected size.
     ///
     /// This method shall be used for calculating credits request & charge.
+    /// A sum of two sizes saturates at `u32::MAX` instead of overflowing.
     pub fn expected_resp_size(&self) -> u32 {
         use RequestContent::*;
         match self {
@@ -272,7 +277,9 @@ impl RequestContent {
             // 3.3.5.18
             QueryDirectory(req) => req.output_buffer_length,
             // 3.3.5.15: MaxInputCount + MaxOutputCount
-            Ioctl(req) => req.max_input_response + req.max_output_response,
+            Ioctl(req) => req
+                .max_input_response
+                .saturating_add(req.max_output_response),
             _ => 0,
         }
     }

@@ -601,18 +601,31 @@ impl ConnectionMessageHandler {
     const CREDIT_CALC_RATIO: u32 = 65536;
     const CREDITS_PER_MSG_NO_LARGE_MTU: u32 = 1;
 
+    /// Returns the credit charge of a multi-credit request, when large MTU is negotiated
+    /// (MS-SMB2 3.2.4.1.5):
+    /// `CreditCharge = (max(SendPayloadSize, ExpectedResponsePayloadSize) - 1) / 65536 + 1`.
+    ///
+    /// A request with no payload in either direction is charged 1 credit, the
+    /// minimum any request costs. A charge that doesn't fit the 16-bit
+    /// `CreditCharge` header field is an error.
+    fn large_mtu_credit_charge(content: &smb_msg::RequestContent) -> crate::Result<u16> {
+        let payload_size = max(content.req_payload_size(), content.expected_resp_size());
+        let charge = payload_size.div_ceil(Self::CREDIT_CALC_RATIO).max(1);
+        charge.try_into().map_err(|_| {
+            Error::InvalidArgument(format!(
+                "Payload size {payload_size} needs a credit charge of {charge}, more than the maximum of {}",
+                u16::MAX
+            ))
+        })
+    }
+
     #[maybe_async]
     async fn process_sequence_outgoing(&self, msg: &mut OutgoingMessage) -> crate::Result<()> {
         if let Some(neg) = self.conn_info.get() {
             if neg.negotiation.caps.large_mtu() {
                 // Calculate the cost of the message (charge).
                 let cost = if Self::SET_CREDIT_CHARGE_CMDS.contains(&msg.message.header.command) {
-                    let send_payload_size = msg.message.content.req_payload_size();
-                    let expected_response_payload_size = msg.message.content.expected_resp_size();
-                    (1 + (max(send_payload_size, expected_response_payload_size) - 1)
-                        / Self::CREDIT_CALC_RATIO)
-                        .try_into()
-                        .unwrap()
+                    Self::large_mtu_credit_charge(&msg.message.content)?
                 } else {
                     1
                 };
@@ -625,7 +638,7 @@ impl ConnectionMessageHandler {
                 // Request additional credits if required: if balance < extra, add to request the diff:
                 let current_pool_size = self.credit_pool.load(Ordering::SeqCst);
                 if current_pool_size < self.credits_backlog {
-                    request += self.credits_backlog - current_pool_size;
+                    request = request.saturating_add(self.credits_backlog - current_pool_size);
                 }
 
                 msg.message.header.credit_charge = cost;
@@ -874,9 +887,12 @@ impl Drop for ConnectionMessageHandler {
 
 #[cfg(test)]
 mod tests {
+    use super::ConnectionMessageHandler;
     use super::{Connection, ConnectionConfig};
     use crate::Error;
     use smb_dtyp::Guid;
+    use smb_fscc::QueryDirectoryInfoClass;
+    use smb_msg::*;
     use std::{
         io::{Read, Write},
         net::{SocketAddr, TcpListener, TcpStream},
@@ -1013,5 +1029,65 @@ mod tests {
             "expected InvalidState, got {:?}",
             result.err()
         );
+    }
+
+    fn charge(content: RequestContent) -> crate::Result<u16> {
+        ConnectionMessageHandler::large_mtu_credit_charge(&content)
+    }
+
+    fn read_request(length: u32) -> RequestContent {
+        RequestContent::Read(ReadRequest {
+            flags: ReadFlags::new(),
+            length,
+            offset: 0,
+            file_id: FileId::FULL,
+            minimum_count: 0,
+        })
+    }
+
+    #[test]
+    fn credit_charge_zero_size_query_directory_is_one() {
+        let content = RequestContent::QueryDirectory(QueryDirectoryRequest {
+            file_information_class: QueryDirectoryInfoClass::DirectoryInformation,
+            flags: QueryDirectoryFlags::new(),
+            file_index: 0,
+            file_id: FileId::FULL,
+            output_buffer_length: 0,
+            file_name: "*".into(),
+        });
+        assert_eq!(charge(content).unwrap(), 1);
+    }
+
+    #[test]
+    fn credit_charge_rounds_up_per_64k() {
+        assert_eq!(charge(read_request(1)).unwrap(), 1);
+        assert_eq!(charge(read_request(65536)).unwrap(), 1);
+        assert_eq!(charge(read_request(65537)).unwrap(), 2);
+        assert_eq!(
+            charge(read_request(u16::MAX as u32 * 65536)).unwrap(),
+            u16::MAX
+        );
+    }
+
+    #[test]
+    fn credit_charge_too_large_read_is_error() {
+        let err = charge(read_request(u32::MAX)).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidArgument(msg) if msg.contains(&u32::MAX.to_string())),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn credit_charge_ioctl_size_sum_does_not_overflow() {
+        let content = RequestContent::Ioctl(IoctlRequest {
+            ctl_code: 0,
+            file_id: FileId::FULL,
+            max_input_response: 0,
+            max_output_response: u32::MAX,
+            flags: IoctlRequestFlags::new(),
+            buffer: IoctlReqData::Ioctl(vec![0u8; 1].into()),
+        });
+        assert!(matches!(charge(content), Err(Error::InvalidArgument(_))));
     }
 }
