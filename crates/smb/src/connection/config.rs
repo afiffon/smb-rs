@@ -18,6 +18,30 @@ pub enum EncryptionMode {
     Disabled,
 }
 
+/// Specifies the signing policy for sessions on the connection.
+/// Use this as part of the [ConnectionConfig].
+///
+/// The modes are ordered from least to most strict. The mode applies to ordinary
+/// session traffic: requests that MS-SMB2 always requires to be signed, such as a
+/// session binding request, are signed in every mode.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum SigningMode {
+    /// Never sign ordinary traffic, and fail before session setup if the server
+    /// requires signing.
+    Disabled,
+    /// Sign only when the server requires it. This is the MS-SMB2 client default
+    /// (`RequireMessageSigning` is FALSE). Guest and anonymous sessions are allowed, unsigned.
+    Enabled,
+    /// Sign every authenticated session, whether or not the server requires it.
+    /// Guest and anonymous sessions are allowed, unsigned.
+    RequiredUnlessGuest,
+    /// Sign every session, and reject guest and anonymous sessions.
+    /// The client also tells the server that it requires signing (`SIGNING_REQUIRED`).
+    #[default]
+    Required,
+}
+
 /// Controls POSIX extension negotiation. Individual opens still opt in through their arguments.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[cfg(feature = "posix")]
@@ -161,9 +185,10 @@ pub struct ConnectionConfig {
     #[getset(get_copy = "pub")]
     pub(crate) encryption_mode: EncryptionMode,
 
-    /// Sets whether signing may be skipped for guest or anonymous access.
+    /// Sets the signing policy for sessions on the connection.
+    /// See [SigningMode] for more information.
     #[getset(get_copy = "pub")]
-    pub(crate) allow_unsigned_guest_access: bool,
+    pub(crate) signing_mode: SigningMode,
 
     /// Whether to enable compression, if supported by the server and specified connection dialects.
     /// Disabled by default.
@@ -235,7 +260,7 @@ impl Default for ConnectionConfig {
             min_dialect: None,
             max_dialect: None,
             encryption_mode: EncryptionMode::default(),
-            allow_unsigned_guest_access: false,
+            signing_mode: SigningMode::default(),
             compression: false,
             #[cfg(feature = "posix")]
             posix_extension_mode: PosixExtensionMode::default(),
@@ -335,6 +360,48 @@ impl ConnectionConfig {
     pub fn with_disable_notifications(mut self, value: bool) -> Self {
         self.notifications = !value;
         self
+    }
+
+    /// Returns whether guest and anonymous sessions may be unsigned: true for every
+    /// [`SigningMode`] below [`SigningMode::Required`].
+    #[deprecated(
+        since = "0.14.0",
+        note = "use `signing_mode()`; `true` corresponds to `SigningMode::RequiredUnlessGuest` or weaker"
+    )]
+    pub fn allow_unsigned_guest_access(&self) -> bool {
+        self.signing_mode < SigningMode::Required
+    }
+
+    /// Sets [`SigningMode::RequiredUnlessGuest`] when `value` is true, and
+    /// [`SigningMode::Required`] otherwise.
+    #[deprecated(
+        since = "0.14.0",
+        note = "use `set_signing_mode()`: `true` is `SigningMode::RequiredUnlessGuest`, `false` is `SigningMode::Required`"
+    )]
+    pub fn set_allow_unsigned_guest_access(&mut self, value: bool) -> &mut Self {
+        self.signing_mode = Self::_signing_mode_for_unsigned_guest(value);
+        self
+    }
+
+    /// Sets [`SigningMode::RequiredUnlessGuest`] when `value` is true, and
+    /// [`SigningMode::Required`] otherwise.
+    #[deprecated(
+        since = "0.14.0",
+        note = "use `with_signing_mode()`: `true` is `SigningMode::RequiredUnlessGuest`, `false` is `SigningMode::Required`"
+    )]
+    pub fn with_allow_unsigned_guest_access(mut self, value: bool) -> Self {
+        self.signing_mode = Self::_signing_mode_for_unsigned_guest(value);
+        self
+    }
+
+    /// The [`SigningMode`] that matches the old `allow_unsigned_guest_access` value:
+    /// `true` signed every authenticated session and allowed unsigned guests.
+    fn _signing_mode_for_unsigned_guest(allow: bool) -> SigningMode {
+        if allow {
+            SigningMode::RequiredUnlessGuest
+        } else {
+            SigningMode::Required
+        }
     }
 
     /// Returns whether compression is enabled.

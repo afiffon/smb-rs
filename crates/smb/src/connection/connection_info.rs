@@ -32,6 +32,9 @@ pub struct NegotiatedProperties {
     /// and if not specified, this property is not set, but the connection may still be
     /// signed using the default algorithm, as specified in the spec.
     pub signing_algo: Option<SigningAlgorithmId>,
+    /// Whether the server set `SMB2_NEGOTIATE_SIGNING_REQUIRED` in its negotiation response
+    /// (`Connection.RequireSigning`, MS-SMB2 3.2.5.2).
+    pub server_requires_signing: bool,
     /// Encryption cipher used for the connection, and specified by the server
     /// using negotiation context. This is irrelevant for dialects below 3.1.1,
     /// and if not specified, this property is not set, but the connection may still be
@@ -69,4 +72,36 @@ pub struct ConnectionInfo {
     pub preauth_hash: PreauthHashState,
     /// The client GUID used for the connection.
     pub client_guid: Guid,
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A negotiated SMB 3.1.1 connection with `config` and nothing else of note.
+    pub(crate) fn conn_info_for_test(config: ConnectionConfig) -> ConnectionInfo {
+        ConnectionInfo {
+            server_name: "server".to_string(),
+            server_address: "127.0.0.1:445".parse().unwrap(),
+            negotiation: NegotiatedProperties {
+                server_guid: Guid::default(),
+                caps: GlobalCapabilities::new(),
+                max_transact_size: 0x10000,
+                max_read_size: 0x10000,
+                max_write_size: 0x10000,
+                auth_buffer: vec![],
+                signing_algo: None,
+                server_requires_signing: false,
+                encryption_cipher: None,
+                compression: None,
+                #[cfg(feature = "posix")]
+                posix_version: PosixVersion::Unsupported,
+                dialect_rev: Dialect::Smb0311,
+            },
+            dialect: DialectImpl::new(Dialect::Smb0311),
+            config,
+            preauth_hash: PreauthHashState::begin(),
+            client_guid: Guid::default(),
+        }
+    }
 }

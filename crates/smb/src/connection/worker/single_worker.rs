@@ -71,7 +71,11 @@ impl Worker for SingleWorker {
         let msg = transport.receive().map_err(Error::from);
         let msg = Self::drop_if_closed(&mut self_mut, msg)?;
         // Transform the message
-        let im = self.transformer.transform_incoming(msg)?;
+        let im = self
+            .transformer
+            .transform_incoming(msg)
+            .map_err(Error::disconnect_if_required);
+        let im = Self::drop_if_closed(&mut self_mut, im)?;
         // Make sure this is our message.
         // In async clients, this is no issue, but here, we can't deal with unordered/unexpected message IDs.
         if im.message.header.message_id != options.msg_id {

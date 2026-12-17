@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use maybe_async::*;
-use smb_msg::{FileId, FsctlRequest, IoctlRequest, IoctlRequestFlags};
+use smb_msg::{Dialect, FileId, FsctlRequest, IoctlRequest, IoctlRequestFlags};
 
 use crate::FileCreateArgs;
 use crate::connection::connection_info::ConnectionInfo;
@@ -43,15 +43,32 @@ pub struct Tree {
 #[maybe_async(AFIT)]
 impl Tree {
     #[maybe_async]
+    /// MS-SMB2 3.2.4.2.4: on SMB 3.1.1, a TREE_CONNECT request on a session that is not
+    /// guest, anonymous or encrypted MUST be signed.
+    fn _must_sign_connect(
+        conn_info: &ConnectionInfo,
+        authenticated_plaintext_session: bool,
+    ) -> bool {
+        authenticated_plaintext_session && conn_info.negotiation.dialect_rev == Dialect::Smb0311
+    }
+
+    /// Connects to a tree on a session.
+    ///
+    /// `authenticated_plaintext_session` is whether the session is neither guest, anonymous,
+    /// nor encrypted: on SMB 3.1.1 such a session signs the request whatever its signing
+    /// policy (MS-SMB2 3.2.4.2.4).
     pub(crate) async fn connect(
         name: &str,
         upstream: &Upstream,
         conn_info: &Arc<ConnectionInfo>,
+        authenticated_plaintext_session: bool,
     ) -> crate::Result<Tree> {
+        let mut request = OutgoingMessage::new(TreeConnectRequest::new(name).into());
+        if Self::_must_sign_connect(conn_info, authenticated_plaintext_session) {
+            request.message.header.flags.set_signed(true);
+        }
         // send and receive tree request & response.
-        let response = upstream
-            .send_recv(TreeConnectRequest::new(name).into())
-            .await?;
+        let response = upstream.sendo_recv(request).await?;
 
         let content = response.message.content.to_treeconnect()?;
 
@@ -396,5 +413,32 @@ impl Drop for TreeMessageHandler {
                 })
                 .ok();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tree;
+    use crate::connection::{ConnectionConfig, connection_info::tests::conn_info_for_test};
+    use smb_msg::Dialect;
+
+    /// MS-SMB2 3.2.4.2.4: only an authenticated, unencrypted session on 3.1.1 must sign.
+    #[test]
+    fn tree_connect_signed_on_311_authenticated_plaintext_sessions() {
+        let cases = [
+            (Dialect::Smb0311, true, true),
+            (Dialect::Smb0311, false, false),
+            (Dialect::Smb0302, true, false),
+            (Dialect::Smb021, true, false),
+        ];
+        for (dialect, authenticated_plaintext, expected) in cases {
+            let mut info = conn_info_for_test(ConnectionConfig::default());
+            info.negotiation.dialect_rev = dialect;
+            assert_eq!(
+                Tree::_must_sign_connect(&info, authenticated_plaintext),
+                expected,
+                "{dialect:?}, authenticated plaintext session: {authenticated_plaintext}"
+            );
+        }
     }
 }

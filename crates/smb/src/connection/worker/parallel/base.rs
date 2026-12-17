@@ -115,7 +115,7 @@ where
             },
             Err(e) => {
                 log::error!("Failed to transform message: {e:?}");
-                return Err(e);
+                return Err(e.disconnect_if_required());
             }
         };
 

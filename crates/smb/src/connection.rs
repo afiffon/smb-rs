@@ -303,6 +303,7 @@ impl Connection {
             max_write_size: smb2_negotiate_response.max_write_size,
             auth_buffer: smb2_negotiate_response.buffer.clone(),
             signing_algo: None,
+            server_requires_signing: smb2_negotiate_response.security_mode.signing_required(),
             encryption_cipher: None,
             compression: None,
             #[cfg(feature = "posix")]
@@ -457,7 +458,12 @@ impl Connection {
             capabilities
         };
 
-        let security_mode = NegotiateSecurityMode::new().with_signing_enabled(has_signing);
+        // MS-SMB2 3.2.4.2.2.2: SIGNING_REQUIRED reflects Client.RequireMessageSigning.
+        let security_mode = NegotiateSecurityMode::new()
+            .with_signing_enabled(has_signing)
+            .with_signing_required(
+                has_signing && self.config.signing_mode == SigningMode::Required,
+            );
 
         NegotiateRequest {
             security_mode,
@@ -711,17 +717,21 @@ impl ConnectionMessageHandler {
         let self_clone = self.clone();
         tokio::spawn(async move {
             loop {
+                // `else` in `select!` only runs once every branch is disabled, so each
+                // message is received in a branch of its own.
                 select! {
                     _ = stop_notification.cancelled() => {
                         log::info!("Notification handler cancelled.");
                         break;
                     }
-                    else => {
-                        while let Some(msg) = rx.recv().await {
-                            self_clone.notify(msg).await.unwrap_or_else(|e| {
-                                log::error!("Error handling notification: {e:?}");
-                            });
-                        }
+                    msg = rx.recv() => {
+                        let Some(msg) = msg else {
+                            log::debug!("Notification channel closed.");
+                            break;
+                        };
+                        self_clone.notify(msg).await.unwrap_or_else(|e| {
+                            log::error!("Error handling notification: {e:?}");
+                        });
                     }
                 }
             }
@@ -876,5 +886,144 @@ impl Drop for ConnectionMessageHandler {
         tokio::task::spawn(async move {
             worker.stop().await.ok();
         });
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::{Connection, ConnectionConfig, ConnectionMessageHandler, SigningMode};
+    use crate::{connection::worker::WorkerImpl, msg_handler::HandlerReference};
+    use smb_dtyp::Guid;
+    use smb_msg::{Dialect, SigningAlgorithmId};
+    use std::sync::Arc;
+
+    /// A connection handler that uses `worker`, with no sessions and no notification job.
+    pub(crate) fn handler_for_test(
+        worker: Arc<WorkerImpl>,
+    ) -> HandlerReference<ConnectionMessageHandler> {
+        let handler = ConnectionMessageHandler::new(Guid::default(), None);
+        assert!(handler.worker.set(worker).is_ok());
+        HandlerReference::new(handler)
+    }
+
+    /// MS-SMB2 3.2.4.2.2.2: the NEGOTIATE request sets SIGNING_ENABLED when the client can
+    /// sign, and SIGNING_REQUIRED only when signing is required (`SigningMode::Required`).
+    #[test]
+    fn negotiate_security_mode_per_signing_mode() {
+        use SigningMode::*;
+        let signing = vec![SigningAlgorithmId::HmacSha256];
+        #[rustfmt::skip]
+        let cases = [
+            // mode, signing algorithms, expected (enabled, required)
+            (Disabled, signing.clone(), (true, false)),
+            (Enabled, signing.clone(), (true, false)),
+            (RequiredUnlessGuest, signing.clone(), (true, false)),
+            (Required, signing.clone(), (true, true)),
+            (Required, vec![], (false, false)),
+        ];
+        for (mode, signing_algorithms, expected) in cases {
+            let config = ConnectionConfig {
+                signing_mode: mode,
+                ..Default::default()
+            };
+            let connection = Connection::build(
+                "server",
+                "127.0.0.1:445".parse().unwrap(),
+                Guid::default(),
+                config,
+            )
+            .unwrap();
+            let request = connection._make_smb2_neg_request(
+                vec![Dialect::Smb0302, Dialect::Smb0311],
+                signing_algorithms.clone(),
+                vec![],
+                vec![],
+            );
+            let actual = (
+                request.security_mode.signing_enabled(),
+                request.security_mode.signing_required(),
+            );
+            assert_eq!(actual, expected, "{mode:?}, {signing_algorithms:?}");
+        }
+    }
+
+    /// Notifications reach the session handler, and more of them than the notification
+    /// channel holds (10) don't stall the worker's receive loop: a response sent after them
+    /// still arrives. The `async` job used to never read the channel.
+    #[cfg(not(feature = "single_threaded"))]
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn notifications_are_delivered_and_dont_stall_receive() {
+        use crate::{
+            connection::{
+                transformer::tests::{conn_info, has_session, ready_session},
+                worker::{
+                    Worker,
+                    tests::{
+                        Step, echo_response, frame, serve, session_closed_notification,
+                        start_worker,
+                    },
+                },
+            },
+            msg_handler::{OutgoingMessage, ReceiveOptions},
+            session::ChannelMessageHandler,
+        };
+        use smb_msg::SessionFlags;
+        #[cfg(not(feature = "async"))]
+        use std::thread::sleep;
+        use std::time::{Duration, Instant};
+        #[cfg(feature = "async")]
+        use tokio::time::sleep;
+
+        const SESSION: u64 = 0x10;
+        const NOTIFICATIONS: usize = 12;
+        const LIMIT: Duration = Duration::from_secs(5);
+
+        // The server waits for the client's request, so the notification job is running
+        // before the notifications arrive.
+        let mut script = vec![Step::WaitForData];
+        script.extend(
+            (0..NOTIFICATIONS).map(|_| Step::Write(frame(session_closed_notification(SESSION)))),
+        );
+        script.push(Step::Write(echo_response(1)));
+        script.push(Step::Pause(Duration::from_secs(10)));
+        let worker = start_worker(serve(script)).await;
+
+        let info = conn_info(SigningMode::Required);
+        worker.negotaite_complete(&info).await;
+        let session = ready_session(SESSION, SessionFlags::new(), &info);
+        worker.session_started(&session).await.unwrap();
+        let handler = handler_for_test(worker.clone());
+        let channel = ChannelMessageHandler::make_for_setup(&session, &handler)
+            .await
+            .unwrap();
+        let channel = Arc::new(channel);
+        handler
+            .sessions
+            .lock()
+            .await
+            .unwrap()
+            .insert(SESSION, Arc::downgrade(&channel));
+        handler.handler.start_notify().await.unwrap();
+
+        let sent = worker
+            .send(OutgoingMessage::new(smb_msg::EchoRequest::default().into()))
+            .await;
+        assert!(sent.is_ok(), "{sent:?}");
+        let options = ReceiveOptions {
+            msg_id: 1,
+            timeout: Some(LIMIT),
+            ..Default::default()
+        };
+        let response = worker.receive_next(&options).await;
+        assert!(response.is_ok(), "{response:?}");
+
+        // SmbNotifySessionClosed ended the session in the worker.
+        let start = Instant::now();
+        while has_session(worker.transformer(), SESSION).await {
+            assert!(start.elapsed() < LIMIT, "session still registered");
+            sleep(Duration::from_millis(10)).await;
+        }
+        let stop = worker.stop().await;
+        assert!(stop.is_ok(), "{stop:?}");
     }
 }

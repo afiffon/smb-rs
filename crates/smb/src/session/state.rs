@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::dialects::DialectImpl;
+use crate::{SecurityViolation, connection::SigningMode};
 
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
@@ -208,13 +209,16 @@ enum SessionInfoState {
     /// The session is being set up, but not fully ready yet.
     SettingUp {
         algos: SessionAlgos,
-        allow_unsigned: bool,
+        /// Whether to sign the requests sent while setting up.
+        sign_requests: bool,
     },
     /// The session is ready for use, with the given algorithms and flags.
     Ready {
         algos: SessionAlgos,
         flags: SessionFlags,
         force_encryption: bool,
+        /// `Session.SigningRequired` (MS-SMB2 3.2.5.3.1).
+        signing_required: bool,
     },
     /// The session is invalid, and should not be used anymore.
     Invalid,
@@ -317,11 +321,10 @@ impl SessionInfo {
         let algos = SessionAlgosFactory::new_session(session_key, preauth_hash, info)?;
         log::trace!("Session algos set up: {algos:?}");
 
-        let info_allows_unsigned = info.config.allow_unsigned_guest_access;
-
+        // Only a client that rejects guest sessions knows that this session will have keys.
         self.state = Some(SessionInfoState::SettingUp {
             algos,
-            allow_unsigned: info_allows_unsigned,
+            sign_requests: info.config.signing_mode == SigningMode::Required,
         });
 
         Ok(())
@@ -363,17 +366,18 @@ impl SessionInfo {
             false
         };
 
-        if !conn_info.config.allow_unsigned_guest_access && flags.is_guest_or_null_session() {
-            return Err(crate::Error::InvalidMessage(
-                "Signing may be disabled to allow guest or anonymous logins.".to_string(),
-            ));
-        }
+        let signing_required = session_signing_required(
+            conn_info.config.signing_mode,
+            conn_info.negotiation.server_requires_signing,
+            flags,
+        )?;
 
         self.state = match self.state.take() {
             Some(SessionInfoState::SettingUp { algos, .. }) => Some(SessionInfoState::Ready {
                 algos,
                 flags,
                 force_encryption,
+                signing_required,
             }),
             _ => unreachable!(),
         };
@@ -425,14 +429,41 @@ impl SessionInfo {
         }
     }
 
-    /// Returns whether the session is a guest or anonymous session.
+    /// Returns whether outgoing requests are signed: for a ready session,
+    /// `Session.SigningRequired`; while setting up, whether the setup requests are signed.
     /// If the session is not setting up or ready, it will return an error.
-    pub fn allow_unsigned(&self) -> crate::Result<bool> {
+    pub fn should_sign(&self) -> crate::Result<bool> {
         match &self.state {
-            Some(SessionInfoState::Ready { flags, .. }) => Ok(flags.is_guest_or_null_session()),
-            Some(SessionInfoState::SettingUp { allow_unsigned, .. }) => Ok(*allow_unsigned),
+            Some(SessionInfoState::Ready {
+                signing_required, ..
+            }) => Ok(*signing_required),
+            Some(SessionInfoState::SettingUp { sign_requests, .. }) => Ok(*sign_requests),
             _ => Err(crate::Error::InvalidState(
                 "Session is not setting up or ready!".to_string(),
+            )),
+        }
+    }
+
+    /// Returns `Session.SigningRequired`: whether every response on the session must be
+    /// signed or encrypted. If the session is not ready, it will return an error.
+    pub fn signing_required(&self) -> crate::Result<bool> {
+        match &self.state {
+            Some(SessionInfoState::Ready {
+                signing_required, ..
+            }) => Ok(*signing_required),
+            _ => Err(crate::Error::InvalidState(
+                "Session is not ready!".to_string(),
+            )),
+        }
+    }
+
+    /// Returns whether the session is a guest or anonymous session.
+    /// If the session is not ready, it will return an error.
+    pub fn is_guest_or_null(&self) -> crate::Result<bool> {
+        match &self.state {
+            Some(SessionInfoState::Ready { flags, .. }) => Ok(flags.is_guest_or_null_session()),
+            _ => Err(crate::Error::InvalidState(
+                "Session is not ready!".to_string(),
             )),
         }
     }
@@ -454,6 +485,36 @@ impl SessionInfo {
             )),
         }
     }
+}
+
+/// Computes `Session.SigningRequired` for a session that the server set up with `flags`,
+/// or fails if the session breaks the configured [`SigningMode`].
+///
+/// MS-SMB2 3.2.5.3.1: guest and anonymous sessions are never signed, nor are sessions
+/// the server encrypts (`SMB2_SESSION_FLAG_ENCRYPT_DATA`). Otherwise the session is signed
+/// if the server requires it (`Connection.RequireSigning`) or the client does
+/// (`RequireMessageSigning`).
+pub(crate) fn session_signing_required(
+    mode: SigningMode,
+    server_requires_signing: bool,
+    flags: SessionFlags,
+) -> crate::Result<bool> {
+    if flags.is_guest_or_null_session() {
+        return match mode {
+            SigningMode::Required => Err(SecurityViolation::GuestSessionRejected.into()),
+            _ => Ok(false),
+        };
+    }
+    if flags.encrypt_data() {
+        return Ok(false);
+    }
+    if mode == SigningMode::Disabled {
+        if server_requires_signing {
+            return Err(SecurityViolation::ServerRequiresSigning.into());
+        }
+        return Ok(false);
+    }
+    Ok(server_requires_signing || mode >= SigningMode::RequiredUnlessGuest)
 }
 
 /// A helper struct for deriving SMB2 keys from a session key and preauth hash.
@@ -478,6 +539,54 @@ impl<'a> KeyDeriver<'a> {
 #[cfg(test)]
 mod tests {
     use super::KeyDeriver;
+    use super::session_signing_required;
+    use crate::{Error, SecurityViolation, connection::SigningMode};
+    use smb_msg::SessionFlags;
+
+    /// MS-SMB2 3.2.5.3.1, per mode: (session flags, server requires signing) -> SigningRequired.
+    #[test]
+    fn session_signing_required_table() {
+        use SigningMode::*;
+        let named = SessionFlags::new();
+        let guest = SessionFlags::new().with_is_guest(true);
+        let null = SessionFlags::new().with_is_null_session(true);
+        let encrypted = SessionFlags::new().with_encrypt_data(true);
+        let rejected_guest = Err(SecurityViolation::GuestSessionRejected);
+        let server_requires = Err(SecurityViolation::ServerRequiresSigning);
+        #[rustfmt::skip]
+        let cases = [
+            // mode, flags, server requires signing, expected
+            (Disabled, named, false, Ok(false)),
+            (Disabled, named, true, server_requires),
+            (Disabled, guest, true, Ok(false)),
+            (Disabled, encrypted, true, Ok(false)),
+            (Enabled, named, false, Ok(false)),
+            (Enabled, named, true, Ok(true)),
+            (Enabled, guest, true, Ok(false)),
+            (Enabled, null, false, Ok(false)),
+            (Enabled, encrypted, true, Ok(false)),
+            (RequiredUnlessGuest, named, false, Ok(true)),
+            (RequiredUnlessGuest, guest, false, Ok(false)),
+            (RequiredUnlessGuest, null, true, Ok(false)),
+            (RequiredUnlessGuest, encrypted, false, Ok(false)),
+            (Required, named, false, Ok(true)),
+            (Required, named, true, Ok(true)),
+            (Required, guest, false, rejected_guest),
+            (Required, null, false, rejected_guest),
+            (Required, encrypted, false, Ok(false)),
+        ];
+        for (mode, flags, server_requires_signing, expected) in cases {
+            let actual = match session_signing_required(mode, server_requires_signing, flags) {
+                Ok(required) => Ok(required),
+                Err(Error::SecurityViolation(violation)) => Err(violation),
+                Err(e) => panic!("unexpected error {e} for {mode:?}, {flags:?}"),
+            };
+            assert_eq!(
+                actual, expected,
+                "{mode:?}, {flags:?}, server requires signing: {server_requires_signing}"
+            );
+        }
+    }
 
     static SESSION_KEY: [u8; 16] = [
         0xDA, 0x90, 0xB1, 0xDF, 0x80, 0x5C, 0x34, 0x9F, 0x88, 0x86, 0xBA, 0x02, 0x9E, 0xA4, 0x5C,

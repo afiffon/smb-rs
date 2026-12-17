@@ -30,26 +30,72 @@ pub(crate) mod tests {
 
     pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 
-    /// A plain, unsigned SMB2 ECHO response with the given message id, framed with its
-    /// 4-byte transport header.
-    pub(crate) fn echo_response(message_id: u64) -> Vec<u8> {
+    /// A plain, unsigned SMB2 response (SERVER_TO_REDIR) with the given header fields and body,
+    /// without its transport header.
+    pub(crate) fn plain_response(
+        command: u16,
+        message_id: u64,
+        session_id: u64,
+        body: &[u8],
+    ) -> Vec<u8> {
         let mut smb = Vec::new();
         smb.extend_from_slice(b"\xfeSMB");
         smb.extend_from_slice(&64u16.to_le_bytes()); // StructureSize
         smb.extend_from_slice(&0u16.to_le_bytes()); // CreditCharge
         smb.extend_from_slice(&0u32.to_le_bytes()); // Status: success
-        smb.extend_from_slice(&0x000du16.to_le_bytes()); // Command: ECHO
+        smb.extend_from_slice(&command.to_le_bytes());
         smb.extend_from_slice(&1u16.to_le_bytes()); // CreditResponse
         smb.extend_from_slice(&1u32.to_le_bytes()); // Flags: SERVER_TO_REDIR
         smb.extend_from_slice(&0u32.to_le_bytes()); // NextCommand
         smb.extend_from_slice(&message_id.to_le_bytes());
-        smb.extend_from_slice(&[0; 4 + 4 + 8 + 16]); // Reserved, TreeId, SessionId, Signature
-        smb.extend_from_slice(&4u16.to_le_bytes()); // ECHO StructureSize
-        smb.extend_from_slice(&0u16.to_le_bytes()); // Reserved
+        smb.extend_from_slice(&[0; 4 + 4]); // Reserved, TreeId
+        smb.extend_from_slice(&session_id.to_le_bytes());
+        smb.extend_from_slice(&[0; 16]); // Signature
+        smb.extend_from_slice(body);
+        smb
+    }
 
+    /// Prefixes an SMB2 message with its 4-byte transport header.
+    pub(crate) fn frame(smb: Vec<u8>) -> Vec<u8> {
         let mut framed = (smb.len() as u32).to_be_bytes().to_vec();
         framed.extend_from_slice(&smb);
         framed
+    }
+
+    /// A plain SMB2 ECHO response body (MS-SMB2 2.2.29): StructureSize 4, Reserved.
+    const ECHO_BODY: [u8; 4] = [4, 0, 0, 0];
+
+    /// A plain, unsigned SMB2 ECHO response with the given message id, framed with its
+    /// 4-byte transport header.
+    pub(crate) fn echo_response(message_id: u64) -> Vec<u8> {
+        frame(plain_response(0x000d, message_id, 0, &ECHO_BODY))
+    }
+
+    /// A plain, unsigned SERVER_TO_CLIENT_NOTIFICATION of type SmbNotifySessionClosed
+    /// (MS-SMB2 2.2.44) for `session_id`, with MessageId 0xFFFFFFFFFFFFFFFF, unframed.
+    pub(crate) fn session_closed_notification(session_id: u64) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&12u16.to_le_bytes()); // StructureSize
+        body.extend_from_slice(&0u16.to_le_bytes()); // Reserved
+        body.extend_from_slice(&0u32.to_le_bytes()); // NotificationType: SmbNotifySessionClosed
+        body.extend_from_slice(&0u32.to_le_bytes()); // SMB2_NOTIFY_SESSION_CLOSED.Reserved
+        plain_response(0x0013, u64::MAX, session_id, &body)
+    }
+
+    /// A framed SMB2 TRANSFORM_HEADER message (MS-SMB2 2.2.41) for `session_id`, whose
+    /// signature and payload are garbage: no keys can decrypt it.
+    pub(crate) fn transform_message(session_id: u64) -> Vec<u8> {
+        let payload = [0xaa; 68];
+        let mut smb = Vec::new();
+        smb.extend_from_slice(b"\xfdSMB"); // ProtocolId 0x424D53FD
+        smb.extend_from_slice(&[0x55; 16]); // Signature
+        smb.extend_from_slice(&[0x33; 16]); // Nonce
+        smb.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // OriginalMessageSize
+        smb.extend_from_slice(&0u16.to_le_bytes()); // Reserved
+        smb.extend_from_slice(&1u16.to_le_bytes()); // Flags: Encrypted
+        smb.extend_from_slice(&session_id.to_le_bytes());
+        smb.extend_from_slice(&payload);
+        frame(smb)
     }
 
     /// One step of a loopback server's script. See [`serve`].
@@ -177,5 +223,47 @@ pub(crate) mod tests {
         // A second stop reports an error instead of panicking.
         let second_stop = worker.stop().await;
         assert!(second_stop.is_err(), "{second_stop:?}");
+    }
+
+    /// MS-SMB2 3.2.5.1.1.1: an encrypted message for a session the connection doesn't have
+    /// makes the client disconnect. The server keeps the connection open, so only the
+    /// worker can end it: the waiting request fails at once with `ConnectionStopped`, and
+    /// so does the next one.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn encrypted_message_for_unknown_session_disconnects() {
+        let addr = serve(vec![
+            Step::Write(transform_message(0x1234)),
+            Step::Pause(Duration::from_secs(10)),
+        ]);
+        let worker = start_worker(addr).await;
+
+        let start = Instant::now();
+        let result = worker.receive_next(&receive_options(1)).await;
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(
+            matches!(result, Err(Error::ConnectionStopped)),
+            "{result:?}"
+        );
+
+        let start = Instant::now();
+        let result = worker.receive_next(&receive_options(2)).await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(
+            matches!(result, Err(Error::ConnectionStopped)),
+            "{result:?}"
+        );
+        let result = worker
+            .send(OutgoingMessage::new(smb_msg::EchoRequest::default().into()))
+            .await;
+        assert!(
+            matches!(result, Err(Error::ConnectionStopped)),
+            "{result:?}"
+        );
+        // As in `closed_connection_fails_fast_and_stops_cleanly`.
+        let stop = worker.stop().await;
+        assert!(
+            matches!(stop, Ok(()) | Err(Error::ConnectionStopped)),
+            "{stop:?}"
+        );
     }
 }

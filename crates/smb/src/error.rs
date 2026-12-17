@@ -11,6 +11,51 @@ pub enum TimedOutTask {
     ReceiveNextMessage,
 }
 
+/// A message or session that breaks the SMB signing or encryption rules,
+/// either the protocol's or the ones the client was configured with.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SecurityViolation {
+    /// The server requires signing, but [`SigningMode::Disabled`][crate::connection::SigningMode::Disabled]
+    /// is configured.
+    #[error("the server requires signing, but signing is disabled")]
+    ServerRequiresSigning,
+    /// The server set up a guest or anonymous session, which cannot be signed, but
+    /// [`SigningMode::Required`][crate::connection::SigningMode::Required] is configured.
+    #[error("guest or anonymous session cannot satisfy the required signing")]
+    GuestSessionRejected,
+    /// A guest or anonymous session cannot be bound to another channel (MS-SMB2 3.3.5.5).
+    #[error("guest or anonymous session cannot be bound to another channel")]
+    GuestChannelBinding,
+    /// A message that must be signed or encrypted was neither.
+    #[error("{command} message is neither signed nor encrypted, but must be")]
+    UnsignedMessage { command: Command },
+    /// An encrypted message names a session this connection doesn't have (MS-SMB2 3.2.5.1.1.1).
+    #[error("encrypted message for unknown session {session_id:#x}")]
+    UnknownEncryptedSession { session_id: u64 },
+    /// An encrypted message failed to decrypt or authenticate (MS-SMB2 3.2.5.1.1.1).
+    #[error("encrypted message for session {session_id:#x} failed to decrypt")]
+    DecryptionFailed { session_id: u64 },
+    /// A decrypted message's session differs from its transform header's (MS-SMB2 3.2.5.1.1.1).
+    #[error(
+        "decrypted message session {inner:#x} differs from its transform header session {outer:#x}"
+    )]
+    EncryptedSessionIdMismatch { outer: u64, inner: u64 },
+}
+
+impl SecurityViolation {
+    /// Whether MS-SMB2 requires the client to disconnect on this violation (3.2.5.1.1.1).
+    /// Other violations fail only the message or operation they concern.
+    pub(crate) fn requires_disconnect(&self) -> bool {
+        matches!(
+            self,
+            Self::UnknownEncryptedSession { .. }
+                | Self::DecryptionFailed { .. }
+                | Self::EncryptedSessionIdMismatch { .. }
+        )
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("Unexpected Message, {0}")]
@@ -50,6 +95,8 @@ pub enum Error {
 
     #[error("Signature verification failed!")]
     SignatureVerificationFailed,
+    #[error("Security violation: {0}")]
+    SecurityViolation(#[from] SecurityViolation),
     #[error("Unexpected message status: {}.", Status::try_display_as_status(*.0))]
     UnexpectedMessageStatus(u32),
     // TODO: This vs UnexpectedMessageStatus?!
@@ -162,6 +209,21 @@ impl From<smb_rpc::SmbRpcError> for Error {
     }
 }
 
+impl Error {
+    /// Turns an error that requires the client to disconnect (see
+    /// [`SecurityViolation::requires_disconnect`]) into [`Error::ConnectionStopped`], so every
+    /// worker ends the connection the same way it does when the server closes it.
+    pub(crate) fn disconnect_if_required(self) -> Self {
+        match self {
+            Error::SecurityViolation(violation) if violation.requires_disconnect() => {
+                log::error!("Disconnecting: {violation}");
+                Error::ConnectionStopped
+            }
+            error => error,
+        }
+    }
+}
+
 impl<T> From<PoisonError<T>> for Error {
     fn from(_: PoisonError<T>) -> Self {
         Error::LockError
@@ -195,6 +257,7 @@ impl From<Error> for std::io::Error {
             | Error::SmbMessageError(_)
             | Error::UnexpectedMessageCommand(_)
             | Error::SignatureVerificationFailed
+            | Error::SecurityViolation(_)
             | Error::TransportError(
                 TransportError::InvalidMessage | TransportError::ParseError(_),
             ) => ErrorKind::InvalidData,

@@ -8,7 +8,7 @@ use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::{PreauthHashState, PreauthHashValue};
 use crate::connection::worker::Worker;
 use crate::{
-    Error,
+    Error, SecurityViolation,
     connection::ConnectionMessageHandler,
     crypto::KeyToDerive,
     msg_handler::{
@@ -113,10 +113,9 @@ impl Session {
                     "Cannot bind session that is not ready.".to_string(),
                 ));
             }
-            if session.allow_unsigned()? {
-                return Err(Error::InvalidState(
-                    "Cannot bind session that allows unsigned messages.".to_string(),
-                ));
+            // MS-SMB2 3.3.5.5: the server rejects binding a guest or anonymous session.
+            if session.is_guest_or_null()? {
+                return Err(SecurityViolation::GuestChannelBinding.into());
             }
         }
 
@@ -160,7 +159,7 @@ impl Session {
             let session = setup_result.read().await?;
             let session = session.session.read().await?;
             log::debug!("Session setup complete.");
-            if session.allow_unsigned()? {
+            if session.is_guest_or_null()? {
                 log::debug!("Session is guest/anonymous.");
             }
         };
@@ -180,7 +179,18 @@ impl Session {
     /// * `name` - The name of the tree to connect to.
     pub async fn tree_connect(&self, name: &UncPath) -> crate::Result<Tree> {
         let name = name.clone().with_no_path().to_string();
-        let tree = Tree::connect(&name, &self.session_handler, &self.conn_info).await?;
+        let authenticated_plaintext_session = {
+            let state = self.handler.session_state().read().await?;
+            let session = state.session.read().await?;
+            !session.is_guest_or_null()? && !session.should_encrypt()?
+        };
+        let tree = Tree::connect(
+            &name,
+            &self.session_handler,
+            &self.conn_info,
+            authenticated_plaintext_session,
+        )
+        .await?;
         Ok(tree)
     }
 

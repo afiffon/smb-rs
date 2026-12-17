@@ -1,6 +1,6 @@
 use crate::session::{SessionAndChannel, SessionInfo};
 use crate::sync_helpers::*;
-use crate::{compression::*, msg_handler::*};
+use crate::{SecurityViolation, compression::*, msg_handler::*};
 use binrw::prelude::*;
 use maybe_async::*;
 use smb_msg::*;
@@ -266,9 +266,15 @@ impl Transformer {
 
         let mut form = MessageForm::default();
 
-        // 3. Decrpt
+        // 3. Decrypt. MS-SMB2 3.2.5.1.1.1 requires a disconnect when any step fails,
+        // which the `SecurityViolation`s returned here tell the worker to do.
+        let mut transform_session_id = None;
         let (message, raw) = if let Response::Encrypted(encrypted_message) = message {
             let session_id = encrypted_message.header.session_id;
+            transform_session_id = Some(session_id);
+            if !self.sessions.read().await?.contains_key(&session_id) {
+                return Err(SecurityViolation::UnknownEncryptedSession { session_id }.into());
+            }
 
             let mut decryptor = self
                 ._with_session(session_id, |session| {
@@ -285,7 +291,10 @@ impl Transformer {
                 })
                 .await?;
             form.encrypted = true;
-            decryptor.decrypt_message(encrypted_message)?
+            decryptor.decrypt_message(encrypted_message).map_err(|e| {
+                log::error!("Failed to decrypt a message for session {session_id:#x}: {e}");
+                SecurityViolation::DecryptionFailed { session_id }
+            })?
         } else {
             (message, data)
         };
@@ -315,6 +324,19 @@ impl Transformer {
             Response::Plain(message) => message,
             _ => panic!("Unexpected message type"),
         };
+
+        // MS-SMB2 3.2.5.1.1.1: after decrypting (and decompressing), the message must belong
+        // to the session whose keys decrypted it. Responses are not parsed as compounds,
+        // so this is the single-message rule.
+        if let Some(outer) = transform_session_id
+            && message.header.session_id != outer
+        {
+            return Err(SecurityViolation::EncryptedSessionIdMismatch {
+                outer,
+                inner: message.header.session_id,
+            }
+            .into());
+        }
 
         let iovec = IoVec::from(raw);
         // If fails, return TranformFailed, with message id.
@@ -469,4 +491,151 @@ pub enum TransformPhase {
     CompressDecompress,
     /// Encryption and decryption.
     EncryptDecrypt,
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    //! Incoming checks of [`Transformer`], and fixtures for tests that need a ready session.
+    use super::Transformer;
+    use crate::{
+        Error, SecurityViolation,
+        connection::{
+            ConnectionConfig, SigningMode,
+            connection_info::{ConnectionInfo, tests::conn_info_for_test},
+            preauth_hash::PreauthHashState,
+            worker::tests::plain_response,
+        },
+        crypto::{KeyToDerive, kbkdf_hmacsha256, make_encrypting_algo},
+        dialects::DialectImpl,
+        session::{MessageEncryptor, SessionAndChannel, SessionInfo},
+        sync_helpers::RwLock,
+    };
+    use binrw::prelude::*;
+    use smb_msg::{Dialect, EncryptionCipher, SessionFlags};
+    use smb_transport::IoVec;
+    use std::{io::Cursor, sync::Arc};
+
+    /// The session key of every session built by [`ready_session`].
+    const SESSION_KEY: KeyToDerive = [0x11; 16];
+
+    /// A negotiated SMB 3.0.2 connection, whose server doesn't require signing, with the
+    /// given signing mode. SMB 3.0.2 encrypts with AES-128-CCM and needs no preauth hash.
+    pub(crate) fn conn_info(signing_mode: SigningMode) -> ConnectionInfo {
+        let mut info = conn_info_for_test(ConnectionConfig {
+            signing_mode,
+            ..Default::default()
+        });
+        info.negotiation.dialect_rev = Dialect::Smb0302;
+        info.dialect = DialectImpl::new(Dialect::Smb0302);
+        info.preauth_hash = PreauthHashState::unsupported();
+        info
+    }
+
+    /// A session that completed setup with `flags`, keyed with [`SESSION_KEY`].
+    pub(crate) fn ready_session(
+        session_id: u64,
+        flags: SessionFlags,
+        info: &ConnectionInfo,
+    ) -> Arc<RwLock<SessionAndChannel>> {
+        let mut session = SessionInfo::new(session_id);
+        session.setup(&SESSION_KEY, &None, info).unwrap();
+        session.ready(flags, info).unwrap();
+        Arc::new(RwLock::new(SessionAndChannel::new(
+            session_id,
+            Arc::new(RwLock::new(session)),
+        )))
+    }
+
+    /// Encrypts the SMB2 message `plain` as the server of a [`ready_session`] would, with a
+    /// transform header for `session_id`. Returns the message without its transport header.
+    pub(crate) fn server_encrypt(
+        info: &ConnectionInfo,
+        session_id: u64,
+        plain: Vec<u8>,
+    ) -> Vec<u8> {
+        // MS-SMB2 3.2.5.3.1: Session.DecryptionKey for SMB 3.0.x.
+        let key = kbkdf_hmacsha256(
+            &SESSION_KEY,
+            info.dialect.s2c_encrypt_key_derive_label(),
+            b"ServerOut\x00",
+        )
+        .unwrap();
+        let algo = make_encrypting_algo(EncryptionCipher::Aes128Ccm, &key).unwrap();
+        let mut payload = IoVec::from(plain);
+        let header = MessageEncryptor::new(algo)
+            .encrypt_message(&mut payload, session_id)
+            .unwrap();
+        let mut message = Vec::new();
+        header.write(&mut Cursor::new(&mut message)).unwrap();
+        message.extend_from_slice(payload.consolidate());
+        message
+    }
+
+    /// A transformer of a negotiated connection with these sessions.
+    #[maybe_async::maybe_async]
+    pub(crate) async fn transformer_with(
+        info: &ConnectionInfo,
+        sessions: &[&Arc<RwLock<SessionAndChannel>>],
+    ) -> Transformer {
+        let transformer = Transformer::default();
+        transformer.negotiated(info).await.unwrap();
+        for session in sessions {
+            transformer.session_started(session).await.unwrap();
+        }
+        transformer
+    }
+
+    /// Whether `session_id` is still registered with the transformer.
+    #[maybe_async::maybe_async]
+    pub(crate) async fn has_session(transformer: &Transformer, session_id: u64) -> bool {
+        transformer
+            .sessions
+            .read()
+            .await
+            .unwrap()
+            .contains_key(&session_id)
+    }
+
+    /// MS-SMB2 3.2.5.1.1.1: an encrypted message must name a session of this connection,
+    /// decrypt with its keys, and carry the same session ID inside.
+    #[cfg(feature = "encrypt_aes128ccm")]
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn encrypted_message_session_checks() {
+        const SESSION: u64 = 0x10;
+        const OTHER: u64 = 0x20;
+        let info = conn_info(SigningMode::Enabled);
+        let session = ready_session(SESSION, SessionFlags::new().with_encrypt_data(true), &info);
+        let transformer = transformer_with(&info, &[&session]).await;
+        let echo = |session_id| plain_response(0x000d, 7, session_id, &[4, 0, 0, 0]);
+        let tampered = {
+            let mut message = server_encrypt(&info, SESSION, echo(SESSION));
+            *message.last_mut().unwrap() ^= 1;
+            message
+        };
+
+        #[rustfmt::skip]
+        let cases: [(&str, Vec<u8>, Result<(), SecurityViolation>); 4] = [
+            ("matching session IDs", server_encrypt(&info, SESSION, echo(SESSION)), Ok(())),
+            ("unknown session", server_encrypt(&info, OTHER, echo(OTHER)),
+                Err(SecurityViolation::UnknownEncryptedSession { session_id: OTHER })),
+            ("inner session ID differs", server_encrypt(&info, SESSION, echo(OTHER)),
+                Err(SecurityViolation::EncryptedSessionIdMismatch { outer: SESSION, inner: OTHER })),
+            ("fails to decrypt", tampered,
+                Err(SecurityViolation::DecryptionFailed { session_id: SESSION })),
+        ];
+        for (name, message, expected) in cases {
+            let result = transformer.transform_incoming(message).await;
+            match (result, expected) {
+                (Ok(incoming), Ok(())) => {
+                    assert!(incoming.form.encrypted, "{name}");
+                    assert_eq!(incoming.message.header.session_id, SESSION, "{name}");
+                }
+                (Err(Error::SecurityViolation(actual)), Err(expected)) => {
+                    assert_eq!(actual, expected, "{name}");
+                    assert!(actual.requires_disconnect(), "{name}");
+                }
+                (result, expected) => panic!("{name}: got {result:?}, expected {expected:?}"),
+            }
+        }
+    }
 }

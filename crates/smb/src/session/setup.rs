@@ -1,3 +1,4 @@
+use crate::connection::SigningMode;
 use crate::session::authenticator::Authenticator;
 
 use super::*;
@@ -46,6 +47,12 @@ where
         new_channel_id: u32,
         primary_session: Option<&Arc<RwLock<SessionAndChannel>>>,
     ) -> crate::Result<Self> {
+        // Fail before sending any credentials to a server that this client won't sign for.
+        if conn_info.negotiation.server_requires_signing
+            && conn_info.config.signing_mode == SigningMode::Disabled
+        {
+            return Err(SecurityViolation::ServerRequiresSigning.into());
+        }
         let authenticator = Authenticator::build(identity, conn_info)?;
 
         let mut setup = Self {
@@ -385,11 +392,16 @@ pub(crate) trait SessionSetupProperties {
     where
         T: SessionSetupProperties;
 
-    fn _make_default_request(buffer: Vec<u8>, dfs: bool) -> OutgoingMessage {
+    fn _make_default_request(buffer: Vec<u8>, conn_info: &ConnectionInfo) -> OutgoingMessage {
+        let dfs = conn_info.negotiation.caps.dfs();
+        // MS-SMB2 3.2.4.2.3: SIGNING_REQUIRED reflects Client.RequireMessageSigning.
+        let security_mode = SessionSecurityMode::new()
+            .with_signing_enabled(true)
+            .with_signing_required(conn_info.config.signing_mode == SigningMode::Required);
         OutgoingMessage::new(
             SessionSetupRequest::new(
                 buffer,
-                SessionSecurityMode::new().with_signing_enabled(true),
+                security_mode,
                 SetupRequestFlags::new(),
                 NegotiateCapabilities::new().with_dfs(dfs),
             )
@@ -405,8 +417,7 @@ pub(crate) trait SessionSetupProperties {
     where
         T: SessionSetupProperties,
     {
-        let has_dfs = _setup.conn_info().negotiation.caps.dfs();
-        Ok(Self::_make_default_request(buffer, has_dfs))
+        Ok(Self::_make_default_request(buffer, _setup.conn_info()))
     }
 
     async fn init_session<T>(
@@ -431,6 +442,22 @@ pub(crate) trait SessionSetupProperties {
 
 pub(crate) struct SmbSessionBind;
 
+impl SmbSessionBind {
+    fn _make_binding_request(buffer: Vec<u8>, conn_info: &ConnectionInfo) -> OutgoingMessage {
+        let mut request = Self::_make_default_request(buffer, conn_info);
+        request
+            .message
+            .content
+            .as_mut_sessionsetup()
+            .unwrap()
+            .flags
+            .set_binding(true);
+        // MS-SMB2 3.2.5.3.1: a binding request is signed, whatever the session's signing policy.
+        request.message.header.flags.set_signed(true);
+        request
+    }
+}
+
 #[maybe_async(AFIT)]
 impl SessionSetupProperties for SmbSessionBind {
     async fn make_request<T>(
@@ -441,16 +468,7 @@ impl SessionSetupProperties for SmbSessionBind {
         T: SessionSetupProperties,
     {
         // TODO: what about DFS in previous session?
-        let has_dfs = _setup.conn_info().negotiation.caps.dfs();
-        let mut request = Self::_make_default_request(buffer, has_dfs);
-        request
-            .message
-            .content
-            .as_mut_sessionsetup()
-            .unwrap()
-            .flags
-            .set_binding(true);
-        Ok(request)
+        Ok(Self::_make_binding_request(buffer, _setup.conn_info()))
     }
 
     async fn error_cleanup<T>(setup: &mut SessionSetup<'_, T>) -> crate::Result<()>
@@ -558,5 +576,45 @@ impl SessionSetupProperties for SmbSessionNew {
         let session_info = Arc::new(RwLock::new(session_info));
 
         Ok(session_info)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SessionSetupProperties, SmbSessionBind, SmbSessionNew};
+    use crate::connection::{
+        ConnectionConfig, SigningMode, connection_info::tests::conn_info_for_test,
+    };
+
+    /// SESSION_SETUP requests advertise SIGNING_REQUIRED only for [`SigningMode::Required`]
+    /// (MS-SMB2 3.2.4.2.3), and a binding request is always signed (3.2.5.3.1).
+    #[test]
+    fn setup_request_signing_by_mode() {
+        use SigningMode::*;
+        for mode in [Disabled, Enabled, RequiredUnlessGuest, Required] {
+            let info = conn_info_for_test(ConnectionConfig {
+                signing_mode: mode,
+                ..Default::default()
+            });
+            let new = SmbSessionNew::_make_default_request(vec![1], &info);
+            let bind = SmbSessionBind::_make_binding_request(vec![1], &info);
+            for (request, signed) in [(&new, false), (&bind, true)] {
+                let content = request.message.content.as_sessionsetup().unwrap();
+                assert_eq!(
+                    content.security_mode.signing_required(),
+                    mode == Required,
+                    "{mode:?}"
+                );
+                assert_eq!(request.message.header.flags.signed(), signed, "{mode:?}");
+            }
+            assert!(
+                bind.message
+                    .content
+                    .as_sessionsetup()
+                    .unwrap()
+                    .flags
+                    .binding()
+            );
+        }
     }
 }
