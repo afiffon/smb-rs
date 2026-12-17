@@ -96,11 +96,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Setting up Rust
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: ${{ matrix.rust }}
-          override: true
+      # Uses the runner's preinstalled rustup (no third-party action). Plain
+      # commands, so they run in Windows' pwsh as well as bash.
+      - name: Set up Rust
+        run: |
+          rustup toolchain install ${{ matrix.rust }} --profile minimal
+          rustup default ${{ matrix.rust }}
       # Building ignores the lock file, to prevent crates usage broken.
       - name: Remove lock file
         run: rm Cargo.lock

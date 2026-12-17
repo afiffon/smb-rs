@@ -135,7 +135,9 @@ cargo test -p smb-msg --features both --no-default-features
   --features <mode>` (builds without optional features, #205), the `smb-msg`
   server/both tests, the full `cargo test`, and `cargo doc`.
 - `build` job: Ubuntu and Windows, Rust 1.93 and stable, building all three
-  modes with `COMMON_FEATURES` (no `quic`) and `Cargo.lock` removed.
+  modes with `COMMON_FEATURES` (no `quic`) and `Cargo.lock` removed. Rust
+  comes from the runner's preinstalled rustup; CI uses no third-party
+  actions (the `test` and `publish` jobs run in Rust containers).
 - `semver` job: runs `scripts/semver-checks.sh` (cargo-semver-checks against
   the last crates.io release, `smb` once per threading mode) with a pinned
   `cargo-semver-checks`. It runs only on `v*` tags and manual
