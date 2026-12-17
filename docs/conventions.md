@@ -164,6 +164,18 @@ The `smb` crate builds in exactly one of three modes: `async`,
 - **`getset` is for the public API.** Config structs keep their fields
   `pub(crate)` and expose `getset` accessors to users. Code inside the crate
   reads the fields directly (#199, #206).
+- **Getters on `Copy` fields use `get_copy`,** so they return `bool` or
+  `Option<u32>` rather than `&bool`. Keep `get` for other fields (#217).
+- **Name a bool config field for the feature,** such as `compression` or
+  `notifications`, with no `_enabled` suffix or `disable_` prefix, so the
+  accessors read `with_compression(true)` (#217).
+- **Keep a renamed public accessor as a `#[deprecated]` method** that maps
+  to the new one, and name the replacement in the note. If the meaning is
+  inverted (`disable_notifications` became `notifications`), say so in the
+  note, so a caller doesn't rename the call without flipping the value
+  (#217).
+- **The public config API is checked by `crates/smb/tests/config_api.rs`.**
+  A new public config field adds its accessors and default there (#217).
 - **Prefix private helpers with `_`** as the surrounding code does, for
   example `_recv_upstream` (#199).
 
