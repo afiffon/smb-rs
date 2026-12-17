@@ -385,10 +385,18 @@ impl Drop for TreeMessageHandler {
             return;
         }
 
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // Spawning without a runtime panics, e.g. on a plain thread.
+            log::warn!(
+                "Tree {} dropped outside a Tokio runtime: not disconnecting.",
+                self.tree_name
+            );
+            return;
+        };
         let upstream = self.upstream.clone();
         let tree_name = self.tree_name.clone();
         let encrypt = self.info.share_flags.encrypt_data();
-        tokio::task::spawn(async move {
+        runtime.spawn(async move {
             Self::_disconnect(upstream, tree_id, encrypt)
                 .await
                 .map_err(|e| {

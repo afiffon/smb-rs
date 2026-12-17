@@ -1065,9 +1065,17 @@ impl Drop for ResourceHandle {
         }
 
         let file_id = self._file_id;
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // Spawning without a runtime panics, e.g. on a plain thread.
+            log::warn!(
+                "ResourceHandle for '{}' ({file_id:?}) dropped outside a Tokio runtime: not closing it.",
+                self.name
+            );
+            return;
+        };
         let handler = self.handler.clone();
         log::debug!("Spawning task to close file with ID: {file_id:?}");
-        tokio::task::spawn(async move {
+        runtime.spawn(async move {
             if file_id != FileId::EMPTY
                 && let Err(e) = Self::send_close(file_id, &handler).await
             {

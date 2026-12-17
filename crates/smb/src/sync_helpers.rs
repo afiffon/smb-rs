@@ -71,6 +71,12 @@ impl<T> Mutex<T> {
     pub async fn lock(&self) -> LockResult<tokio::sync::MutexGuard<'_, T>> {
         Ok(self.inner.lock().await)
     }
+
+    /// Locks the mutex if it is free, without waiting. Works outside a runtime.
+    #[inline]
+    pub fn try_lock(&self) -> Result<tokio::sync::MutexGuard<'_, T>, tokio::sync::TryLockError> {
+        self.inner.try_lock()
+    }
 }
 
 #[cfg(not(feature = "async"))]
