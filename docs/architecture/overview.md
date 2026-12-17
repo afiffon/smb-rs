@@ -139,7 +139,7 @@ cargo test -p smb-msg --features both --no-default-features
   `cargo-semver-checks`. It runs only on `v*` tags and manual
   (`workflow_dispatch`) runs, not on PRs. To skip it, dispatch the workflow
   with `skip_semver`. Run the script locally before a release
-  (`cargo install cargo-semver-checks --locked`, then
+  (`cargo install cargo-semver-checks --locked --version 0.52.0`, as CI pins, then
   `./scripts/semver-checks.sh`).
 - `publish`: on `v*` tags, after `test`, `build` and `semver` (which may be
   skipped), checks that the tag matches the Cargo version, then runs

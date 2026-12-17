@@ -11,7 +11,7 @@
 #
 # Run it locally before a release (needs no server; each check downloads the
 # baseline and builds rustdoc for both versions, so it takes a while):
-#   cargo install cargo-semver-checks --locked
+#   cargo install cargo-semver-checks --locked --version 0.52.0  # as CI pins
 #   ./scripts/semver-checks.sh
 # CI runs it before publishing (see the semver job in
 # .github/workflows/build.yml).
