@@ -666,25 +666,45 @@ impl ConnectionMessageHandler {
         Ok(())
     }
 
+    /// Adds the credits a response granted, when large MTU is negotiated.
+    ///
+    /// MS-SMB2 3.2.5.1.4 has the client add every granted credit to its sequence
+    /// window, and sets no upper bound. A server that keeps granting more than it
+    /// charges would grow the counts without limit, so both are capped at
+    /// [`u16::MAX`], and grants above the cap are dropped. Using fewer credits than
+    /// granted is always allowed.
+    fn add_granted_credits(&self, granted_credits: u16, charged_credits: u16) {
+        // Update the pool size: it grows by the EXTRA credits granted,
+        // and shrinks when the server granted less credits than charged.
+        // `fetch_update` is deprecated on nightly in favor of `update`, which
+        // is not stable in the MSRV (1.93).
+        #[allow(deprecated)]
+        self.credit_pool
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pool| {
+                Some(
+                    pool.saturating_add(granted_credits)
+                        .saturating_sub(charged_credits),
+                )
+            })
+            .expect("the update closure always returns Some");
+
+        // Return the credits to the pool, up to the cap. Responses handled at the
+        // same time can each see the same room and overshoot the cap by their
+        // grants; that stays far below the semaphores' own limits.
+        let room = (u16::MAX as usize).saturating_sub(self.curr_credits.available_permits());
+        self.curr_credits
+            .add_permits((granted_credits as usize).min(room));
+    }
+
     #[maybe_async]
     async fn process_sequence_incoming(&self, msg: &IncomingMessage) -> crate::Result<()> {
         if let Some(neg) = self.conn_info.get()
             && neg.negotiation.caps.large_mtu()
         {
-            let granted_credits = msg.message.header.credit_request;
-            let charged_credits = msg.message.header.credit_charge;
-            // Update the pool size - return how many EXTRA credits were granted.
-            // also, handle the case where the server granted less credits than charged.
-            if charged_credits > granted_credits {
-                self.credit_pool
-                    .fetch_sub(charged_credits - granted_credits, Ordering::SeqCst);
-            } else {
-                self.credit_pool
-                    .fetch_add(granted_credits - charged_credits, Ordering::SeqCst);
-            }
-
-            // Return the credits to the pool.
-            self.curr_credits.add_permits(granted_credits as usize);
+            self.add_granted_credits(
+                msg.message.header.credit_request,
+                msg.message.header.credit_charge,
+            );
             return Ok(());
         }
 
@@ -876,5 +896,27 @@ impl Drop for ConnectionMessageHandler {
         tokio::task::spawn(async move {
             worker.stop().await.ok();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConnectionMessageHandler;
+    use smb_dtyp::Guid;
+
+    /// A server that grants the maximum on every response, while charging one credit.
+    #[test]
+    fn granted_credits_are_capped() {
+        let handler = ConnectionMessageHandler::new(Guid::ZERO, None);
+        for _ in 0..(u16::MAX as u32 + 2) {
+            handler.add_granted_credits(u16::MAX, 1);
+        }
+        assert_eq!(handler.curr_credits.available_permits(), u16::MAX as usize);
+        assert_eq!(
+            handler
+                .credit_pool
+                .load(std::sync::atomic::Ordering::SeqCst),
+            u16::MAX - 1
+        );
     }
 }
