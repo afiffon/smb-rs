@@ -140,11 +140,13 @@ cargo test -p smb-msg --features both --no-default-features
   actions (the `test` and `publish` jobs run in Rust containers).
 - `semver` job: runs `scripts/semver-checks.sh` (cargo-semver-checks against
   the last crates.io release, `smb` once per threading mode) with a pinned
-  `cargo-semver-checks`. It runs only on `v*` tags and manual
+  `cargo-semver-checks`. A matrix runs the script's four groups
+  (`smb-async`, `smb-multi_threaded`, `smb-single_threaded`, `others`) as
+  parallel jobs, each installing the tool. It runs only on `v*` tags and manual
   (`workflow_dispatch`) runs, not on PRs. To skip it, dispatch the workflow
   with `skip_semver`. Run the script locally before a release
   (`cargo install cargo-semver-checks --locked --version 0.52.0`, as CI pins, then
-  `./scripts/semver-checks.sh`).
+  `./scripts/semver-checks.sh`; with no group argument it runs all groups).
 - `publish`: on `v*` tags, after `test`, `build` and `semver` (which may be
   skipped), checks that the tag matches the Cargo version, then runs
   `cargo publish --workspace`.

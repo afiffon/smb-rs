@@ -207,8 +207,9 @@ The `smb` crate builds in exactly one of three modes: `async`,
   the defaults, so a removal, a type change or a new default fails it.
   Additions don't (#217).
 - **`scripts/semver-checks.sh` runs before publishing.** It checks the
-  published crates against their last release, and CI runs it on `v*` tags.
-  Run it locally before a release. A reported break needs a version bump; to
+  published crates against their last release, and CI runs it on `v*` tags,
+  one job per group of checks. Run it locally before a release; with no
+  argument it runs every group. A reported break needs a version bump; to
   publish anyway, dispatch the workflow with `skip_semver` and record why
   (#217).
 

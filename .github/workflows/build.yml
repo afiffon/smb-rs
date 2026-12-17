@@ -126,8 +126,14 @@ jobs:
     # why per threading mode, is in scripts/semver-checks.sh.
     # Runs only before publishing (v* tags) and on manual runs; dispatch with
     # skip_semver to skip it.
+    # The script's groups run as parallel jobs; each installs the tool itself.
+    # publish sees one aggregate result for the whole matrix.
     if: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && !inputs.skip_semver }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [smb-async, smb-multi_threaded, smb-single_threaded, others]
     steps:
       - uses: actions/checkout@v4
       # Uses the runner's preinstalled rustup, updated to the latest stable.
@@ -137,8 +143,8 @@ jobs:
           rustup default stable
       - name: Install cargo-semver-checks
         run: cargo install cargo-semver-checks --locked --version 0.52.0
-      - name: Semver checks
-        run: ./scripts/semver-checks.sh
+      - name: Semver checks (${{ matrix.group }})
+        run: ./scripts/semver-checks.sh ${{ matrix.group }}
 
   publish:
     runs-on: ubuntu-latest
