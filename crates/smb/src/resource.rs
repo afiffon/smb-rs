@@ -538,7 +538,7 @@ impl ResourceHandle {
     where
         T: Into<SetInfoData>,
     {
-        let data = data.into().to_req(cls, self.file_id()?, additional_info);
+        let data = data.into().to_req(cls, self.file_id()?, additional_info)?;
         let response = self.send_receive(data.into()).await?;
         response.message.content.to_setinfo()?;
         Ok(())
