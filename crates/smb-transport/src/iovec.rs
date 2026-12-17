@@ -7,8 +7,9 @@ use std::{
 ///
 /// This implements Deref to `&[u8]` for easy access to the underlying data.
 ///
-/// Note that DerefMut is also implemented, but will panic if called on a Shared buffer,
-/// since shared buffers cannot be mutated by default!
+/// DerefMut is also implemented. Calling it on a Shared buffer copies the data
+/// into a new Owned buffer first (copy-on-write, like [`std::borrow::Cow::to_mut`]),
+/// so the mutation never shows through other clones of the [`Arc`].
 #[derive(Debug, Clone)]
 pub enum IoVecBuf {
     Owned(Vec<u8>),
@@ -30,8 +31,12 @@ impl DerefMut for IoVecBuf {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
             IoVecBuf::Owned(v) => v.as_mut_slice(),
-            IoVecBuf::Shared(_) => {
-                panic!("Cannot get mutable reference to shared IoVecBuf");
+            IoVecBuf::Shared(v) => {
+                *self = IoVecBuf::Owned(v.to_vec());
+                match self {
+                    IoVecBuf::Owned(v) => v.as_mut_slice(),
+                    IoVecBuf::Shared(_) => unreachable!("the buffer was just made Owned"),
+                }
             }
         }
     }
@@ -60,16 +65,16 @@ impl IoVec {
     }
 
     /// Inserts a new owned buffer to the IoVec, and returns a mutable reference to it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `at > len`, like [`Vec::insert`]. Use [`IoVec::add_owned`] to append.
     pub fn insert_owned(&mut self, at: usize, buf: Vec<u8>) -> &mut Vec<u8> {
-        let to_add = IoVecBuf::Owned(buf);
-        self.0.insert(at, to_add);
-        self.0
-            .get_mut(at)
-            .map(|b| match b {
-                IoVecBuf::Owned(v) => v,
-                _ => panic!("Just added an owned buffer, but it's not owned?"),
-            })
-            .unwrap()
+        self.0.insert(at, IoVecBuf::Owned(buf));
+        match &mut self.0[at] {
+            IoVecBuf::Owned(v) => v,
+            IoVecBuf::Shared(_) => unreachable!("an Owned buffer was just inserted at this index"),
+        }
     }
 
     /// Adds a new owned buffer to the end of the IoVec, and returns a mutable reference to it.
@@ -78,16 +83,16 @@ impl IoVec {
     }
 
     /// Inserts a new shared buffer to the IoVec, and returns a reference to it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `at > len`, like [`Vec::insert`]. Use [`IoVec::add_shared`] to append.
     pub fn insert_shared(&mut self, at: usize, buf: Arc<[u8]>) -> &Arc<[u8]> {
-        let to_add = IoVecBuf::Shared(buf);
-        self.0.insert(at, to_add);
-        self.0
-            .get_mut(at)
-            .map(|b| match b {
-                IoVecBuf::Shared(v) => v,
-                _ => panic!("Just added a shared buffer, but it's not shared?"),
-            })
-            .unwrap()
+        self.0.insert(at, IoVecBuf::Shared(buf));
+        match &self.0[at] {
+            IoVecBuf::Shared(v) => v,
+            IoVecBuf::Owned(_) => unreachable!("a Shared buffer was just inserted at this index"),
+        }
     }
 
     /// Adds a new shared buffer to the end of the IoVec, and returns a reference to it.
@@ -142,5 +147,35 @@ impl Deref for IoVec {
 impl DerefMut for IoVec {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deref_mut_on_shared_copies_on_write() {
+        let original: Arc<[u8]> = Arc::from(vec![1u8, 2, 3]);
+        let mut buf = IoVecBuf::Shared(original.clone());
+
+        buf[0] = 9;
+
+        assert_eq!(&*buf, &[9, 2, 3]);
+        assert!(matches!(buf, IoVecBuf::Owned(_)));
+        assert_eq!(&*original, &[1, 2, 3]);
+    }
+
+    #[test]
+    fn insert_returns_inserted_buffer() {
+        let mut iovec = IoVec::default();
+        iovec.add_owned(vec![3]);
+        iovec.insert_owned(0, vec![1]).push(10);
+        let shared: Arc<[u8]> = Arc::from(vec![2u8]);
+        assert_eq!(&**iovec.insert_shared(1, shared.clone()), &[2]);
+
+        let bufs: Vec<&[u8]> = iovec.iter().map(|b| &**b).collect();
+        assert_eq!(bufs, vec![&[1u8, 10][..], &[2], &[3]]);
+        assert!(matches!(iovec[1], IoVecBuf::Shared(_)));
     }
 }
