@@ -137,11 +137,11 @@ mod tests {
     test_request! {
         SetInfo {
             info_class: SetInfoClass::File(SetFileInfoClass::RenameInformation),
-            data: SetInfoData::from(RawSetInfoData::from(SetFileInfo::RenameInformation(FileRenameInformation {
+            data: SetInfoData::from(RawSetInfoData::new(SetFileInfo::RenameInformation(FileRenameInformation {
                 replace_if_exists: false.into(),
                 root_directory: 0,
                 file_name: "hello\\myNewFile.txt".into(),
-            }))),
+            })).unwrap()),
             file_id: make_guid!("00000042-000e-0000-0500-10000e000000").into(),
             additional_information: AdditionalInfo::new(),
         } => "2100010a3a0000006000000000000000420000000e000000050010000e0000000000000000000000000000000000000026000000680065006c006c006f005c006d0079004e0065007700460069006c0065002e00740078007400"
@@ -149,5 +149,24 @@ mod tests {
 
     test_binrw_response! {
         struct SetInfoResponse {} => "0200"
+    }
+
+    /// EA names and values that overflow their length fields (u8 and u16,
+    /// MS-FSCC 2.4.16) must fail to serialize instead of panicking or
+    /// writing a truncated length.
+    #[test]
+    fn test_set_ea_info_oversized() {
+        let ea = |ea_name: &str, ea_value: Vec<u8>| {
+            RawSetInfoData::new(SetFileInfo::FullEaInformation(FileFullEaInformation::from(
+                vec![FileFullEaInformationInner {
+                    flags: EaFlags::new(),
+                    ea_name: ea_name.into(),
+                    ea_value,
+                }],
+            )))
+        };
+        assert!(ea(&"a".repeat(u8::MAX as usize + 1), vec![]).is_err());
+        assert!(ea("a", vec![0; u16::MAX as usize + 1]).is_err());
+        assert!(ea(&"a".repeat(u8::MAX as usize), vec![0; u16::MAX as usize]).is_ok());
     }
 }

@@ -870,7 +870,7 @@ impl ResourceHandle {
         T: SetFileInfoValue,
     {
         self.set_info_common(
-            RawSetInfoData::from(info.into()),
+            RawSetInfoData::new(info.into())?,
             T::CLASS_ID.into(),
             Default::default(),
         )
@@ -891,7 +891,7 @@ impl ResourceHandle {
         }
 
         self.set_info_common(
-            RawSetInfoData::from(info.into()),
+            RawSetInfoData::new(info.into())?,
             T::CLASS_ID.into(),
             Default::default(),
         )

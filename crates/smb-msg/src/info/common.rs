@@ -141,17 +141,19 @@ macro_rules! query_info_data {
                 }
             }
 
-            impl<T> From<T> for [<Raw $name>]<T>
+            impl<T> [<Raw $name>]<T>
             where
                 for<'a> T: BinWrite<Args<'a> = ()>,
             {
-                fn from(value: T) -> Self {
+                /// Serializes `value`. Fails if it does not fit its wire format,
+                /// for example a length that overflows its length field.
+                pub fn new(value: T) -> Result<Self, $crate::SmbMsgError> {
                     let mut cursor = std::io::Cursor::new(Vec::new());
-                    value.write_le(&mut cursor).unwrap();
-                    Self {
+                    value.write_le(&mut cursor)?;
+                    Ok(Self {
                         data: cursor.into_inner(),
                         phantom: std::marker::PhantomData,
-                    }
+                    })
                 }
             }
         }

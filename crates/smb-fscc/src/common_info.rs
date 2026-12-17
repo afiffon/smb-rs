@@ -46,7 +46,7 @@ pub struct FileFullEaInformationInner {
     pub flags: EaFlags,
     #[bw(try_calc = ea_name.len().try_into())]
     ea_name_length: u8,
-    #[bw(calc = ea_value.len() as u16)]
+    #[bw(try_calc = ea_value.len().try_into())]
     ea_value_length: u16,
     /// The name of the extended attribute. This field is not null-terminated.
     #[br(assert(ea_name.len() == ea_name_length as usize))]
