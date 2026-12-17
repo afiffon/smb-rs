@@ -70,7 +70,7 @@ pub struct TreeConnectRequest {
 
     // -- Extension --
     #[br(if(flags.extension_present()))]
-    #[br(seek_before = tree_connect_context_offset.unwrap().seek_relative(true))]
+    #[br(seek_before = tree_connect_context_offset.expect("read under the same extension_present() condition").seek_relative(true))]
     #[br(count = tree_connect_context_count.unwrap_or(0))]
     #[bw(if(!tree_connect_contexts.is_empty()))]
     #[bw(write_with = PosMarker::write_aoff_m, args(tree_connect_context_offset.as_ref()))]

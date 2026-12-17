@@ -227,15 +227,15 @@ pub struct ReferralEntryValueV2 {
     _restore_position: PosMarker<()>,
 
     /// The DFS path that corresponds to the DFS root or the DFS link for which target information is returned.
-    #[br(seek_before = _start.seek_from((dfs_path_offset.value as usize - ReferralEntry::COMMON_PART_SIZE).try_into().unwrap()))]
+    #[br(seek_before = _start.seek_from((dfs_path_offset.value - ReferralEntry::COMMON_PART_SIZE as u16).into()))]
     #[bw(write_with = PosMarker::write_roff_b_plus, args(&dfs_path_offset, &_start, ReferralEntry::COMMON_PART_SIZE as u64))]
     pub dfs_path: NullWideString,
     /// The DFS path that corresponds to the DFS root or the DFS link for which target information is returned.
-    #[br(seek_before = _start.seek_from((dfs_alternate_path_offset.value as usize - ReferralEntry::COMMON_PART_SIZE).try_into().unwrap()))]
+    #[br(seek_before = _start.seek_from((dfs_alternate_path_offset.value - ReferralEntry::COMMON_PART_SIZE as u16).into()))]
     #[bw(write_with = PosMarker::write_roff_b_plus, args(&dfs_alternate_path_offset, &_start, ReferralEntry::COMMON_PART_SIZE as u64))]
     pub dfs_alternate_path: NullWideString,
     /// The DFS target that corresponds to this entry.
-    #[br(seek_before = _start.seek_from((network_address_offset.value as usize - ReferralEntry::COMMON_PART_SIZE).try_into().unwrap()))]
+    #[br(seek_before = _start.seek_from((network_address_offset.value - ReferralEntry::COMMON_PART_SIZE as u16).into()))]
     #[bw(write_with = PosMarker::write_roff_b_plus, args(&network_address_offset, &_start, ReferralEntry::COMMON_PART_SIZE as u64))]
     pub network_address: NullWideString,
 
