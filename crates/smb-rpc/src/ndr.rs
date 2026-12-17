@@ -321,7 +321,8 @@ fn check_align(to: usize, pos: u64) -> BinResult<()> {
 /// Writes NDR stub data in the transfer syntax `F`.
 pub struct NdrWriter<F: NdrFormat> {
     cursor: Cursor<Vec<u8>>,
-    next_referent: u32,
+    /// The next referent ID, or `None` once all 32-bit IDs are used.
+    next_referent: Option<u32>,
     format: PhantomData<F>,
 }
 
@@ -329,7 +330,7 @@ impl<F: NdrFormat> NdrWriter<F> {
     pub fn new() -> Self {
         Self {
             cursor: Cursor::new(Vec::new()),
-            next_referent: FIRST_REFERENT_ID,
+            next_referent: Some(FIRST_REFERENT_ID),
             format: PhantomData,
         }
     }
@@ -381,8 +382,13 @@ impl<F: NdrFormat> NdrWriter<F> {
     pub fn write_referent(&mut self, present: bool) -> BinResult<()> {
         self.align(F::INT_SIZE)?;
         let id = if present {
-            let id = self.next_referent;
-            self.next_referent += F::REFERENT_STEP;
+            // IDs don't wrap: a wrapped ID would reach 0, which reads back
+            // as a null pointer.
+            let id = self.next_referent.ok_or_else(|| binrw::Error::AssertFail {
+                pos: self.cursor.position(),
+                message: "no NDR referent IDs left: all 32-bit IDs are used".into(),
+            })?;
+            self.next_referent = id.checked_add(F::REFERENT_STEP);
             id
         } else {
             0
@@ -802,6 +808,15 @@ mod tests {
     fn ndr20_count_over_32_bits_is_rejected() {
         let mut w = NdrWriter::<Ndr20>::new();
         assert!(w.write_count(1 << 32).is_err());
+    }
+
+    #[test]
+    fn ndr20_referent_ids_do_not_wrap() {
+        let mut w = NdrWriter::<Ndr20>::new();
+        w.next_referent = Some(u32::MAX - 3);
+        w.write_referent(true).unwrap();
+        assert!(w.write_referent(true).is_err());
+        assert_eq!(w.into_inner(), (u32::MAX - 3).to_le_bytes());
     }
 
     #[test]
