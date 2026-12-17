@@ -27,6 +27,11 @@ pub enum TransportError {
     ReadTimeout(std::time::Duration),
     #[error("Invalid address: {0}")]
     InvalidAddress(String),
+    /// The server answered the NetBIOS session request with a negative session
+    /// response (RFC 1002 4.3.4), carrying this error code.
+    #[cfg(feature = "netbios-transport")]
+    #[error("NetBIOS session request rejected, error code {0:#04x}")]
+    NetBiosSessionRejected(u8),
     #[error("IO Error: {0}")]
     IoError(#[from] std::io::Error),
 

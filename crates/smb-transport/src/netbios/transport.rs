@@ -41,7 +41,20 @@ impl NetBiosTransport {
 
         log::debug!("Waiting for NetBIOS session response");
         let header = self.netbios_receive_header().await?;
-        let mut result_packet = Vec::with_capacity(header.length as usize);
+        // The server answers a session request with a positive, negative or
+        // retarget response (RFC 1002 4.3.3-4.3.5). Retargeting is not supported.
+        if !matches!(
+            header.ptype,
+            NBSSPacketType::PositiveSessionResponse | NBSSPacketType::NegativeSessionResponse
+        ) {
+            log::debug!(
+                "Expected a NetBIOS session response, got packet type {:?}",
+                header.ptype
+            );
+            return Err(TransportError::InvalidMessage);
+        }
+        // Read the whole trailer, so the next read starts at the next packet.
+        let mut result_packet = vec![0; header.length as usize];
         self.tcp.receive_exact(&mut result_packet).await?;
 
         let nbss_packet =
@@ -51,10 +64,12 @@ impl NetBiosTransport {
             NBSSTrailer::PositiveSessionResponse(_) => {
                 log::debug!("NetBIOS session request succeeded.");
             }
-            x => {
-                log::debug!("NetBIOS session request invalid with packet: {:?}", x);
-                return Err(TransportError::InvalidMessage);
+            NBSSTrailer::NegativeSessionResponse(response) => {
+                return Err(TransportError::NetBiosSessionRejected(
+                    response.error_code as u8,
+                ));
             }
+            x => unreachable!("packet type is checked above, got {x:?}"),
         }
 
         Ok(())
@@ -125,5 +140,90 @@ impl SmbTransportWrite for NetBiosTransport {
 
     async fn shutdown(&mut self) -> Result<()> {
         self.tcp.shutdown().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `use super::*`: it would bring `maybe_async::test` into scope next to `#[test]`.
+    use super::NetBiosTransport;
+    use crate::{SmbTcpMessageHeader, SmbTransport, SmbTransportRead, TransportError};
+    use binrw::BinWrite;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener};
+    use std::time::Duration;
+
+    /// Starts a server that reads the session request, answers with `reply`
+    /// and keeps the connection open until the client closes it.
+    fn serve(reply: Vec<u8>) -> (SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            // Header and two encoded names (34 bytes each).
+            let mut request = [0u8; 4 + 2 * 34];
+            socket.read_exact(&mut request).unwrap();
+            assert_eq!(request[..4], [0x81, 0x00, 0x00, 0x44]);
+            socket.write_all(&reply).unwrap();
+            // Ends on EOF, or on a reset if the client left bytes unread.
+            let closed = socket.read_to_end(&mut Vec::new());
+            log::debug!("Client closed the connection: {closed:?}");
+        });
+        (addr, handle)
+    }
+
+    /// A negative session response (RFC 1002 4.3.4) is reported as such, with its
+    /// error code read from the trailer.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn negative_session_response_is_rejected() {
+        let (addr, server) = serve(vec![0x83, 0x00, 0x00, 0x01, 0x8F]);
+        let mut transport = NetBiosTransport::new(Duration::from_secs(5));
+        let result = transport.connect("localhost", addr).await;
+        assert!(
+            matches!(result, Err(TransportError::NetBiosSessionRejected(0x8F))),
+            "{result:?}"
+        );
+        drop(transport);
+        server.join().unwrap();
+    }
+
+    /// After a positive session response, SMB messages are framed as over TCP.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn positive_session_response_then_message() {
+        let body = b"smb message".to_vec();
+        let mut framed = Vec::new();
+        SmbTcpMessageHeader {
+            stream_protocol_length: body.len() as u32,
+        }
+        .write(&mut std::io::Cursor::new(&mut framed))
+        .unwrap();
+        framed.extend_from_slice(&body);
+        let mut reply = vec![0x82, 0x00, 0x00, 0x00];
+        reply.extend_from_slice(&framed);
+        let (addr, server) = serve(reply);
+
+        let mut transport = NetBiosTransport::new(Duration::from_secs(5));
+        transport.connect("localhost", addr).await.unwrap();
+        let received = SmbTransportRead::receive(&mut transport).await.unwrap();
+        assert_eq!(received, body);
+        drop(transport);
+        server.join().unwrap();
+    }
+
+    /// A packet other than a session response is an invalid message, whatever its
+    /// trailer holds. Here: a session request whose name bytes are below `'A'`.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn non_response_packet_is_rejected() {
+        let mut reply = vec![0x81, 0x00, 0x00, 0x44, 0x20];
+        reply.extend_from_slice(&[0x00; 0x43]);
+        let (addr, server) = serve(reply);
+        let mut transport = NetBiosTransport::new(Duration::from_secs(5));
+        let result = transport.connect("localhost", addr).await;
+        assert!(
+            matches!(result, Err(TransportError::InvalidMessage)),
+            "{result:?}"
+        );
+        drop(transport);
+        server.join().unwrap();
     }
 }
