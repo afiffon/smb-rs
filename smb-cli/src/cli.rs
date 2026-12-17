@@ -192,7 +192,7 @@ impl Cli {
                     .with_kerberos(!self.no_kerberos),
             )
             .with_allow_unsigned_guest_access(self.disable_message_signing)
-            .with_compression_enabled(self.compress)
+            .with_compression(self.compress)
             .with_multichannel(self.multichannel.into());
         let config = ClientConfig::default()
             .with_dfs(!self.no_dfs)

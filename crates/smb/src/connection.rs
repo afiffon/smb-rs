@@ -448,7 +448,7 @@ impl Connection {
             }
 
             // Enable notifications by client config + build config.
-            if !self.config.disable_notifications
+            if self.config.notifications
                 && cfg!(not(feature = "single_threaded"))
                 && supported_dialects.contains(&Dialect::Smb0311)
             {
@@ -499,7 +499,7 @@ impl Connection {
             .await;
 
         #[cfg(not(feature = "single_threaded"))]
-        if !self.config.disable_notifications && info.negotiation.caps.notifications() {
+        if self.config.notifications && info.negotiation.caps.notifications() {
             log::debug!("Starting Notification job.");
             self.handler.handler.start_notify().await?;
             log::debug!("Notification job started.");

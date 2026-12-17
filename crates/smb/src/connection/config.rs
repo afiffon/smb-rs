@@ -122,7 +122,6 @@ impl Default for AuthMethodsConfig {
 /// ```
 #[derive(
     Debug,
-    Default,
     Clone,
     PartialEq,
     Eq,
@@ -167,11 +166,12 @@ pub struct ConnectionConfig {
     pub(crate) allow_unsigned_guest_access: bool,
 
     /// Whether to enable compression, if supported by the server and specified connection dialects.
+    /// Disabled by default.
     ///
     /// Note: you must also have compression features enabled when building the crate, otherwise compression
     /// would not be available. *The compression feature is enabled by default.*
     #[getset(get_copy = "pub")]
-    pub(crate) compression_enabled: bool,
+    pub(crate) compression: bool,
 
     /// Controls POSIX negotiation; disabled by default. Requires the `posix` feature.
     #[cfg(feature = "posix")]
@@ -186,10 +186,11 @@ pub struct ConnectionConfig {
     #[getset(get = "pub")]
     pub(crate) client_name: Option<String>,
 
-    /// Specifies whether to disable support for Server-to-client notifications.
-    /// If set to true, the client will NOT support notifications.
+    /// Whether the client supports server-to-client notifications (MS-SMB2 2.2.44).
+    /// Enabled by default. Set to false to not advertise or handle notifications.
+    /// Notifications are never supported in `single_threaded` builds.
     #[getset(get_copy = "pub")]
-    pub(crate) disable_notifications: bool,
+    pub(crate) notifications: bool,
 
     /// Whether to avoid multi-protocol negotiation,
     /// and perform smb2-only negotiation. This results in a
@@ -224,6 +225,30 @@ pub struct ConnectionConfig {
     /// [`Directory::query`][crate::Directory::query] and [`Directory::watch`][crate::Directory::watch] operations.
     /// Read the effective size with [`ConnectionConfig::default_transaction_size()`].
     pub(crate) default_transaction_size: Option<u32>,
+}
+
+impl Default for ConnectionConfig {
+    fn default() -> Self {
+        Self {
+            port: None,
+            timeout: None,
+            min_dialect: None,
+            max_dialect: None,
+            encryption_mode: EncryptionMode::default(),
+            allow_unsigned_guest_access: false,
+            compression: false,
+            #[cfg(feature = "posix")]
+            posix_extension_mode: PosixExtensionMode::default(),
+            multichannel: MultiChannelConfig::default(),
+            client_name: None,
+            notifications: true,
+            smb2_only_negotiate: false,
+            transport: TransportConfig::default(),
+            auth_methods: AuthMethodsConfig::default(),
+            credits_backlog: None,
+            default_transaction_size: None,
+        }
+    }
 }
 
 impl ConnectionConfig {
@@ -279,6 +304,57 @@ impl ConnectionConfig {
     pub fn default_transaction_size(&self) -> u32 {
         self.default_transaction_size
             .unwrap_or(Self::DEFAULT_TRANSACTION_SIZE)
+    }
+
+    // Old accessor names, kept so existing callers keep compiling (#217).
+
+    /// Returns whether notifications are disabled: the inverse of [`Self::notifications()`].
+    #[deprecated(
+        since = "0.14.0",
+        note = "use `notifications()`; note the inverted meaning"
+    )]
+    pub fn disable_notifications(&self) -> bool {
+        !self.notifications
+    }
+
+    /// Disables notifications when `value` is true.
+    #[deprecated(
+        since = "0.14.0",
+        note = "use `set_notifications(!value)`; note the inverted meaning"
+    )]
+    pub fn set_disable_notifications(&mut self, value: bool) -> &mut Self {
+        self.notifications = !value;
+        self
+    }
+
+    /// Disables notifications when `value` is true.
+    #[deprecated(
+        since = "0.14.0",
+        note = "use `with_notifications(!value)`; note the inverted meaning"
+    )]
+    pub fn with_disable_notifications(mut self, value: bool) -> Self {
+        self.notifications = !value;
+        self
+    }
+
+    /// Returns whether compression is enabled.
+    #[deprecated(since = "0.14.0", note = "use `compression()`")]
+    pub fn compression_enabled(&self) -> bool {
+        self.compression
+    }
+
+    /// Enables or disables compression.
+    #[deprecated(since = "0.14.0", note = "use `set_compression()`")]
+    pub fn set_compression_enabled(&mut self, value: bool) -> &mut Self {
+        self.compression = value;
+        self
+    }
+
+    /// Enables or disables compression.
+    #[deprecated(since = "0.14.0", note = "use `with_compression()`")]
+    pub fn with_compression_enabled(mut self, value: bool) -> Self {
+        self.compression = value;
+        self
     }
 }
 
