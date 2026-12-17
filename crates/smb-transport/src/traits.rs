@@ -104,7 +104,8 @@ pub trait SmbTransportRead: Send {
     }
 
     /// For synchronous implementations, sets the read timeout for the connection.
-    /// This is useful when polling for messages.
+    /// This is useful when polling for messages. [`Duration::ZERO`][std::time::Duration::ZERO]
+    /// means no timeout.
     #[cfg(not(feature = "async"))]
     fn set_read_timeout(&self, timeout: std::time::Duration) -> Result<()>;
 }

@@ -19,6 +19,8 @@ pub struct SingleWorker {
     // which is useful in the async worker.
     transport: Mutex<OnceLock<Box<dyn SmbTransport>>>,
     transformer: Transformer,
+    /// The connection's read timeout. A receive with its own timeout restores it afterwards.
+    timeout: Duration,
 }
 
 impl Worker for SingleWorker {
@@ -27,6 +29,7 @@ impl Worker for SingleWorker {
         Ok(Arc::new(Self {
             transport: Mutex::new(OnceLock::from(transport)),
             transformer: Transformer::default(),
+            timeout,
         }))
     }
 
@@ -63,12 +66,10 @@ impl Worker for SingleWorker {
         let mut self_mut = self.transport.lock()?;
         let transport = self_mut.get_mut().ok_or(crate::Error::ConnectionStopped)?;
 
-        if options.timeout.is_some() {
-            // TODO: implement receive with timeout in options.
-            unimplemented!("Receive with timeout is not supported in SingleWorker");
-        }
-
-        let msg = transport.receive().map_err(Error::from);
+        let msg = match options.timeout {
+            Some(timeout) => Self::receive_with_timeout(transport.as_mut(), timeout, self.timeout),
+            None => transport.receive().map_err(Error::from),
+        };
         let msg = Self::drop_if_closed(&mut self_mut, msg)?;
         // Transform the message
         let im = self.transformer.transform_incoming(msg)?;
@@ -89,6 +90,33 @@ impl Worker for SingleWorker {
 }
 
 impl SingleWorker {
+    /// Receives the next message with the read timeout set to `timeout`, then sets it back to
+    /// the connection's `restore_timeout`, whether the receive succeeded or not.
+    ///
+    /// The receive's error comes first: a timeout that can't be restored on a failed
+    /// receive is only logged. After a successful receive it is returned, since later
+    /// receives would otherwise wait with the wrong timeout.
+    fn receive_with_timeout(
+        transport: &mut dyn SmbTransport,
+        timeout: Duration,
+        restore_timeout: Duration,
+    ) -> crate::Result<Vec<u8>> {
+        transport.set_read_timeout(timeout)?;
+        let msg = transport.receive().map_err(Error::from);
+        let restored = transport.set_read_timeout(restore_timeout);
+        match msg {
+            Ok(msg) => restored.map(|()| msg).map_err(Error::from),
+            Err(e) => {
+                if let Err(restore_error) = restored {
+                    log::debug!(
+                        "Ignoring failure to restore the read timeout after {e}: {restore_error}"
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Drops the transport once the connection is gone, so later calls fail at once.
     fn drop_if_closed<T>(
         transport: &mut OnceLock<Box<dyn SmbTransport>>,

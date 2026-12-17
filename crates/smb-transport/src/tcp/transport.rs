@@ -259,10 +259,12 @@ impl SmbTransportRead for TcpTransport {
 
     #[cfg(not(feature = "async"))]
     fn set_read_timeout(&self, timeout: std::time::Duration) -> Result<()> {
+        // A socket rejects a zero read timeout; zero means no timeout, as it does for connecting.
+        let timeout = (!timeout.is_zero()).then_some(timeout);
         self.reader
             .as_ref()
             .ok_or(TransportError::NotConnected)?
-            .set_read_timeout(Some(timeout))
+            .set_read_timeout(timeout)
             .map_err(|e| e.into())
     }
 }
@@ -401,6 +403,23 @@ mod tests {
             map_io_error(io::ErrorKind::TimedOut.into()),
             TransportError::NotConnected
         ));
+        drop(server);
+    }
+
+    /// A zero read timeout means no timeout, as it does for connecting. The socket itself
+    /// rejects a zero timeout.
+    #[cfg(not(feature = "async"))]
+    #[test]
+    fn zero_read_timeout_is_no_timeout() {
+        let (addr, server) = serve(vec![], Duration::ZERO, Duration::from_secs(5));
+        let mut transport = TcpTransport::new(Duration::from_secs(5));
+        transport.connect("localhost", addr).unwrap();
+
+        transport
+            .set_read_timeout(Duration::from_millis(500))
+            .unwrap();
+        transport.set_read_timeout(Duration::ZERO).unwrap();
+        assert_eq!(transport.read_timeout().unwrap(), None);
         drop(server);
     }
 
