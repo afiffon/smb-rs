@@ -22,7 +22,7 @@ impl Guid {
         let mut rng = OsRng;
         let mut bytes = [0u8; 16];
         rng.fill(&mut bytes);
-        Self::try_from(&bytes).unwrap()
+        Self::from(bytes)
     }
 
     /// The maximum possible GUID value (all bits set to 1).
@@ -31,7 +31,7 @@ impl Guid {
     pub const fn parse_uuid(s: &str) -> Result<Guid, &'static str> {
         use super::util::parse_byte;
         let b = s.as_bytes();
-        let so = if b[0] == b'{' && b[b.len() - 1] == b'}' {
+        let so = if !b.is_empty() && b[0] == b'{' && b[b.len() - 1] == b'}' {
             if s.len() != 38 {
                 return Err("Invalid UUID format");
             }
@@ -84,7 +84,8 @@ impl Guid {
         let mut bytes = [0u8; 16];
         {
             let mut cursor = Cursor::new(&mut bytes[..]);
-            self.write(&mut cursor).unwrap();
+            self.write(&mut cursor)
+                .expect("a GUID is 16 bytes, so writing it to a 16-byte buffer cannot fail");
         }
         u128::from_le_bytes(bytes)
     }
@@ -99,6 +100,12 @@ impl Guid {
 /// let guid = make_guid!("065eadf1-6daf-1543-b04f-10e69084c9ae");
 /// assert_eq!(guid.to_string(), "065eadf1-6daf-1543-b04f-10e69084c9ae");
 /// ```
+///
+/// # Panics
+///
+/// Panics if the string is not a valid GUID. In a `const` context this is a
+/// compile error. For strings that are not literals, use [`str::parse`]
+/// (`Guid`'s [`FromStr`](std::str::FromStr)), which returns an error instead.
 #[macro_export]
 macro_rules! guid {
     ($s:expr) => {{
@@ -115,7 +122,7 @@ pub use guid as make_guid;
 
 impl From<[u8; 16]> for Guid {
     fn from(value: [u8; 16]) -> Self {
-        Self::try_from(&value).unwrap()
+        Self::try_from(&value).expect("a GUID is 16 bytes, so reading it from 16 bytes cannot fail")
     }
 }
 
@@ -131,8 +138,12 @@ impl TryFrom<&[u8; 16]> for Guid {
 impl From<Guid> for [u8; 16] {
     fn from(val: Guid) -> Self {
         let mut cursor = Cursor::new(Vec::new());
-        val.write(&mut cursor).unwrap();
-        cursor.into_inner().try_into().unwrap()
+        val.write(&mut cursor)
+            .expect("writing a GUID to a growable buffer cannot fail");
+        cursor
+            .into_inner()
+            .try_into()
+            .expect("a GUID is written as exactly 16 bytes")
     }
 }
 
@@ -197,6 +208,23 @@ mod tests {
             make_guid!(format!("{{{TEST_GUID_STR}}}").as_str()),
             PARSED_GUID_VALUE
         );
+    }
+
+    #[test]
+    pub fn test_guid_parse_malformed_is_err() {
+        for s in [
+            "",
+            "{",
+            "}",
+            "{}",
+            "é",
+            // Non-ASCII, with the length of a braced/unbraced GUID in bytes.
+            "{é65eadf1-6daf-1543-b04f-10e69084c9a}",
+            "é65eadf1-6daf-1543-b04f-10e69084c9a",
+            "065eadf1é6daf-1543-b04f-10e69084c9a",
+        ] {
+            assert!(s.parse::<Guid>().is_err(), "{s:?} should not parse");
+        }
     }
 
     test_binrw! {
