@@ -66,6 +66,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+To configure the client, start from `ClientConfig::default()` and change settings with the
+`with_*` and `set_*` methods; read them back with getters of the same name:
+
+```rust
+use smb::ClientConfig;
+
+let mut config = ClientConfig::default().with_dfs(false);
+config.connection_mut().set_compression(true);
+assert!(config.connection().compression());
+```
+
 Check out the [docs.rs](https://docs.rs/smb/latest/smb/index.html) for more information regarding usage.
 
 ## Development

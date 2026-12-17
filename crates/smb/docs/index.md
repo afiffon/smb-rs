@@ -33,6 +33,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+To configure the client, start from [`ClientConfig::default()`](ClientConfig::default) and change settings with the
+`with_*` and `set_*` methods; read them back with getters of the same name:
+
+```rust
+use smb::ClientConfig;
+
+let mut config = ClientConfig::default().with_dfs(false);
+config.connection_mut().set_compression(true);
+assert!(config.connection().compression());
+```
+
 Cool! we got ourselves a live connection to an SMB server, and we also got a file open.
 
 But wait... How do we know it's actually a file? Well, we don't. The [`Client::create_file`] method returns the [`Resource`] struct, which is a union to a file, directory, or a pipe - the supported SMB resources in this crate (printers are currently not implemented specifically). What we need to do next, is to find out what type of resource we've got:
