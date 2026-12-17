@@ -1,13 +1,10 @@
 use crate::{copy::CopyCmd, info::InfoCmd, security::SecurityCmd, watch::WatchCmd};
 use clap::{Parser, Subcommand, ValueEnum};
+use smb::Dialect;
 use smb::connection::MultiChannelConfig;
 use smb::rpc::ndr::NdrSyntaxes;
 use smb::transport::config::*;
-use smb::{
-    ClientConfig, ConnectionConfig,
-    connection::{AuthMethodsConfig, EncryptionMode},
-};
-use smb::{Dialect, Guid};
+use smb::{ClientConfig, ConnectionConfig, connection::AuthMethodsConfig};
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -178,7 +175,6 @@ impl Cli {
         };
         let connection = ConnectionConfig::default()
             .with_max_dialect(Some(Dialect::MAX))
-            .with_encryption_mode(EncryptionMode::Allowed)
             .with_timeout(
                 self.timeout
                     .map(|t| std::time::Duration::from_secs(t.into())),
@@ -196,7 +192,6 @@ impl Cli {
             .with_multichannel(self.multichannel.into());
         let config = ClientConfig::default()
             .with_dfs(!self.no_dfs)
-            .with_client_guid(Guid::generate())
             .with_rpc_syntaxes(
                 self.rpc_syntax
                     .iter()
