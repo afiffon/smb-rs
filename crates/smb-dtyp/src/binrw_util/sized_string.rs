@@ -100,7 +100,10 @@ where
 
         let size_chars = size_to_use / Self::CHAR_WIDTH;
 
-        let mut values = Vec::with_capacity(size_chars as usize);
+        // Don't preallocate `size_chars`: it comes from the wire, and a bogus
+        // u32 length would reserve gigabytes before the read fails. The
+        // vector grows only as characters are actually read.
+        let mut values = Vec::new();
 
         for _ in 0..size_chars {
             let val = <T>::read_options(reader, endian, Default::default())?;
@@ -313,6 +316,26 @@ mod tests {
         )
         .expect("a zero-length string is not an error");
         assert_eq!(stream.position(), 0);
+    }
+
+    /// The size comes from the wire, so it can be far larger than the data
+    /// that follows. Reading must fail on the short data instead of first
+    /// reserving room for the full size: that panicked with "capacity
+    /// overflow" here, and does on a 32-bit target for a u32 length over 2 GiB.
+    #[test]
+    fn oversized_length_fails_without_preallocating() {
+        use super::*;
+        use binrw::io::Cursor;
+
+        let mut stream = Cursor::new(b"a\0b\0".to_vec());
+        let err = SizedWideString::read_le_args(
+            &mut stream,
+            BaseSizedStringReadArgs {
+                size: SizedStringSize::Bytes(u64::MAX - 1),
+            },
+        )
+        .expect_err("2 characters can't hold a string of u64::MAX - 1 bytes");
+        assert!(err.is_eof(), "unexpected error: {err:?}");
     }
 
     macro_rules! make_sized_string_tests {

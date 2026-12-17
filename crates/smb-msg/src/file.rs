@@ -104,7 +104,7 @@ pub struct ReadResponse {
 
     /// Data read from the file.
     #[br(seek_before = SeekFrom::Start(_data_offset.value as u64))]
-    #[br(count = _data_length)]
+    #[br(parse_with = read_bytes_exact, args(u64::from(_data_length)))]
     #[bw(assert(!buffer.is_empty()))]
     #[bw(write_with = PosMarker::write_aoff, args(&_data_offset))]
     pub buffer: Vec<u8>,
@@ -267,6 +267,31 @@ mod tests {
         Read {
             buffer: b"bbbbbb".to_vec(),
         } => "11005000060000000000000000000000626262626262"
+    }
+
+    /// DataLength comes from the server. A length beyond the bytes received
+    /// must fail on the length, without first reserving DataLength bytes
+    /// (up to 4 GiB, which aborts the process when the allocation fails).
+    #[cfg(feature = "client")]
+    #[test]
+    fn read_response_data_length_beyond_buffer_fails() {
+        // DataOffset counts from the start of the SMB2 header, so the
+        // response is read after a header-sized prefix. The content is the
+        // READ response above, with DataLength patched from 6 to u32::MAX.
+        let mut bytes = vec![0; Header::STRUCT_SIZE];
+        bytes
+            .extend(smb_tests::hex_to_u8_array! { "11005000ffffffff0000000000000000626262626262" });
+        let mut reader = std::io::Cursor::new(bytes);
+        reader.set_position(Header::STRUCT_SIZE as u64);
+
+        let err = ReadResponse::read_le(&mut reader).unwrap_err();
+        let binrw::Error::AssertFail { message, .. } = err.root_cause() else {
+            panic!("unexpected error: {err:?}");
+        };
+        assert_eq!(
+            message,
+            "expected 4294967295 bytes, but only 6 remain in the stream"
+        );
     }
 
     test_request! {
