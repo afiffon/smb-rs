@@ -308,6 +308,10 @@ pub enum CreateAction {
     Overwritten = 0x3,
 }
 
+/// Size of the fixed part of a create context (MS-SMB2 2.2.13.2), from `Next` through
+/// `DataLength`. `NameOffset` and a used `DataOffset` must point past it.
+const CREATE_CONTEXT_HEADER_SIZE: u16 = 16;
+
 macro_rules! create_context_half {
     (
         $struct_name:ident {
@@ -336,6 +340,7 @@ pub struct [<CreateContext $struct_name:camel>]
     _name_offset: PosMarker<u16>, // relative to ChainedItem (any access must consider +CHAINED_ITEM_PREFIX_SIZE from start of item)
     #[bw(calc = u16::try_from(name.len()).unwrap())]
     #[br(temp)]
+    #[br(assert(_name_offset.value >= CREATE_CONTEXT_HEADER_SIZE, "Create context NameOffset {} is smaller than the context header size {}", _name_offset.value, CREATE_CONTEXT_HEADER_SIZE))]
     name_length: u16,
     reserved: u16,
     #[bw(calc = PosMarker::default())]
@@ -343,6 +348,8 @@ pub struct [<CreateContext $struct_name:camel>]
     _data_offset: PosMarker<u16>,
     #[bw(calc = PosMarker::default())]
     #[br(temp)]
+    // MS-SMB2 2.2.13.2: DataOffset is ignored when DataLength is 0 (and is then usually 0).
+    #[br(assert(_data_length.value == 0 || _data_offset.value >= CREATE_CONTEXT_HEADER_SIZE, "Create context DataOffset {} is smaller than the context header size {}", _data_offset.value, CREATE_CONTEXT_HEADER_SIZE))]
     _data_length: PosMarker<u32>,
 
     /// The name of the create context
@@ -356,7 +363,7 @@ pub struct [<CreateContext $struct_name:camel>]
     #[bw(align_before = 8)]
     #[br(assert(_data_offset.value % 8 == 0))]
     #[bw(write_with = PosMarker::write_roff_size_b_plus, args(&_data_offset, &_data_length, &_name_offset, CHAINED_ITEM_PREFIX_SIZE as u64))]
-    #[br(seek_before = _name_offset.seek_from_if(_data_offset.value as u64 - CHAINED_ITEM_PREFIX_SIZE as u64, _data_length.value > 0))]
+    #[br(seek_before = if _data_length.value > 0 { _name_offset.seek_from(_data_offset.value as u64 - CHAINED_ITEM_PREFIX_SIZE as u64) } else { std::io::SeekFrom::Current(0) })]
     #[br(map_stream = |s| s.take_seek(_data_length.value.into()), args(&name))]
     pub data: [<CreateContext $struct_name Data>],
 }
@@ -983,6 +990,70 @@ mod tests {
             0000000000001000000000000000490100000c000000090000000c0000009800000058000000200000001000040000001800080000
             004d7841630000000000000000ff011f000000000010000400000018002000000051466964000000002ae7010000000400d9cf17b0
             0000000000000000000000000000000000000000"
+    }
+
+    /// Reads a CREATE body that follows a (zeroed) 64-byte SMB2 header, because the
+    /// create contexts offset is relative to the header start.
+    #[cfg(any(feature = "client", feature = "server"))]
+    fn read_create_body<T>(body: &[u8]) -> BinResult<T>
+    where
+        T: for<'a> BinRead<Args<'a> = ()>,
+    {
+        let mut bytes = vec![0u8; Header::STRUCT_SIZE];
+        bytes.extend_from_slice(body);
+        let mut cursor = Cursor::new(bytes);
+        cursor.set_position(Header::STRUCT_SIZE as u64);
+        T::read_le(&mut cursor)
+    }
+
+    /// A create context whose NameOffset points before the context (here: 0)
+    /// must be a parse error, not an arithmetic underflow (#215).
+    #[cfg(feature = "client")]
+    #[test]
+    fn test_create_response_context_name_offset_zero_fails() {
+        // Same captured response as the `Create` response test above.
+        let mut body = smb_tests::hex_to_u8_array! {
+            "59000000010000003c083896ae4bdb01c8554b706b58db01620ccdc1c84bdb01620ccdc1c84bdb0100000000000000000000
+            0000000000001000000000000000490100000c000000090000000c0000009800000058000000200000001000040000001800080000
+            004d7841630000000000000000ff011f000000000010000400000018002000000051466964000000002ae7010000000400d9cf17b0
+            0000000000000000000000000000000000000000"
+        };
+        // The first create context starts at body offset 0x98 - 64 = 88; NameOffset is at +4.
+        const NAME_OFFSET_AT: usize = 88 + 4;
+        assert_eq!(body[NAME_OFFSET_AT..NAME_OFFSET_AT + 2], [0x10, 0x00]);
+        assert!(read_create_body::<CreateResponse>(&body).is_ok());
+
+        body[NAME_OFFSET_AT..NAME_OFFSET_AT + 2].copy_from_slice(&[0, 0]);
+        let err = read_create_body::<CreateResponse>(&body).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("NameOffset 0"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    /// MS-SMB2 2.2.13.2: when DataLength is 0, DataOffset is ignored. A context with
+    /// DataOffset 0 and DataLength 0 parses like one with any other DataOffset (#215).
+    #[cfg(feature = "server")]
+    #[test]
+    fn test_create_request_empty_context_data_offset_zero() {
+        // Same captured request as the `Create` request test above.
+        let mut body = smb_tests::hex_to_u8_array! {
+            "390000000200000000000000000000000000000000000000810010000000000007000000010000002000020078000a008800000068
+            000000680065006c006c006f0000000000000038000000100004000000180020000000444832510000000000000000000000000000000000
+            00000020a379c6a0c0ef118b7b000c29801682180000001000040000001800000000004d7841630000000000000000100004000000180000
+            0000005146696400000000"
+        };
+        let expected = read_create_body::<CreateRequest>(&body).unwrap();
+
+        // Contexts start at body offset 0x88 - 64 = 72. The second one (MxAc, empty data)
+        // starts 0x38 later; DataOffset is at +10, DataLength at +12.
+        const MXAC_AT: usize = 72 + 0x38;
+        assert_eq!(body[MXAC_AT + 16..MXAC_AT + 20], *b"MxAc");
+        assert_eq!(body[MXAC_AT + 10..MXAC_AT + 12], [0x18, 0x00]);
+        assert_eq!(body[MXAC_AT + 12..MXAC_AT + 16], [0, 0, 0, 0]);
+        body[MXAC_AT + 10..MXAC_AT + 12].copy_from_slice(&[0, 0]);
+
+        assert_eq!(read_create_body::<CreateRequest>(&body).unwrap(), expected);
     }
 
     #[cfg(feature = "client")]
