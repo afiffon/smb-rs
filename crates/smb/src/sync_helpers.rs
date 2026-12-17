@@ -4,6 +4,8 @@
 #[cfg(not(feature = "async"))]
 pub use std::sync::{Mutex, MutexGuard, OnceLock as OnceCell, RwLock};
 
+#[cfg(not(feature = "async"))]
+use std::sync::PoisonError;
 #[cfg(feature = "multi_threaded")]
 pub use std::{sync::mpsc, thread::JoinHandle};
 #[cfg(not(feature = "async"))]
@@ -92,6 +94,12 @@ impl std::fmt::Display for AcquireError {
 
 /// An implementation of a limited tokio::sync::Semaphore using std::sync primitives -
 /// for multi-threaded environments, where tokio::sync::Semaphore is not available.
+///
+/// No code panics while holding `inner`, so it is never poisoned by this type. Should a
+/// panic poison it anyway, the guarded count is a plain integer that is always valid,
+/// so the methods take the lock from the [`PoisonError`] and go on, instead of panicking
+/// (which would also abort the process when it happens in [`SemaphorePermit::drop`]
+/// during unwinding).
 #[cfg(not(feature = "async"))]
 impl Semaphore {
     pub fn new(value: u32) -> Self {
@@ -101,33 +109,33 @@ impl Semaphore {
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, u32> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn acquire(&self) -> Result<SemaphorePermit<'_>, AcquireError> {
-        let mut guard = self.inner.lock().unwrap();
-        while *guard == 0 {
-            guard = self.condvar.wait(guard).unwrap();
-        }
-        *guard -= 1;
-        Ok(SemaphorePermit {
-            sem: self,
-            count: 1,
-        })
+        self.acquire_many(1)
     }
 
     pub fn acquire_many(&self, count: u32) -> Result<SemaphorePermit<'_>, AcquireError> {
-        let guard = self.inner.lock().unwrap();
-        let mut guard = self.condvar.wait_while(guard, |c| *c < count).unwrap();
+        let mut guard = self
+            .condvar
+            .wait_while(self.lock(), |c| *c < count)
+            .unwrap_or_else(PoisonError::into_inner);
         *guard -= count;
         Ok(SemaphorePermit { sem: self, count })
     }
 
+    /// Adds `count` permits. The count saturates at [`u32::MAX`].
     pub fn add_permits(&self, count: usize) {
-        let mut guard = self.inner.lock().unwrap();
-        *guard += count as u32;
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        let mut guard = self.lock();
+        *guard = guard.saturating_add(count);
         self.condvar.notify_all();
     }
 
     pub fn available_permits(&self) -> usize {
-        *self.inner.lock().unwrap() as usize
+        *self.lock() as usize
     }
 }
 
@@ -148,5 +156,41 @@ impl SemaphorePermit<'_> {
 impl<'a> Drop for SemaphorePermit<'a> {
     fn drop(&mut self) {
         self.sem.add_permits(self.count as usize);
+    }
+}
+
+#[cfg(all(test, not(feature = "async")))]
+mod tests {
+    use super::Semaphore;
+
+    #[test]
+    fn add_permits_saturates() {
+        let sem = Semaphore::new(0);
+        sem.add_permits(u32::MAX as usize - 1);
+        sem.add_permits(u32::MAX as usize - 1);
+        assert_eq!(sem.available_permits(), u32::MAX as usize);
+        // The semaphore still works after saturating.
+        sem.acquire_many(2).unwrap().forget();
+        assert_eq!(sem.available_permits(), u32::MAX as usize - 2);
+    }
+
+    #[test]
+    fn poisoned_semaphore_does_not_panic() {
+        let sem = Semaphore::new(1);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _guard = sem.inner.lock().unwrap();
+                panic!("poison the semaphore mutex");
+            })
+            .join()
+            .unwrap_err();
+        });
+        assert!(sem.inner.is_poisoned());
+
+        let permit = sem.acquire().unwrap();
+        assert_eq!(sem.available_permits(), 0);
+        drop(permit);
+        sem.add_permits(1);
+        assert_eq!(sem.available_permits(), 2);
     }
 }
