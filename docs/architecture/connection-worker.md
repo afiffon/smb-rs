@@ -383,6 +383,12 @@ is set or the channel disconnects). The notification path does not use
   and awaits both. Cancelling alone ends the loops; the handle closes the
   connection at once, as in the threaded backend, instead of when the send
   loop next runs. It does not use a sentinel message and has no `unwrap`.
+- `cancel`: the plain (non-async) first half of `stop`: sets `stopped`,
+  cancels the token and closes the connection, without joining the loops.
+  `ParallelWorker::stop_without_runtime` calls it when
+  `ConnectionMessageHandler` is dropped where there is no Tokio runtime
+  (`Handle::try_current()` fails), since spawning `stop()` there panics. The
+  loops end when their runtime next runs them, or are dropped with it.
 
 ## 7. Transport layer: `crates/smb-transport`
 

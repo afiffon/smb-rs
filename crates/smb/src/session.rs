@@ -382,10 +382,15 @@ impl Drop for SessionMessageHandler {
         }
 
         let session_id = self.session_id;
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // Spawning without a runtime panics, e.g. on a plain thread.
+            log::warn!("Session {session_id} dropped outside a Tokio runtime: not logging off.");
+            return;
+        };
         let primary_channel_id = self.primary_channel_id;
         let primary_channel = self.primary_channel.clone();
 
-        tokio::task::spawn(async move {
+        runtime.spawn(async move {
             let temp_handler = SessionMessageHandler {
                 session_id,
                 dropping: AtomicBool::new(false),

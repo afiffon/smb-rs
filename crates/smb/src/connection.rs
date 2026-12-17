@@ -882,8 +882,10 @@ impl Drop for ConnectionMessageHandler {
         #[cfg(not(feature = "single_threaded"))]
         self.stop_notify();
 
-        if let Some(worker) = self.worker.take() {
-            worker.stop().ok();
+        if let Some(worker) = self.worker.take()
+            && let Err(e) = worker.stop()
+        {
+            log::debug!("Failed to stop the worker on drop: {e}");
         }
     }
 }
@@ -899,9 +901,52 @@ impl Drop for ConnectionMessageHandler {
             None => return,
         };
 
-        tokio::task::spawn(async move {
-            worker.stop().await.ok();
+        // `Drop` may run where there is no runtime, e.g. on a plain thread, or after the runtime
+        // that ran the connection returned. Spawning there panics.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    if let Err(e) = worker.stop().await {
+                        log::debug!("Failed to stop the worker on drop: {e}");
+                    }
+                });
+            }
+            Err(_) => worker.stop_without_runtime(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConnectionMessageHandler;
+    use super::worker::tests::start_worker;
+    use smb_dtyp::Guid;
+    use std::{io::Read, net::TcpListener, sync::mpsc, time::Duration};
+
+    /// Dropping a connected handler on a thread without a Tokio runtime doesn't panic (in
+    /// `async` it spawned the worker's stop, which panics there), and closes the connection.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn drop_without_a_runtime_closes_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            // The client sends nothing, so the read returns once the client closes (EOF).
+            let read = socket.read(&mut [0]);
+            closed_tx.send(read.map_err(|e| e.kind())).unwrap();
         });
+
+        let handler = ConnectionMessageHandler::new(Guid::default(), None);
+        handler.worker.set(start_worker(addr).await).unwrap();
+
+        let dropped = std::thread::spawn(move || drop(handler)).join();
+        assert!(dropped.is_ok(), "dropping the handler panicked");
+        let read = closed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(read, Ok(0), "the server didn't see the connection close");
     }
 }
 

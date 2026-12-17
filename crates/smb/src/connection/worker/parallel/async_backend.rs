@@ -104,6 +104,17 @@ impl AsyncBackend {
         }
     }
 
+    /// Ends both loops and closes the connection, without waiting for the loops. A plain
+    /// method, so it also runs where there is no runtime to await on.
+    pub(crate) fn cancel(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.token.cancel();
+        // The cancelled loops close the connection too, but only once they run again.
+        if let Err(e) = self.connection.shutdown() {
+            log::debug!("Failed to shut down the connection: {e}");
+        }
+    }
+
     /// Handles the next message in the receive loop:
     /// receives a message, transforms it, and sends it to the correct awaiting task.
     ///
@@ -193,12 +204,7 @@ impl MultiWorkerBackend for AsyncBackend {
 
     async fn stop(&self) -> crate::Result<()> {
         log::debug!("Stopping worker.");
-        self.stopped.store(true, Ordering::SeqCst);
-        self.token.cancel();
-        // The cancelled loops close the connection too, but only once they run again.
-        if let Err(e) = self.connection.shutdown() {
-            log::debug!("Failed to shut down the connection: {e}");
-        }
+        self.cancel();
         let loop_handles = self
             .loop_handles
             .lock()
