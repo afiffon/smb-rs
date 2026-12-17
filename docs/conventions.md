@@ -182,6 +182,33 @@ The `smb` crate builds in exactly one of three modes: `async`,
 
 ## Panics and shutdown
 
+- **Library code doesn't panic on input it doesn't control.** A panic
+  takes down the caller's thread, or the whole process if it happens during
+  unwinding, so a server that can trigger one can take down every client
+  that talks to it (#215). This covers `panic!`, `unwrap()`, `expect()`,
+  `assert!`, `todo!`, `unimplemented!`, and the implicit panics: slice
+  indexing or ranges, `copy_from_slice`, integer overflow, and allocations
+  sized by received data.
+  - **Bytes from the server** (and from the transport) are untrusted. A bad
+    length, offset, count, status, dialect or algorithm is an error that
+    names the bad value (see [Errors](#errors)), never a panic. Check that an
+    offset or length fits the buffer before slicing, use `checked_*`
+    arithmetic on received values, and bound allocations by a negotiated
+    maximum.
+  - **Public API misuse** (a wrong variant, a call in the wrong state, an
+    unsupported option) returns an error. The exception is an accessor
+    named and documented as panicking, like `Option::unwrap`, for which a
+    non-panicking alternative exists.
+  - **A real internal invariant** may panic, but say why at the site:
+    `unreachable!("…")` or `.expect("…")` with the reason it can't happen,
+    not a bare `unwrap()`. Before writing one, check the invariant holds on
+    every path, including a server that answers out of order and a caller
+    that calls twice. Writing to an in-memory `Cursor<Vec<u8>>` is a fair
+    example; a value set "earlier in setup" usually isn't.
+  - **`debug_assert!` is for checks of our own logic**, never of received
+    data: a debug build must not be easier to crash than a release one.
+  - Tests, `#[cfg(test)]` helpers and proc macros (which panic at compile
+    time) may panic freely.
 - **Stop must not depend on a loop making progress.** A loop can be blocked
   in a read, or in a write to a peer that stopped reading. `stop()` ends it
   from outside: async races each whole loop step against the cancellation
