@@ -42,15 +42,13 @@ impl FileId {
 impl From<[u8; 16]> for FileId {
     fn from(data: [u8; 16]) -> Self {
         let mut cursor = Cursor::new(data);
-        Self::read_le(&mut cursor).unwrap()
+        Self::read_le(&mut cursor).expect("a FileId is two u64s: exactly the 16 bytes given")
     }
 }
 
 impl From<Guid> for FileId {
     fn from(guid: Guid) -> Self {
-        let mut cursor = Cursor::new(Vec::new());
-        guid.write_le(&mut cursor).unwrap();
-        <Self as From<[u8; 16]>>::from(cursor.into_inner().try_into().unwrap())
+        <[u8; 16]>::from(guid).into()
     }
 }
 
