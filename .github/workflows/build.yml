@@ -105,16 +105,56 @@ jobs:
   semver:
     # Fails when a published crate's public API breaks without the version
     # bump semver requires (0.x: a minor bump), compared with crates.io.
+    # Each threading mode is its own build (maybe_async gives the sync modes a
+    # different API), so every mode is checked with the widest feature set it
+    # builds with. Left out: rdma (not ready), ksmbd-multichannel-compat, and
+    # the test-*/__* internals. quic builds only with async.
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: async
+            smb_extra: ",quic"
+            transport: "async,netbios-transport,quic"
+            rpc_group: default-features
+          - mode: multi_threaded
+            smb_extra: ""
+            transport: "is_sync,netbios-transport"
+            rpc_group: only-explicit-features
+            rpc_features: is_sync
+          # smb-transport and smb-rpc build the same in both sync modes.
+          - mode: single_threaded
+            smb_extra: ""
     steps:
       - uses: actions/checkout@v4
-      - name: Check semver
+      - name: smb/${{ matrix.mode }}
         uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
-          # The published library crates, without the derive and test-helper crates.
-          package: smb,smb-msg,smb-dtyp,smb-fscc,smb-rpc,smb-transport
-          # `smb` needs exactly one threading mode; its defaults pick `async`.
-          feature-group: default-features
+          package: smb
+          feature-group: only-explicit-features
+          features: "${{ matrix.mode }},sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport${{ matrix.smb_extra }}"
+      - name: smb-transport/${{ matrix.mode }}
+        if: ${{ matrix.transport }}
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          package: smb-transport
+          feature-group: only-explicit-features
+          features: ${{ matrix.transport }}
+      - name: smb-rpc/${{ matrix.mode }}
+        if: ${{ matrix.rpc_group }}
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          package: smb-rpc
+          feature-group: ${{ matrix.rpc_group }}
+          features: ${{ matrix.rpc_features }}
+      # No threading mode; smb-msg's defaults already enable all its features.
+      - name: smb-msg, smb-dtyp, smb-fscc
+        if: ${{ matrix.mode == 'async' }}
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          package: smb-msg,smb-dtyp,smb-fscc
+          feature-group: all-features
 
   publish:
     runs-on: ubuntu-latest
