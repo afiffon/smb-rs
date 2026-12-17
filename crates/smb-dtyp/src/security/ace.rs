@@ -93,6 +93,8 @@ pub struct ACE {
     pub ace_flags: AceFlags,
     #[bw(calc = PosMarker::default())]
     #[br(temp)]
+    // MS-DTYP 2.4.4.1: AceSize includes the ACE_HEADER.
+    #[br(assert(_ace_size.value as u64 >= Self::HEADER_SIZE, "AceSize {} is smaller than the ACE header ({} bytes)", _ace_size.value, Self::HEADER_SIZE))]
     _ace_size: PosMarker<u16>,
     #[br(args(ace_type))]
     #[br(map_stream = |s| s.take_seek(_ace_size.value as u64 - Self::HEADER_SIZE))]
