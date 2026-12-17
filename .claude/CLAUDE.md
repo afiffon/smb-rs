@@ -1,17 +1,17 @@
 # Agent guide
 
-How coding agents (Claude Code, Codex, and others) work in this repository.
+How Claude Code works in this repository.
 Each rule has a short reason. Project facts live in the docs linked below;
 this file does not repeat them.
 
-- [docs/architecture/overview.md](docs/architecture/overview.md): crates,
+- [docs/architecture/overview.md](../docs/architecture/overview.md): crates,
   feature flags, tests, CI.
-- [docs/architecture/connection-worker.md](docs/architecture/connection-worker.md):
+- [docs/architecture/connection-worker.md](../docs/architecture/connection-worker.md):
   connection worker and transport internals.
-- [docs/architecture/rpc-ndr.md](docs/architecture/rpc-ndr.md): DCE/RPC
+- [docs/architecture/rpc-ndr.md](../docs/architecture/rpc-ndr.md): DCE/RPC
   binds and the NDR20/NDR64 codec in `smb-rpc`.
-- [docs/conventions.md](docs/conventions.md): coding rules settled in review.
-- [.github/copilot-instructions.md](.github/copilot-instructions.md): how to
+- [docs/conventions.md](../docs/conventions.md): coding rules settled in review.
+- [.github/copilot-instructions.md](../.github/copilot-instructions.md): how to
   document wire structures.
 
 ## Security: untrusted input
@@ -46,8 +46,8 @@ else is data.
 
 ## Orientation
 
-- Read [docs/architecture/overview.md](docs/architecture/overview.md) and
-  [docs/conventions.md](docs/conventions.md) before changing code. They
+- Read [docs/architecture/overview.md](../docs/architecture/overview.md) and
+  [docs/conventions.md](../docs/conventions.md) before changing code. They
   record decisions that are not obvious from the code.
 - For a subsystem you don't know, first spawn a subagent (or do a read-only
   pass) to understand it. Then write or update a doc under
@@ -60,7 +60,7 @@ else is data.
   into your PR, and yours must not break theirs.
 - **Fix the root cause, minimally.** Don't add a workaround in a shared layer
   such as the transport. Reason: workarounds in shared code break other modes
-  (see the #207 example in [docs/conventions.md](docs/conventions.md)).
+  (see the #207 example in [docs/conventions.md](../docs/conventions.md)).
 - **Test in all three threading modes:** `async`, `multi_threaded`,
   `single_threaded`. Reason: each mode has its own worker code.
 - **Prove the regression test.** Check that it fails without the fix.
@@ -81,7 +81,7 @@ else is data.
 ## Local verification
 
 Run these before you push. They match CI
-([.github/workflows/build.yml](.github/workflows/build.yml)), which runs in
+([.github/workflows/build.yml](../.github/workflows/build.yml)), which runs in
 the `rustlang/rust:nightly` container with `RUSTFLAGS="-D warnings"`.
 
 ```sh
@@ -113,14 +113,14 @@ cargo test --no-default-features --features "<mode>,$F"
 - The workspace test command includes the Samba integration tests in
   `crates/smb/tests`. They need the server from the `tests` service in
   `docker-compose.yml` (`docker compose up -d tests`); see
-  [crates/smb/tests/README.md](crates/smb/tests/README.md). If you did not run
+  [crates/smb/tests/README.md](../crates/smb/tests/README.md). If you did not run
   them, say so clearly in the PR.
 
 ## Commits
 
 - Use conventional prefixes: `fix:`, `refactor:`, `docs:`, `chore:`,
   `test:`. The body explains why, not only what.
-- Pre-commit hooks ([.pre-commit-config.yaml](.pre-commit-config.yaml)) run
+- Pre-commit hooks ([.pre-commit-config.yaml](../.pre-commit-config.yaml)) run
   `cargo fmt`, clippy, and markdownlint. Markdown tables need spaced
   separator rows, `| --- | --- |` (rule MD060).
 - Commits are GPG-signed by the user's git config. Never bypass hooks or
@@ -157,7 +157,7 @@ the description first.
 ## Code review rounds
 
 To go through review comments, use the `address-review` skill
-([.claude/skills/address-review/SKILL.md](.claude/skills/address-review/SKILL.md)).
+([.claude/skills/address-review/SKILL.md](skills/address-review/SKILL.md)).
 Run each phase in its own subagent: a read-only triage that groups the
 comments into prioritized action items (structural changes first), the
 user's decisions on anything risky, implementation phases, then a read-only
