@@ -19,6 +19,8 @@ pub enum CryptoError {
     UnsupportedEncryptionAlgorithm(EncryptionCipher),
     #[error("Unsupported signing algorithm")]
     UnsupportedSigningAlgorithm(SigningAlgorithmId),
+    #[error("Signing finalized without starting a signing session for the message")]
+    SigningNotStarted,
     #[cfg(any(
         feature = "encrypt_aes128ccm",
         feature = "encrypt_aes256ccm",

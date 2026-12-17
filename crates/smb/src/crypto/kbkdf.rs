@@ -24,9 +24,9 @@ pub fn kbkdf_hmacsha256(
                 .with_context(context)
                 .build(),
         )
-        // Derivation may only fail with invalid data lengths,
-        // which is expected to be correct here.
-        .expect("Caller must derive with correct parameters!");
+        // Derivation only fails when the output needs more PRF rounds than the counter
+        // can count. Both sizes are fixed here: one HMAC-SHA256 round gives the 16 bytes.
+        .expect("a 16-byte key takes one HMAC-SHA256 round, well within the 32-bit counter");
 
     Ok(result.into())
 }
