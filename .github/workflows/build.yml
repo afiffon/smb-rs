@@ -102,6 +102,20 @@ jobs:
         run: |
           cargo build --no-default-features --features "single_threaded,${COMMON_FEATURES}"
 
+  semver:
+    # Fails when a published crate's public API breaks without the version
+    # bump semver requires (0.x: a minor bump), compared with crates.io.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check semver
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          # The published library crates, without the derive and test-helper crates.
+          package: smb,smb-msg,smb-dtyp,smb-fscc,smb-rpc,smb-transport
+          # `smb` needs exactly one threading mode; its defaults pick `async`.
+          feature-group: default-features
+
   publish:
     runs-on: ubuntu-latest
     container:
