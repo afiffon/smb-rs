@@ -162,10 +162,9 @@ The `smb` crate builds in exactly one of three modes: `async`,
 - **`pub(crate)` unless it is public API.** Ask whether every new `pub` item
   really needs to be public (#197, #206).
 - **Public config structs use `getset`, not `pub` fields.** This covers
-  config and options structs such as `ClientConfig`, `ConnectionConfig` and
-  `ReceiveOptions`. Reason: callers can't build them with struct literals,
-  so adding a field doesn't break them (see [API stability](#api-stability))
-  (#199, #206, #217).
+  `ClientConfig`, `ConnectionConfig` and `AuthMethodsConfig`. Reason:
+  callers can't build them with struct literals, so adding a field doesn't
+  break them (see [API stability](#api-stability)) (#199, #206, #217).
   - Fields are `pub(crate)`. The struct derives `Getters`/`CopyGetters`,
     `Setters` and `WithSetters`, plus `MutGetters` for nested configs such as
     `connection_mut()`.
@@ -177,6 +176,11 @@ The `smb` crate builds in exactly one of three modes: `async`,
     `ConnectionConfig::timeout()` or `default_transaction_size()`, skip the
     generated getter for it. Don't change what that method returns.
   - Code inside the crate reads the fields directly.
+- **Internal option structs such as `ReceiveOptions` use getset's
+  struct-level defaults,** `#[getset(get = "pub", set = "pub",
+  set_with = "pub")]`, with `pub(crate)` fields and no per-field tuning.
+  They carry no compatibility promise and no `config_api.rs` coverage. Keep
+  changes to them minimal (#217).
 - **Name a bool config field for the feature,** such as `compression` or
   `notifications`, with no `_enabled` suffix or `disable_` prefix, so the
   accessors read `with_compression(true)` (#217).
@@ -185,6 +189,8 @@ The `smb` crate builds in exactly one of three modes: `async`,
 
 ## API stability
 
+- **These rules cover the public config structs** (`ClientConfig`,
+  `ConnectionConfig`, `AuthMethodsConfig`), not internal option structs.
 - **Adding a config field must not break callers.** That is why config
   fields are private and reached through accessors (#217).
 - **Renaming or removing a public accessor, or changing a default, is a

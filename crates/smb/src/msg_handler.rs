@@ -174,34 +174,27 @@ impl Default for AsyncMessageIds {
 ///    .with_status(&[Status::Success])
 ///    .with_cmd(Some(Command::Negotiate));
 /// ```
-#[derive(
-    Debug, Clone, getset::Getters, getset::CopyGetters, getset::Setters, getset::WithSetters,
-)]
-#[getset(set = "pub", set_with = "pub")]
+#[derive(Debug, Clone, getset::Getters, getset::Setters, getset::WithSetters)]
+#[getset(get = "pub", set = "pub", set_with = "pub")]
 pub struct ReceiveOptions<'a> {
     /// The expected status(es) of the received message.
     /// If the received message has a different status, an error will be returned.
-    #[getset(get_copy = "pub")]
     pub(crate) status: &'a [Status],
 
     /// Skip matching the response status against [`Self::status`]. Defaults to false.
     /// Channel handlers use this to defer the connection's status check until after
     /// session protection has been verified. This does not skip authentication.
-    #[getset(get_copy = "pub")]
     pub(crate) skip_status_check: bool,
 
     /// If set, this command will be checked against the received command.
     /// If not set, no check will be performed.
-    #[getset(get_copy = "pub")]
     pub(crate) cmd: Option<Command>,
 
     /// When receiving a message, only messages with this msg_id will be returned.
     /// This is mostly used for async message handling, where the client is waiting for a specific message.
-    #[getset(get_copy = "pub")]
     pub(crate) msg_id: u64,
 
     /// The channel ID to receive messages from, if any.
-    #[getset(get_copy = "pub")]
     pub(crate) channel_id: Option<u32>,
 
     /// Whether to allow (and wait for) async responses.
@@ -211,30 +204,25 @@ pub struct ReceiveOptions<'a> {
     /// the async response with status other than [`Status::Pending`].
     ///
     /// When using crate feature `async`, see [`async_cancel`][Self::async_cancel].
-    #[getset(get_copy = "pub")]
     pub(crate) allow_async: bool,
 
     #[cfg(feature = "async")]
     /// An optional cancellation token to cancel the receive operation,
     /// if it's an async operation.
-    #[getset(get = "pub")]
     pub(crate) async_cancel: Option<CancellationToken>,
 
     #[cfg(not(feature = "async"))]
     /// An atomic boolean flag to cancel the receive operation,
     /// if it's an async operation.
-    #[getset(get = "pub")]
     pub(crate) async_cancel: Option<Arc<AtomicBool>>,
 
     /// An optional atomic u64 to update with a message ID + async ID that is being
     /// waited for. This is useful for tracking the async message ID
     /// across multiple threads.
-    #[getset(get = "pub")]
     pub(crate) async_msg_ids: Option<Arc<AsyncMessageIds>>,
 
     /// A timeout for the receive operation.
     /// If not set, the default timeout of the connection is used.
-    #[getset(get_copy = "pub")]
     pub(crate) timeout: Option<std::time::Duration>,
 }
 

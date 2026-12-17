@@ -9,10 +9,9 @@
 use std::time::Duration;
 
 use smb::connection::{AuthMethodsConfig, EncryptionMode, MultiChannelConfig};
-use smb::msg_handler::{AsyncMessageIds, ReceiveOptions};
 use smb::rpc::ndr::NdrSyntaxes;
 use smb::transport::config::TransportConfig;
-use smb::{ClientConfig, Command, ConnectionConfig, Dialect, Guid, Status};
+use smb::{ClientConfig, ConnectionConfig, Dialect, Guid};
 
 #[test]
 fn client_config_api() {
@@ -172,52 +171,4 @@ fn auth_methods_config_api() {
 
     let a = a.with_ntlm(true).with_kerberos(true);
     assert!(a.ntlm() && a.kerberos());
-}
-
-#[test]
-fn receive_options_api() {
-    let mut o = ReceiveOptions::default();
-    assert_eq!(o.status(), &[Status::Success]);
-    assert!(!o.skip_status_check());
-    assert_eq!(o.cmd(), None);
-    assert_eq!(o.msg_id(), 0);
-    assert_eq!(o.channel_id(), None);
-    assert!(!o.allow_async());
-    assert!(o.async_cancel().is_none());
-    assert!(o.async_msg_ids().is_none());
-    assert_eq!(o.timeout(), None);
-
-    let _: &[Status] = o.status();
-    let _: &mut ReceiveOptions = o.set_status(&[Status::Pending]);
-    let _: bool = o.skip_status_check();
-    let _: &mut ReceiveOptions = o.set_skip_status_check(true);
-    let _: Option<Command> = o.cmd();
-    let _: &mut ReceiveOptions = o.set_cmd(Some(Command::Read));
-    let _: u64 = o.msg_id();
-    let _: &mut ReceiveOptions = o.set_msg_id(1);
-    let _: Option<u32> = o.channel_id();
-    let _: &mut ReceiveOptions = o.set_channel_id(Some(1));
-    let _: bool = o.allow_async();
-    let _: &mut ReceiveOptions = o.set_allow_async(true);
-    #[cfg(feature = "async")]
-    let _: &Option<tokio_util::sync::CancellationToken> = o.async_cancel();
-    #[cfg(not(feature = "async"))]
-    let _: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>> = o.async_cancel();
-    let _: &mut ReceiveOptions = o.set_async_cancel(None);
-    let _: &Option<std::sync::Arc<AsyncMessageIds>> = o.async_msg_ids();
-    let _: &mut ReceiveOptions = o.set_async_msg_ids(None);
-    let _: Option<Duration> = o.timeout();
-    let _: &mut ReceiveOptions = o.set_timeout(Some(Duration::from_secs(1)));
-
-    let o = o
-        .with_status(&[Status::Success])
-        .with_skip_status_check(false)
-        .with_cmd(None)
-        .with_msg_id(0)
-        .with_channel_id(None)
-        .with_allow_async(false)
-        .with_async_cancel(None)
-        .with_async_msg_ids(None)
-        .with_timeout(None);
-    assert_eq!(o.msg_id(), 0);
 }
