@@ -89,32 +89,42 @@ impl SetInfoData {
     /// Validates that the info class and data combination are compatible before
     /// creating the request structure.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the info class and data type combination is invalid
+    /// Returns [`SmbMsgError::UnexpectedContent`](crate::SmbMsgError::UnexpectedContent)
+    /// if the info class and data type combination is invalid
     /// (e.g., File class with FileSystem data).
     pub fn to_req(
         self,
         info_class: SetInfoClass,
         file_id: FileId,
         additional_info: AdditionalInfo,
-    ) -> SetInfoRequest {
+    ) -> Result<SetInfoRequest, crate::SmbMsgError> {
         // Validate the info class and data combination
         // to ensure they are compatible.
-        match (&info_class, &self) {
-            (SetInfoClass::File(_), SetInfoData::File(_)) => {}
-            (SetInfoClass::FileSystem(_), SetInfoData::FileSystem(_)) => {}
-            (SetInfoClass::Security(_), SetInfoData::Security(_)) => {}
-            (SetInfoClass::Quota(_), SetInfoData::Quota(_)) => {}
-            _ => panic!("Invalid info class and data combination"),
+        let expected = match (&info_class, &self) {
+            (SetInfoClass::File(_), SetInfoData::File(_))
+            | (SetInfoClass::FileSystem(_), SetInfoData::FileSystem(_))
+            | (SetInfoClass::Security(_), SetInfoData::Security(_))
+            | (SetInfoClass::Quota(_), SetInfoData::Quota(_)) => None,
+            (SetInfoClass::File(_), _) => Some("File"),
+            (SetInfoClass::FileSystem(_), _) => Some("FileSystem"),
+            (SetInfoClass::Security(_), _) => Some("Security"),
+            (SetInfoClass::Quota(_), _) => Some("Quota"),
+        };
+        if let Some(expected) = expected {
+            return Err(crate::SmbMsgError::UnexpectedContent {
+                actual: self.name(),
+                expected,
+            });
         }
 
-        SetInfoRequest {
+        Ok(SetInfoRequest {
             info_class,
             additional_information: additional_info,
             file_id,
             data: self,
-        }
+        })
     }
 }
 
@@ -168,5 +178,22 @@ mod tests {
         assert!(ea(&"a".repeat(u8::MAX as usize + 1), vec![]).is_err());
         assert!(ea("a", vec![0; u16::MAX as usize + 1]).is_err());
         assert!(ea(&"a".repeat(u8::MAX as usize), vec![0; u16::MAX as usize]).is_ok());
+    }
+
+    #[test]
+    fn to_req_mismatched_class_and_data_is_error() {
+        let data = SetInfoData::from(ChainedItemList::<FileQuotaInformation>::default());
+        let result = data.to_req(
+            SetInfoClass::Security(Default::default()),
+            FileId::EMPTY,
+            AdditionalInfo::new(),
+        );
+        assert!(matches!(
+            result,
+            Err(SmbMsgError::UnexpectedContent {
+                actual: "Quota",
+                expected: "Security",
+            })
+        ));
     }
 }

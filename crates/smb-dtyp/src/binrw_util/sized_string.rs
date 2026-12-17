@@ -159,6 +159,12 @@ impl<T> core::ops::DerefMut for BaseSizedString<T> {
 /// Note: there's no support for locales in this structure.
 pub type SizedAnsiString = BaseSizedString<u8>;
 
+/// Converts an ASCII string.
+///
+/// # Panics
+///
+/// Panics if `s` is not ASCII. Use [`FromIterator<u8>`] (for example
+/// `s.bytes().collect()`) to build a string from arbitrary single-byte data.
 impl From<&str> for SizedAnsiString {
     fn from(s: &str) -> Self {
         assert!(s.is_ascii(), "String must be ASCII");

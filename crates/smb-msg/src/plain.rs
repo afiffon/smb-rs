@@ -142,9 +142,12 @@ impl RequestContent {
 
 impl ResponseContent {
     /// Get the command associated with this content.
-    pub fn associated_cmd(&self) -> Command {
+    ///
+    /// Returns `None` for [`ResponseContent::Error`]: an error response
+    /// can answer any command (MS-SMB2 2.2.2).
+    pub fn associated_cmd(&self) -> Option<Command> {
         use ResponseContent::*;
-        match self {
+        Some(match self {
             $(
                 $cmd(_) => Command::$cmd,
             )*
@@ -154,8 +157,8 @@ impl ResponseContent {
             | LeaseBreakNotify(_)
             | LeaseBreak(_) => Command::OplockBreak,
             ServerToClientNotification(_) => Command::ServerToClientNotification,
-            Error(_) => panic!("Error has no matching command!"),
-        }
+            Error(_) => return None,
+        })
     }
 }
 
@@ -290,11 +293,6 @@ macro_rules! make_plain {
         }
 
         impl [<Plain $suffix>] {
-            pub fn new(content: [<$suffix Content>]) -> [<Plain $suffix>] {
-                let cmd = content.associated_cmd();
-                Self::new_with_command(content, cmd)
-            }
-
             pub fn new_with_command(content: [<$suffix Content>], command: Command) -> [<Plain $suffix>] {
                 [<Plain $suffix>] {
                     // default is a sync command, so `tree_id` must be set, and `HeaderFlags::async_command` is false
@@ -321,3 +319,47 @@ macro_rules! make_plain {
 
 make_plain!(Request, false, smb_request_binrw);
 make_plain!(Response, true, smb_response_binrw);
+
+impl PlainRequest {
+    pub fn new(content: RequestContent) -> PlainRequest {
+        let cmd = content.associated_cmd();
+        Self::new_with_command(content, cmd)
+    }
+}
+
+impl PlainResponse {
+    /// Creates a response whose header command is the one associated with `content`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SmbMsgError::UnexpectedContent`] for [`ResponseContent::Error`],
+    /// which has no associated command: use [`PlainResponse::new_with_command`]
+    /// with the command the error answers.
+    pub fn new(content: ResponseContent) -> crate::Result<PlainResponse> {
+        let cmd = content
+            .associated_cmd()
+            .ok_or(SmbMsgError::UnexpectedContent {
+                actual: content.content_name(),
+                expected: "a response content with an associated command",
+            })?;
+        Ok(Self::new_with_command(content, cmd))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_response_has_no_associated_cmd() {
+        let content = ResponseContent::Error(ErrorResponse { error_data: vec![] });
+        assert_eq!(content.associated_cmd(), None);
+        assert!(matches!(
+            PlainResponse::new(content),
+            Err(SmbMsgError::UnexpectedContent {
+                actual: "Error",
+                ..
+            })
+        ));
+    }
+}

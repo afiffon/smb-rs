@@ -140,6 +140,11 @@ impl AceValue {
     }
 
     $(
+        #[doc = concat!("Returns the inner [`", stringify!($val), "`] of an [`AceValue::", stringify!($type), "`].")]
+        ///
+        /// # Panics
+        ///
+        #[doc = concat!("Panics if this is not an [`AceValue::", stringify!($type), "`]. Use [`AceValue::as_", stringify!([<$type:snake>]), "`] to get an [`Option`] instead.")]
         pub fn [<unwrap_ $type:snake>](&self) -> &$val {
             match self {
                 AceValue::$type(v) => v,
