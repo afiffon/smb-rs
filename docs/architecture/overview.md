@@ -134,8 +134,16 @@ cargo test -p smb-msg --features both --no-default-features
   and `cargo doc`.
 - `build` job: Ubuntu and Windows, Rust 1.93 and stable, building all three
   modes with `Cargo.lock` removed.
-- `publish`: on `v*` tags, checks that the tag matches the Cargo version, then
-  runs `cargo publish --workspace`.
+- `semver` job: runs `scripts/semver-checks.sh` (cargo-semver-checks against
+  the last crates.io release, `smb` once per threading mode) with a pinned
+  `cargo-semver-checks`. It runs only on `v*` tags and manual
+  (`workflow_dispatch`) runs, not on PRs. To skip it, dispatch the workflow
+  with `skip_semver`. Run the script locally before a release
+  (`cargo install cargo-semver-checks --locked`, then
+  `./scripts/semver-checks.sh`).
+- `publish`: on `v*` tags, after `test`, `build` and `semver` (which may be
+  skipped), checks that the tag matches the Cargo version, then runs
+  `cargo publish --workspace`.
 
 ## Conventions
 

@@ -206,9 +206,11 @@ The `smb` crate builds in exactly one of three modes: `async`,
   field or accessor.** It calls each accessor with explicit types and checks
   the defaults, so a removal, a type change or a new default fails it.
   Additions don't (#217).
-- **CI runs `cargo-semver-checks`** on the published crates against their
-  last release. A reported break needs a version bump, or a reason in the
-  PR (#217).
+- **`scripts/semver-checks.sh` runs before publishing.** It checks the
+  published crates against their last release, and CI runs it on `v*` tags.
+  Run it locally before a release. A reported break needs a version bump; to
+  publish anyway, dispatch the workflow with `skip_semver` and record why
+  (#217).
 
 ## Features and configuration
 
