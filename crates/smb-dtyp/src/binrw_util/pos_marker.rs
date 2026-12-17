@@ -95,12 +95,11 @@ where
         endian: binrw::Endian,
         args: Self::Args<'_>,
     ) -> BinResult<()> {
-        self.pos
-            .set(writer.stream_position()?)
-            .map_err(|_| binrw::error::Error::Custom {
-                pos: writer.stream_position().unwrap(),
-                err: Box::new("PosMarker has already been written to"),
-            })?;
+        let pos = writer.stream_position()?;
+        self.pos.set(pos).map_err(|_| binrw::error::Error::Custom {
+            pos,
+            err: Box::new("PosMarker has already been written to"),
+        })?;
         T::default().write_options(writer, endian, args)
     }
 }
@@ -125,11 +124,12 @@ where
         W: binrw::io::Write + binrw::io::Seek,
     {
         let return_to = writer.stream_position()?;
-        writer.seek(SeekFrom::Start(self.get_pos()?))?;
+        let pos = self.get_pos()?;
+        writer.seek(SeekFrom::Start(pos))?;
         value
             .try_into()
             .map_err(|_| binrw::error::Error::Custom {
-                pos: self.get_pos().unwrap(),
+                pos,
                 err: Box::new("Error converting value to T"),
             })?
             .write_options(writer, endian, ())?;
