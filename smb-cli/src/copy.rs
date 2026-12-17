@@ -107,13 +107,6 @@ impl CopyFile {
             _ => (),
         }
 
-        // Remote to/from local file copy
-        // Initialize multi-channel if possible
-        const R2L_L2R_WORKERS_NO_MC: usize = 16;
-        if !client.config().connection().multichannel().is_enabled() {
-            return Ok(HashMap::from([(None, R2L_L2R_WORKERS_NO_MC)]));
-        }
-
         let remote_address = match &self.path {
             Remote(p) => p,
             Local(_) => match &to.path {
@@ -121,6 +114,24 @@ impl CopyFile {
                 Local(_) => unreachable!(),
             },
         };
+
+        // Remote to/from local file copy
+        // Use multi-channel only if both the config and the server allow it.
+        // The connection is already negotiated here (the remote file is open).
+        const R2L_L2R_WORKERS_NO_MC: usize = 16;
+        if !client.config().connection().multichannel().is_enabled() {
+            log::debug!("Multi-channel is disabled in the config");
+            return Ok(HashMap::from([(None, R2L_L2R_WORKERS_NO_MC)]));
+        }
+        let server_mc = client
+            .get_connection(remote_address.server())
+            .await?
+            .conn_info()
+            .is_some_and(|info| info.negotiation.caps.multi_channel());
+        if !server_mc {
+            log::debug!("Server did not negotiate multi-channel");
+            return Ok(HashMap::from([(None, R2L_L2R_WORKERS_NO_MC)]));
+        }
 
         let channels = client.get_channels(remote_address).await?;
 
