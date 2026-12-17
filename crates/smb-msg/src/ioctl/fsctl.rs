@@ -258,7 +258,7 @@ pub struct SrvRequestResumeKey {
     #[br(temp)]
     context_length: u32,
     /// The context extended information. This should always be set to empty according to the specification.
-    #[br(count = context_length)]
+    #[br(parse_with = read_bytes_exact, args(u64::from(context_length)))]
     #[bw(assert(context.len() == context_length as usize))]
     pub context: Vec<u8>,
 }
@@ -339,7 +339,7 @@ pub struct SrvHashRetrieveHashBased {
     reserved: u32,
     /// A variable-length buffer that contains the retrieved portion of the Content Information File.
     /// TODO: Parse as Content Information File as specified in MS-PCCRC section 2.3.
-    #[br(count = buffer_length)]
+    #[br(parse_with = read_bytes_exact, args(u64::from(buffer_length)))]
     blob: Vec<u8>,
 }
 
@@ -363,7 +363,7 @@ pub struct SrvHashRetrieveFileBased {
     reserved: u32,
     /// A variable-length buffer that contains the retrieved portion of the Content Information File.
     /// TODO: Parse as Content Information File as specified in MS-PCCRC section 2.4.
-    #[br(count = buffer_length)]
+    #[br(parse_with = read_bytes_exact, args(u64::from(buffer_length)))]
     pub buffer: Vec<u8>,
 }
 
@@ -574,7 +574,7 @@ pub struct SetReparsePointRequest {
     #[br(if(reparse_tag & 0x80000000 == 0))]
     pub reparse_guid: Option<Guid>,
     /// Reparse-specific data for the reparse point
-    #[br(count = reparse_data_length)]
+    #[br(parse_with = read_bytes_exact, args(u64::from(reparse_data_length)))]
     pub reparse_data: Vec<u8>,
 }
 
@@ -629,7 +629,7 @@ pub struct PipePeekResponse {
     /// Specifies the length of the first message available in the pipe if the pipe has been created as a message-type pipe. Otherwise, this field is 0.
     pub message_length: u32,
     /// The data from the pipe.
-    #[br(count = read_data_available as u64)]
+    #[br(parse_with = read_bytes_exact, args(u64::from(read_data_available)))]
     pub data: Vec<u8>,
 }
 

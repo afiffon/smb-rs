@@ -50,7 +50,7 @@ pub struct ErrorResponseContext {
     /// An identifier for the error context
     pub error_id: ErrorId,
     /// Variable-length error data formatted according to the ErrorId
-    #[br(count = _error_data_length)]
+    #[br(parse_with = read_bytes_exact, args(u64::from(_error_data_length)))]
     pub error_data: Vec<u8>,
 }
 

@@ -220,7 +220,7 @@ pub struct IoctlResponse {
 
     /// Output data buffer containing results of the FSCTL/IOCTL operation
     #[br(seek_before = SeekFrom::Start(output_offset.value.into()))]
-    #[br(count = output_count)]
+    #[br(parse_with = read_bytes_exact, args(u64::from(output_count)))]
     #[bw(write_with = PosMarker::write_aoff, args(&output_offset))]
     pub out_buffer: Vec<u8>,
 }
