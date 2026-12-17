@@ -87,9 +87,15 @@ the `rustlang/rust:nightly` container with `RUSTFLAGS="-D warnings"`.
 ```sh
 cargo fmt --check
 
+# The feature list is COMMON_FEATURES in build.yml.
+F="sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport"
+
 # clippy, once per mode: async, multi_threaded, single_threaded
 RUSTFLAGS="-D warnings" cargo +nightly clippy --no-default-features \
-  --features "<mode>,sign,encrypt,compress,kerberos" -- -Dclippy::all
+  --features "<mode>,$F" -- -Dclippy::all
+
+# smb without optional features, once per mode
+RUSTFLAGS="-D warnings" cargo check -p smb --no-default-features --features <mode>
 
 # unit tests, once per mode
 cargo test -p smb --no-default-features --features <mode> --lib
@@ -99,7 +105,7 @@ cargo test -p smb-transport --lib
 cargo test -p smb-transport --no-default-features --features is_sync,netbios-transport --lib
 
 # CI's workspace test command, once per mode (needs the Samba server)
-cargo test --no-default-features --features "<mode>,sign,encrypt,compress,kerberos,posix"
+cargo test --no-default-features --features "<mode>,$F"
 ```
 
 - If `target/` holds stale build errors (for example from another agent's

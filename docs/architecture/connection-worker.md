@@ -776,5 +776,5 @@ cargo test -p smb-transport --no-default-features --features is_sync,netbios-tra
 Full CI-equivalent run (needs Samba; see `.github/workflows/build.yml`):
 
 ```sh
-cargo test --no-default-features --features "<async|multi_threaded|single_threaded>,sign,encrypt,compress,kerberos,posix" -- --nocapture
+cargo test --no-default-features --features "<async|multi_threaded|single_threaded>,sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport" -- --nocapture
 ```

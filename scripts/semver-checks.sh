@@ -19,7 +19,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-SMB_FEATURES="sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport"
+# CI passes the workflow's COMMON_FEATURES (.github/workflows/build.yml); the
+# default is for local runs and must match that list.
+SMB_FEATURES="${COMMON_FEATURES:-sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport}"
 
 check() {
     echo "==> cargo semver-checks $*"

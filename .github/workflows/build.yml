@@ -19,7 +19,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  COMMON_FEATURES: "sign,encrypt,compress,kerberos"
+  # Features every job enables besides the threading mode. Not here: quic
+  # (async only; the test job adds it), rdma (not ready),
+  # ksmbd-multichannel-compat (a server bug workaround), and the test-*/__*
+  # internals. scripts/semver-checks.sh defaults to the same list.
+  COMMON_FEATURES: "sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport"
 
 jobs:
   test:
@@ -67,13 +71,18 @@ jobs:
       - name: Build/${{ matrix.compile_features }}
         run: |
           cargo build --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}"
+      # The steps above enable every optional feature; this one checks that
+      # smb also builds without them (docs/conventions.md, #205).
+      - name: Minimal features/${{ matrix.compile_features }}
+        run: |
+          cargo check -p smb --no-default-features --features ${{ matrix.compile_features }}
       - name: Tests/${{ matrix.compile_features }}
         run: |
           cargo test -p smb-msg --features server --no-default-features -- --nocapture
           cargo test -p smb-msg --features both --no-default-features -- --nocapture
 
           # Full client tests with all features
-          cargo test --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES},posix" -- --nocapture
+          cargo test --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" -- --nocapture
       - name: Doc/${{ matrix.compile_features }}
         run: |
           cargo doc --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" --no-deps

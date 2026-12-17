@@ -223,7 +223,12 @@ The `smb` crate builds in exactly one of three modes: `async`,
   Prefer a mode enum (`Disabled`, `Enabled`, `Required`) over a boolean when
   "required" is a meaningful choice (#197).
 - **Build without optional features.** Make sure the crate builds and tests
-  pass with a relevant feature disabled, not only with defaults (#205).
+  pass with a relevant feature disabled, not only with defaults (#205). CI
+  checks `smb` with only the threading mode enabled.
+- **CI enables `COMMON_FEATURES` in every job that takes a feature list.**
+  Add a new stable optional feature to that list in
+  `.github/workflows/build.yml` and to the default in
+  `scripts/semver-checks.sh` (#217).
 
 ## Panics and shutdown
 
@@ -306,7 +311,8 @@ The `smb` crate builds in exactly one of three modes: `async`,
 
 - `cargo fmt --check`.
 - Clippy as CI runs it, per mode, on the nightly toolchain CI uses:
-  `cargo +nightly clippy --no-default-features --features "<mode>,sign,encrypt,compress,kerberos" -- -Dclippy::all`.
+  `cargo +nightly clippy --no-default-features --features "<mode>,sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport" -- -Dclippy::all`
+  (the workflow's `COMMON_FEATURES`).
   New nightly lints can break CI on code you didn't touch. Fix them in a
   separate commit.
 - Unit tests in all three modes, and `smb-transport` in sync and async mode.
