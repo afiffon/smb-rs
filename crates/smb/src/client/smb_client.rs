@@ -662,10 +662,12 @@ impl Client {
 
         let primary_conn_info = {
             let opened_conn_info = self.get_connection(unc.server()).await?;
-            opened_conn_info
-                .conn_info()
-                .expect("Primary connection must be negotiated.")
-                .clone()
+            opened_conn_info.conn_info().cloned().ok_or_else(|| {
+                Error::InvalidState(format!(
+                    "Primary connection to {} is not negotiated yet.",
+                    unc.server()
+                ))
+            })?
         };
 
         if !primary_conn_info.negotiation.caps.multi_channel() {

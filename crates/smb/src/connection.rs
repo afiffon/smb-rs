@@ -73,31 +73,20 @@ impl Connection {
     ) -> crate::Result<u32> {
         log::debug!("Binding alternate session to new connection");
 
-        if self.conn_info().is_none() {
+        let Some(conn_info) = self.conn_info() else {
             return Err(Error::InvalidState(
                 "Connection must be negotiated before binding a session.".to_string(),
             ));
-        }
+        };
 
-        if !self
-            .conn_info()
-            .as_ref()
-            .unwrap()
-            .negotiation
-            .caps
-            .multi_channel()
-        {
+        if !conn_info.negotiation.caps.multi_channel() {
             return Err(Error::InvalidState(
                 "Server does not support multichannel.".to_string(),
             ));
         }
 
         primary_session
-            .bind(
-                identity,
-                &self.handler,
-                self.handler.conn_info.get().unwrap(),
-            )
+            .bind(identity, &self.handler, conn_info)
             .await
     }
 
@@ -524,12 +513,12 @@ impl Connection {
     /// ## Notes:
     /// * Use the [`ConnectionConfig`] to configure authentication options.
     pub async fn authenticate(&self, identity: sspi::AuthIdentity) -> crate::Result<Session> {
-        let session = Session::create(
-            identity,
-            &self.handler,
-            self.handler.conn_info.get().unwrap(),
-        )
-        .await?;
+        let Some(conn_info) = self.conn_info() else {
+            return Err(Error::InvalidState(
+                "Connection must be negotiated before authenticating.".to_string(),
+            ));
+        };
+        let session = Session::create(identity, &self.handler, conn_info).await?;
         let session_handler = session.handler.weak();
         self.handler
             .sessions
@@ -876,5 +865,37 @@ impl Drop for ConnectionMessageHandler {
         tokio::task::spawn(async move {
             worker.stop().await.ok();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Connection, ConnectionConfig};
+    use crate::Error;
+    use smb_dtyp::Guid;
+
+    /// `authenticate` before `connect` (or after a failed `connect`) must
+    /// return an error, not panic on the missing negotiation state (#215).
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_authenticate_before_negotiate_is_invalid_state() {
+        let conn = Connection::build(
+            "server",
+            "127.0.0.1:445".parse().unwrap(),
+            Guid::generate(),
+            ConnectionConfig::default(),
+        )
+        .unwrap();
+        let identity = sspi::AuthIdentity {
+            username: sspi::Username::parse("user").unwrap(),
+            password: "password".to_string().into(),
+        };
+
+        let result = conn.authenticate(identity).await;
+
+        assert!(
+            matches!(result, Err(Error::InvalidState(_))),
+            "expected InvalidState, got {:?}",
+            result.err()
+        );
     }
 }
