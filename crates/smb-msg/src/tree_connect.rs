@@ -50,7 +50,7 @@ pub struct TreeConnectRequest {
 
     #[br(if(flags.extension_present()))]
     #[bw(if(!tree_connect_contexts.is_empty()))]
-    #[bw(calc = if tree_connect_contexts.is_empty() { None } else { Some(tree_connect_contexts.len().try_into().unwrap()) })]
+    #[bw(calc = if tree_connect_contexts.is_empty() { None } else { Some(tree_connect_contexts.len().try_into().expect("tree connect contexts are never added: the list is private, empty when built and at most u16::MAX when parsed")) })]
     #[br(temp)]
     tree_connect_context_count: Option<u16>,
 

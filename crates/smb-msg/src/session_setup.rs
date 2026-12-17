@@ -23,7 +23,7 @@ pub struct SessionSetupRequest {
     #[bw(calc = PosMarker::default())]
     #[br(temp)]
     __security_buffer_offset: PosMarker<u16>,
-    #[bw(calc = u16::try_from(buffer.len()).unwrap())]
+    #[bw(try_calc(u16::try_from(buffer.len())))]
     #[br(temp)]
     security_buffer_length: u16,
     /// Previously established session identifier for reconnection after network error
@@ -96,7 +96,7 @@ pub struct SessionSetupResponse {
     #[bw(calc = PosMarker::default())]
     #[br(temp)]
     _security_buffer_offset: PosMarker<u16>,
-    #[bw(calc = u16::try_from(buffer.len()).unwrap())]
+    #[bw(try_calc(u16::try_from(buffer.len())))]
     #[br(temp)]
     security_buffer_length: u16,
     #[br(count = security_buffer_length)]
@@ -169,5 +169,31 @@ mod tests {
             session_flags: SessionFlags::new(),
             buffer: hex_to_u8_array! {SETUP_RESPONSE_DATA}
         } => const_format::concatcp!("090000004800b300", SETUP_RESPONSE_DATA)
+    }
+
+    /// A security buffer longer than the u16 length field (for example a large
+    /// Kerberos ticket) must fail to serialize instead of panicking.
+    #[test]
+    #[cfg(feature = "client")]
+    fn test_setup_request_oversized_buffer() {
+        let req = SessionSetupRequest::new(
+            vec![0; u16::MAX as usize + 1],
+            SessionSecurityMode::new(),
+            SetupRequestFlags::new(),
+            NegotiateCapabilities::new(),
+        );
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        assert!(req.write_le(&mut cursor).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "server")]
+    fn test_setup_response_oversized_buffer() {
+        let resp = SessionSetupResponse {
+            session_flags: SessionFlags::new(),
+            buffer: vec![0; u16::MAX as usize + 1],
+        };
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        assert!(resp.write_le(&mut cursor).is_err());
     }
 }
