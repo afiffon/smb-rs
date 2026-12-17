@@ -100,8 +100,10 @@ SmbTransport / SmbTransportRead / SmbTransportWrite  (crates/smb-transport/src/t
    `WorkerImpl::start(transport, self.config.timeout())` (`connection.rs:233`).
    From here on the worker owns the transport.
 3. The worker is stored in `ConnectionMessageHandler.worker`
-   (`OnceCell<Arc<WorkerImpl>>`, `connection.rs:555`). SMB2 negotiate runs
-   through it. Then `negotaite_complete` (sic) configures the `Transformer`,
+   (`OnceCell<Arc<WorkerImpl>>`, `connection.rs:555`). `connect` takes
+   `&self`, so concurrent calls can all pass its "Already connected" check;
+   the first to set the cell keeps its worker, and the others stop theirs and
+   return `InvalidState`. SMB2 negotiate runs through it. Then `negotaite_complete` (sic) configures the `Transformer`,
    and unless `single_threaded`, the notification job is started
    (`connection.rs:500-505`).
 
@@ -680,8 +682,6 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
   ever waits for stays in `pending` forever.
 - `Worker::receive` panics if the async flag is set without an `async_id`
   (`worker_trait.rs:120`).
-- `negotaite_complete` `unwrap`s the transformer result
-  (`worker_trait.rs:182`).
 - The `connection/README.md` diagram names methods (`do_send`, `do_receive`)
   that do not exist. The real names are listed in this document.
 
@@ -696,6 +696,7 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
 | `slow_responses_keep_framing` (#207), `stop_on_an_idle_connection_returns_promptly`, `closed_connection_fails_fast_and_stops_cleanly` (#208): a real worker over a loopback socket | `connection/worker.rs` | all three |
 | `stop_and_close_release_waiters_and_end_both_loops`: a table of cases over a loopback socket. User stop when idle, mid-header, mid-body, and with a send blocked on a peer that doesn't read; server FIN mid-header, mid-body, and later; server RST. Each case checks that a waiting request gets `ConnectionStopped`, that `stop()` and the waiting request return within 2 s (the initial send and `queue_blocking_send` are awaited without that deadline), and that both loops end (before `stop()` when the server closed) | `parallel/tests.rs` | async + multi_threaded |
 | `concurrent_stops` (two `stop()`s at once, on an open connection and racing a server close: one `Ok`, one `InvalidState`), `drop_without_stop` (the loops still end once the server closes, and the worker and backend are freed: no reference cycle) | `parallel/tests.rs` | async + multi_threaded |
+| `test_concurrent_connect_is_invalid_state` (#215): two concurrent `connect()` calls against a loopback server that answers the SMB1 negotiate only after both arrive; one gets `InvalidState`, neither panics | `connection.rs` | all three |
 | `closed_response_channel_is_a_typed_disconnect`, `response_timeout_is_distinct_from_disconnect` | `parallel/tests.rs` | async + multi_threaded |
 | `pauses_keep_message_framing`, `shutdown_wakes_a_blocked_read`, `io_error_kinds_map_to_explicit_errors`, `read_timeout_needs_a_configured_timeout` (sync), `shutdown_handle_wakes_a_blocked_read_and_write` | `crates/smb-transport/src/tcp/transport.rs` | transport sync / async |
 | `transport_errors_convert_to_one_error_per_condition`, `io_adapters_preserve_categories_and_typed_causes` | `crates/smb/src/error.rs` | all |
