@@ -178,8 +178,8 @@ pub trait Worker: Sized + std::fmt::Debug {
     fn transformer(&self) -> &Transformer;
 
     #[maybe_async]
-    async fn negotaite_complete(&self, neg: &ConnectionInfo) {
-        self.transformer().negotiated(neg).await.unwrap();
+    async fn negotaite_complete(&self, neg: &ConnectionInfo) -> crate::Result<()> {
+        self.transformer().negotiated(neg).await
     }
 
     #[maybe_async]
