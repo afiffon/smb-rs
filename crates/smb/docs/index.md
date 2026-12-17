@@ -96,23 +96,23 @@ file.close().await?;
 
 ## Feature flags
 
-| Type            | Algorithm           |  Async  | Multi-threaded | Single-threaded | Feature Name           |
-| --------------- | ------------------- | ---| ---| --- | ---------------------- |
-| Authentication  | Kerberos            | ✅  | ✅  | ✅   | `kerberos`             |
-| Transport       | QUIC                | ✅  | ❌   | ❌    | `quic`                 |
-| **Signing**     | *                   |    |    |     | `sign`                 |
-| Signing         | HMAC_SHA256         | ✅  | ✅  | ✅   | `sign_hmac`            |
-| Signing         | AES-128-GCM         | ✅  | ✅  | ✅   | `sign_gmac`            |
-| Signing         | AES-128-CCM         | ✅  | ✅  | ✅   | `sign_cmac`            |
-| **Encryption**  | *                   |    |    |     | `encrypt`              |
-| Encryption      | AES-128-CCM         | ✅  | ✅  | ✅   | `encrypt_aes128ccm`    |
-| Encryption      | AES-128-GCM         | ✅  | ✅  | ✅   | `encrypt_aes128gcm`    |
-| Encryption      | AES-256-CCM         | ✅  | ✅  | ✅   | `encrypt_aes256ccm`    |
-| Encryption      | AES-256-GCM         | ✅  | ✅  | ✅   | `encrypt_aes256gcm`    |
-| **Compression** | *                   |    |    |     | `compress`             |
-| Compression     | LZ4                 | ✅  | ✅  | ✅   | `compress_lz4`         |
-| Compression     | Pattern_V1          | 🟡  | 🟡  | 🟡   | `compress_pattern_v1`* |
-| Compression     | LZNT1/LZ77/+Huffman | ❌  | ❌  | ❌   | -                      |
+| Type | Algorithm | Async | Multi-threaded | Single-threaded | Feature Name |
+| --- | --- | --- | --- | --- | --- |
+| Authentication | Kerberos | ✅ | ✅ | ✅ | `kerberos` |
+| Transport | QUIC | ✅ | ❌ | ❌ | `quic` |
+| **Signing** | * | | | | `sign` |
+| Signing | HMAC_SHA256 | ✅ | ✅ | ✅ | `sign_hmac` |
+| Signing | AES-128-GCM | ✅ | ✅ | ✅ | `sign_gmac` |
+| Signing | AES-128-CCM | ✅ | ✅ | ✅ | `sign_cmac` |
+| **Encryption** | * | | | | `encrypt` |
+| Encryption | AES-128-CCM | ✅ | ✅ | ✅ | `encrypt_aes128ccm` |
+| Encryption | AES-128-GCM | ✅ | ✅ | ✅ | `encrypt_aes128gcm` |
+| Encryption | AES-256-CCM | ✅ | ✅ | ✅ | `encrypt_aes256ccm` |
+| Encryption | AES-256-GCM | ✅ | ✅ | ✅ | `encrypt_aes256gcm` |
+| **Compression** | * | | | | `compress` |
+| Compression | LZ4 | ✅ | ✅ | ✅ | `compress_lz4` |
+| Compression | Pattern_V1 | 🟡 | 🟡 | 🟡 | `compress_pattern_v1`* |
+| Compression | LZNT1/LZ77/+Huffman | ❌ | ❌ | ❌ | - |
 
 * The Pattern_V1 compression algorithm currently supports in-bound decompression only.
 
