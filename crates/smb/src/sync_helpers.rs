@@ -165,6 +165,35 @@ impl<'a> Drop for SemaphorePermit<'a> {
     }
 }
 
+/// Joins every thread in `handles` and returns their results, in order.
+///
+/// It joins all of them even after one has panicked, so no thread outlives the call. If any
+/// panicked, returns [`Error::JoinError`](crate::Error::JoinError) with how many of them
+/// did, out of the total.
+#[cfg(feature = "multi_threaded")]
+pub(crate) fn join_all<T>(
+    threads: crate::error::JoinedThreads,
+    handles: impl IntoIterator<Item = JoinHandle<T>>,
+) -> crate::Result<Vec<T>> {
+    let mut results = Vec::new();
+    let mut total = 0;
+    for handle in handles {
+        total += 1;
+        if let Ok(result) = handle.join() {
+            results.push(result);
+        }
+    }
+    let failed = total - results.len();
+    if failed > 0 {
+        return Err(crate::Error::JoinError {
+            threads,
+            failed,
+            total,
+        });
+    }
+    Ok(results)
+}
+
 /// Runs `f` with the current Tokio runtime, or returns [`Error::InvalidState`](crate::Error::InvalidState)
 /// naming `what` if there is none.
 ///
@@ -205,6 +234,53 @@ mod runtime_tests {
 #[cfg(all(test, not(feature = "async")))]
 mod tests {
     use super::Semaphore;
+
+    /// `join_all` waits for every thread, also after one panicked, and counts the panics.
+    #[cfg(feature = "multi_threaded")]
+    #[test]
+    fn join_all_joins_every_thread() {
+        use super::join_all;
+        use crate::error::JoinedThreads;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let handles = vec![
+            std::thread::spawn(|| panic!("the first thread panics")),
+            std::thread::spawn({
+                let finished = finished.clone();
+                move || {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    finished.store(true, Ordering::SeqCst);
+                }
+            }),
+            std::thread::spawn(|| {}),
+        ];
+        let result = join_all(JoinedThreads::CopyThreads, handles);
+        assert!(
+            matches!(
+                result,
+                Err(crate::Error::JoinError {
+                    threads: JoinedThreads::CopyThreads,
+                    failed: 1,
+                    total: 3,
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "join_all returned before the slow thread finished"
+        );
+
+        let results = join_all(
+            JoinedThreads::WorkerThreads,
+            [std::thread::spawn(|| 1), std::thread::spawn(|| 2)],
+        );
+        assert_eq!(results.unwrap(), vec![1, 2]);
+    }
 
     #[test]
     fn add_permits_saturates() {

@@ -562,7 +562,8 @@ reading) is ended from outside.
    `ConnectionStopped`. The backend was already stopped, so the loops exit
    quietly; the receive loop calls `stop_and_fail_waiters()`, and the send
    loop calls `wtransport.shutdown()`, which is a no-op now.
-5. Both threads are joined.
+5. Both threads are joined with `sync_helpers::join_all`, which joins the
+   send thread even if the receive thread panicked.
 
 `AsyncBackend`:
 
@@ -606,7 +607,7 @@ Stop caused by the connection dying (no user stop):
 | `Error::TransportError(TransportError::ConnectTimeout(d))` | Connecting timed out. |
 | `Error::TransportError(TransportError::IoError(e))` | Any other socket error. |
 | `Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, d)` | A response wait timed out (`wait_on_waiter`, or a socket read timeout in `SingleWorker`). |
-| `Error::JoinError` (`:89-95`) | tokio `JoinError` (async) or `String` (sync) from joining loop tasks or threads. |
+| `Error::JoinError` | tokio `JoinError` (async) from joining loop tasks, or (sync) `{ threads: JoinedThreads::WorkerThreads, failed, total }` from `sync_helpers::join_all`, which joins every thread before it reports how many panicked. |
 | `Error::UnexpectedMessageId(got, exp)` | `SingleWorker` received a response other than the one it expected. |
 | `Error::MessageProcessingError(_)` | Includes "Failed to send message to awaiting task" (waiter already gone) and "Empty message cannot be sent". |
 

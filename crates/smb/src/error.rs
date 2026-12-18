@@ -11,6 +11,26 @@ pub enum TimedOutTask {
     ReceiveNextMessage,
 }
 
+/// The group of threads whose join failed, in [`Error::JoinError`].
+#[cfg(not(feature = "async"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinedThreads {
+    /// The threads of a parallel file copy.
+    CopyThreads,
+    /// A connection worker's receive and send threads.
+    WorkerThreads,
+}
+
+#[cfg(not(feature = "async"))]
+impl std::fmt::Display for JoinedThreads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            JoinedThreads::CopyThreads => "copy",
+            JoinedThreads::WorkerThreads => "connection worker",
+        })
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("Unexpected Message, {0}")]
@@ -102,9 +122,15 @@ pub enum Error {
     JoinError(#[from] tokio::task::JoinError),
     #[error("Acquire Error: {0}")]
     AcquireError(#[from] AcquireError),
+    /// Some of a group of threads panicked. The group was joined in full: no thread is
+    /// still running.
     #[cfg(not(feature = "async"))]
-    #[error("Thread join error: {0}")]
-    JoinError(String),
+    #[error("{failed} of {total} {threads} threads panicked")]
+    JoinError {
+        threads: JoinedThreads,
+        failed: usize,
+        total: usize,
+    },
     #[cfg(not(feature = "async"))]
     #[error("Channel recv error.")]
     ChannelRecvError(#[from] std::sync::mpsc::RecvError),

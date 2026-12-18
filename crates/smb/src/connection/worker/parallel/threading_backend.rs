@@ -198,16 +198,8 @@ impl MultiWorkerBackend for ThreadingBackend {
             log::debug!("Failed to shut down the connection: {e}");
         }
 
-        // Join the threads.
-        handles
-            .0
-            .join()
-            .map_err(|_| Error::JoinError("Receive thread panicked".to_string()))?;
-
-        handles
-            .1
-            .join()
-            .map_err(|_| Error::JoinError("Send thread panicked".to_string()))?;
+        // Join both threads, also when the first one panicked.
+        join_all(JoinedThreads::WorkerThreads, [handles.0, handles.1])?;
 
         Ok(())
     }

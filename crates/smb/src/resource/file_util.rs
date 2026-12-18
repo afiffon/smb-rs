@@ -488,10 +488,11 @@ mod copy {
             }
         }
 
-        for handle in handles {
-            handle
-                .join()
-                .map_err(|_| crate::Error::JoinError("copy thread panicked".to_string()))??;
+        // Wait for every copy thread before returning, also when one failed or panicked.
+        let results =
+            crate::sync_helpers::join_all(crate::error::JoinedThreads::CopyThreads, handles)?;
+        for result in results {
+            result?;
         }
 
         Ok(())
@@ -778,8 +779,21 @@ mod tests {
             Sink { fail: false },
         )
         .await;
+        #[cfg(feature = "async")]
         assert!(
             matches!(result, Err(crate::Error::JoinError(_))),
+            "expected a join error, got {result:?}"
+        );
+        #[cfg(not(feature = "async"))]
+        assert!(
+            matches!(
+                result,
+                Err(crate::Error::JoinError {
+                    threads: crate::error::JoinedThreads::CopyThreads,
+                    failed,
+                    total,
+                }) if failed >= 1 && failed <= total
+            ),
             "expected a join error, got {result:?}"
         );
     }
