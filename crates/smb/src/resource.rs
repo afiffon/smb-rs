@@ -303,78 +303,66 @@ impl Resource {
         };
         Ok(resource)
     }
-
-    pub fn as_file(&self) -> Option<&File> {
-        match self {
-            Resource::File(f) => Some(f),
-            _ => None,
-        }
-    }
-
-    pub fn as_dir(&self) -> Option<&Directory> {
-        match self {
-            Resource::Directory(d) => Some(d),
-            _ => None,
-        }
-    }
-
-    pub fn is_file(&self) -> bool {
-        self.as_file().is_some()
-    }
-
-    pub fn is_dir(&self) -> bool {
-        self.as_dir().is_some()
-    }
-
-    /// Returns the [`File`] in this resource.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the resource is not a file. Use [`TryInto<File>`] to get an
-    /// error instead.
-    pub fn unwrap_file(self) -> File {
-        match self {
-            Resource::File(f) => f,
-            _ => panic!("Not a file"),
-        }
-    }
-
-    /// Returns the [`Directory`] in this resource.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the resource is not a directory. Use [`TryInto<Directory>`]
-    /// to get an error instead.
-    pub fn unwrap_dir(self) -> Directory {
-        match self {
-            Resource::Directory(d) => d,
-            _ => panic!("Not a directory"),
-        }
-    }
 }
 
-/// Generates TryInto implementations for Resource enum variants.
-macro_rules! make_resource_try_into {
+/// Generates, for each [`Resource`] variant, the `as_*`, `is_*` and `unwrap_*`
+/// accessors and the `TryInto` implementation.
+macro_rules! make_resource_variants {
     (
-        $($t:ident,)+
+        $($t:ident => $name:ident, $what:literal;)+
     ) => {
-        $(
+        pastey::paste! {
+            impl Resource {
+                $(
+                    #[doc = concat!("Returns the [`", stringify!($t), "`] in this resource, or `None` if it is not ", $what, ".")]
+                    pub fn [<as_ $name>](&self) -> Option<&$t> {
+                        match self {
+                            Resource::$t(r) => Some(r),
+                            _ => None,
+                        }
+                    }
 
-impl TryInto<$t> for Resource {
-    type Error = (crate::Error, Self);
+                    #[doc = concat!("Returns whether this resource is ", $what, ".")]
+                    pub fn [<is_ $name>](&self) -> bool {
+                        self.[<as_ $name>]().is_some()
+                    }
 
-    fn try_into(self) -> Result<$t, Self::Error> {
-        match self {
-            Resource::$t(f) => Ok(f),
-            x => Err((Error::InvalidArgument(format!("Not a {}", stringify!($t))), x)),
+                    #[doc = concat!("Returns the [`", stringify!($t), "`] in this resource.")]
+                    ///
+                    /// # Panics
+                    ///
+                    #[doc = concat!("Panics if the resource is not ", $what, ". Use [`TryInto<", stringify!($t), ">`]")]
+                    /// to get an error instead.
+                    pub fn [<unwrap_ $name>](self) -> $t {
+                        match self {
+                            Resource::$t(r) => r,
+                            _ => panic!(concat!("Not ", $what)),
+                        }
+                    }
+                )+
+            }
         }
-    }
-}
+
+        $(
+            impl TryInto<$t> for Resource {
+                type Error = (crate::Error, Self);
+
+                fn try_into(self) -> Result<$t, Self::Error> {
+                    match self {
+                        Resource::$t(r) => Ok(r),
+                        x => Err((Error::InvalidArgument(format!("Not a {}", stringify!($t))), x)),
+                    }
+                }
+            }
         )+
     };
 }
 
-make_resource_try_into!(File, Directory, Pipe,);
+make_resource_variants!(
+    File => file, "a file";
+    Directory => dir, "a directory";
+    Pipe => pipe, "a pipe";
+);
 
 #[cfg(feature = "posix")]
 struct ResourcePosixInfo {
