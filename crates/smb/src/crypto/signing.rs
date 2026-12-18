@@ -257,6 +257,7 @@ mod gmac_signer {
 mod tests {
     use super::*;
 
+    #[cfg(any(feature = "sign_hmac", feature = "sign_cmac", feature = "sign_gmac"))]
     /// A plain request header: the HMAC and CMAC signers ignore it, and the
     /// GMAC signer takes its nonce from `message_id`, `command` and `flags`.
     fn request_header(command: Command, message_id: u64) -> Header {
@@ -275,6 +276,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "sign_hmac", feature = "sign_cmac", feature = "sign_gmac"))]
     fn sign(algo: &mut dyn SigningAlgo, header: &Header, chunks: &[&[u8]]) -> u128 {
         algo.start(header);
         for chunk in chunks {
@@ -283,11 +285,13 @@ mod tests {
         algo.finalize().expect("signing was started")
     }
 
+    #[cfg(any(feature = "sign_hmac", feature = "sign_cmac", feature = "sign_gmac"))]
     /// Returns the 16 signature bytes as they go on the wire.
     fn wire(signature: u128) -> [u8; 16] {
         signature.to_le_bytes()
     }
 
+    #[cfg(any(feature = "sign_hmac", feature = "sign_cmac", feature = "sign_gmac"))]
     fn hex16(s: &str) -> [u8; 16] {
         let mut out = [0; 16];
         for (i, byte) in out.iter_mut().enumerate() {

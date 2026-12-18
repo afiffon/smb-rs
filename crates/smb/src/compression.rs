@@ -555,6 +555,7 @@ pub(crate) mod tests {
     }
 
     /// Asserts that decompression failed on the size bound, with these values.
+    #[cfg(any(feature = "compress_lz4", feature = "compress_pattern_v1"))]
     fn assert_size_exceeds<T: std::fmt::Debug>(
         result: Result<T, CompressionError>,
         expected_size: usize,
