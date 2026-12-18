@@ -608,11 +608,7 @@ impl Directory {
     pub async fn set_quota_info(&self, info: Vec<FileQuotaInformation>) -> crate::Result<()> {
         let info = ChainedItemList::from(info);
         self.handle
-            .set_info_common(
-                info,
-                SetInfoClass::Quota(Default::default()),
-                Default::default(),
-            )
+            .set_info_common(SetInfoRequest::quota(info, self.handle.file_id()?))
             .await
     }
 }

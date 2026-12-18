@@ -560,17 +560,8 @@ impl ResourceHandle {
     ///
     /// Sends a Set Information Request and parses the response.
     #[maybe_async]
-    async fn set_info_common<T>(
-        &self,
-        data: T,
-        cls: SetInfoClass,
-        additional_info: AdditionalInfo,
-    ) -> crate::Result<()>
-    where
-        T: Into<SetInfoData>,
-    {
-        let data = data.into().to_req(cls, self.file_id()?, additional_info)?;
-        let response = self.send_receive(data.into()).await?;
+    async fn set_info_common(&self, request: SetInfoRequest) -> crate::Result<()> {
+        let response = self.send_receive(request.into()).await?;
         response.message.content.to_setinfo()?;
         Ok(())
     }
@@ -900,12 +891,8 @@ impl ResourceHandle {
     where
         T: SetFileInfoValue,
     {
-        self.set_info_common(
-            RawSetInfoData::new(info.into())?,
-            T::CLASS_ID.into(),
-            Default::default(),
-        )
-        .await
+        self.set_info_common(SetInfoRequest::file(info.into(), self.file_id()?)?)
+            .await
     }
 
     /// Sets the file system information for the current file.
@@ -921,12 +908,8 @@ impl ResourceHandle {
             ));
         }
 
-        self.set_info_common(
-            RawSetInfoData::new(info.into())?,
-            T::CLASS_ID.into(),
-            Default::default(),
-        )
-        .await
+        self.set_info_common(SetInfoRequest::file_system(info.into(), self.file_id()?)?)
+            .await
     }
 
     /// Sets the file system information for the current file.
@@ -938,11 +921,11 @@ impl ResourceHandle {
         info: SecurityDescriptor,
         additional_info: AdditionalInfo,
     ) -> crate::Result<()> {
-        self.set_info_common(
+        self.set_info_common(SetInfoRequest::security(
             info,
-            SetInfoClass::Security(Default::default()),
             additional_info,
-        )
+            self.file_id()?,
+        ))
         .await
     }
 
