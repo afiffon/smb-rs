@@ -7,6 +7,31 @@ use smb_msg::*;
 use std::io::Cursor;
 use thiserror::Error;
 
+/// The largest decompressed message the client accepts.
+///
+/// A compressed message carries its decompressed size (`OriginalCompressedSegmentSize`,
+/// MS-SMB2 2.2.42.1 and 2.2.42.2) as a 32-bit value chosen by the server, so it must be
+/// bounded before the client allocates for it. MS-SMB2 3.3.5.2.1.2 bounds it on the server
+/// by the negotiated MaxReadSize, MaxWriteSize and MaxTransactSize, but on the client those
+/// values are also chosen by the server, so they bound nothing. Instead, use the largest
+/// message the Direct TCP and QUIC framing can carry uncompressed: its length field is
+/// 24 bits (MS-SMB2 2.1).
+const MAX_DECOMPRESSED_SIZE: usize = 0x00FF_FFFF;
+
+/// Checks that appending `additional` bytes to `out` keeps it within `limit` bytes,
+/// before the bytes are allocated.
+fn check_decompressed_size(
+    out: &[u8],
+    additional: usize,
+    limit: usize,
+) -> Result<(), CompressionError> {
+    let size = out.len().saturating_add(additional);
+    if size > limit {
+        return Err(CompressionError::DecompressedSizeExceedsLimit { size, limit });
+    }
+    Ok(())
+}
+
 /// Use this struct to decompress a compressed, received message.
 #[derive(Debug)]
 pub struct Decompressor {
@@ -104,9 +129,16 @@ impl CompressionMethod for UnchainedCompression {
             CompressedMessage::Unchained(c) => c,
             _ => unreachable!("Decompressor::decompress only passes unchained messages here"),
         };
-        let mut data: Vec<u8> = Vec::<u8>::with_capacity(compressed.original_size as usize);
+        let original_size = compressed.original_size as usize;
+        check_decompressed_size(&[], original_size, MAX_DECOMPRESSED_SIZE)?;
+        let mut data: Vec<u8> = Vec::<u8>::with_capacity(original_size);
         self.get_compression_algorithm(compressed.compression_algorithm)?
-            .decompress(&compressed.data, Some(compressed.original_size), &mut data)?;
+            .decompress(
+                &compressed.data,
+                Some(compressed.original_size),
+                &mut data,
+                original_size,
+            )?;
         Ok(data)
     }
 
@@ -149,12 +181,19 @@ impl CompressionMethod for ChainedCompression {
 
         // TODO: There should be a safer way to implement an append-only,
         // size-limited vector.
-        let mut data = Vec::with_capacity(compressed.original_size as usize);
+        let original_size = compressed.original_size as usize;
+        check_decompressed_size(&[], original_size, MAX_DECOMPRESSED_SIZE)?;
+        let mut data = Vec::with_capacity(original_size);
 
         for item in compressed.items.iter() {
             let len_before = data.len();
             self.get_compression_algorithm(item.compression_algorithm)?
-                .decompress(&item.payload_data, item.original_size, &mut data)?;
+                .decompress(
+                    &item.payload_data,
+                    item.original_size,
+                    &mut data,
+                    original_size,
+                )?;
             let len_after = data.len();
             if len_after > compressed.original_size as usize {
                 return Err(CompressionError::ChainedCompressionFailed(
@@ -197,11 +236,15 @@ trait CompressionAlgorithmImpl {
     /// carries one: always for unchained messages (MS-SMB2 2.2.42.1), and
     /// for chained payloads of algorithms that require it (MS-SMB2 2.2.42.2.1).
     ///
+    /// `max_len` is the length `out` may reach: the message's decompressed size.
+    /// Implementations check it before they allocate (MS-SMB2 "Decompressing
+    /// the Chained Message").
     fn decompress(
         &self,
         compressed: &[u8],
         original_size: Option<u32>,
         out: &mut Vec<u8>,
+        max_len: usize,
     ) -> Result<(), CompressionError>;
 
     /// Compress the data into a new buffer.
@@ -224,6 +267,7 @@ impl CompressionAlgorithmImpl for NoneCompression {
         compressed: &[u8],
         original_size: Option<u32>,
         out: &mut Vec<u8>,
+        max_len: usize,
     ) -> Result<(), CompressionError> {
         if let Some(original_size) = original_size
             && compressed.len() != original_size as usize
@@ -231,6 +275,7 @@ impl CompressionAlgorithmImpl for NoneCompression {
             return Err(CompressionError::InvalidCompressedMessage);
         }
 
+        check_decompressed_size(out, compressed.len(), max_len)?;
         out.extend_from_slice(compressed);
         Ok(())
     }
@@ -272,6 +317,7 @@ impl CompressionAlgorithmImpl for PatternV1Compression {
         compressed: &[u8],
         original_size: Option<u32>,
         out: &mut Vec<u8>,
+        max_len: usize,
     ) -> Result<(), CompressionError> {
         if compressed.len() != PatternV1Payload::STRUCT_SIZE {
             return Err(CompressionError::PatternV1InvalidPayloadSize(
@@ -292,6 +338,7 @@ impl CompressionAlgorithmImpl for PatternV1Compression {
         {
             return Err(CompressionError::PatternV1InvalidDecompressedSize);
         }
+        check_decompressed_size(out, parsed_payload.repetitions as usize, max_len)?;
         out.extend(std::iter::repeat_n(
             parsed_payload.pattern,
             parsed_payload.repetitions as usize,
@@ -318,11 +365,13 @@ impl CompressionAlgorithmImpl for Lz4Compression {
         compressed: &[u8],
         original_size: Option<u32>,
         out: &mut Vec<u8>,
+        max_len: usize,
     ) -> Result<(), CompressionError> {
         // LZ4 always carries an original size (MS-SMB2 2.2.42.2.1).
         let Some(original_size) = original_size else {
             return Err(CompressionError::InvalidCompressedMessage);
         };
+        check_decompressed_size(out, original_size as usize, max_len)?;
         let start_index = out.len();
         out.resize(start_index + original_size as usize, 0);
 
@@ -354,6 +403,8 @@ pub enum CompressionError {
     UnsupportedCompressionMethod,
     #[error("There is no supported compression algorithm available.")]
     NoSupportedCompressionAlgorithm,
+    #[error("Decompressed size {size} exceeds the limit of {limit} bytes")]
+    DecompressedSizeExceedsLimit { size: usize, limit: usize },
 
     // --- LZ4
     #[cfg(feature = "compress_lz4")]
@@ -385,7 +436,7 @@ pub(crate) mod tests {
         let compressed = vec![1, 2, 3, 4, 5];
         let mut out = vec![];
         super::NoneCompression
-            .decompress(&compressed, None, &mut out)
+            .decompress(&compressed, None, &mut out, compressed.len())
             .unwrap();
         assert_eq!(compressed, out);
     }
@@ -396,7 +447,7 @@ pub(crate) mod tests {
         let pattern_v1_payload_buffer = vec!['h' as u8, 0x0, 0x0, 0x0, 0xee, 0x1, 0x0, 0x0];
         let mut out = vec![];
         super::PatternV1Compression
-            .decompress(&pattern_v1_payload_buffer, None, &mut out)
+            .decompress(&pattern_v1_payload_buffer, None, &mut out, 0x1ee)
             .unwrap();
     }
 
@@ -494,11 +545,35 @@ pub(crate) mod tests {
         let short = &CAPTURED_PATTERN_V1_PAYLOAD[..7];
         let long = [&CAPTURED_PATTERN_V1_PAYLOAD[..], &[0]].concat();
         for payload in [short, &long[..]] {
-            let result = PatternV1Compression.decompress(payload, None, &mut vec![]);
+            let result =
+                PatternV1Compression.decompress(payload, None, &mut vec![], MAX_DECOMPRESSED_SIZE);
             assert!(
                 matches!(result, Err(CompressionError::PatternV1InvalidPayloadSize(n)) if n == payload.len()),
                 "{result:?}"
             );
+        }
+    }
+
+    /// Asserts that decompression failed on the size bound, with these values.
+    fn assert_size_exceeds<T: std::fmt::Debug>(
+        result: Result<T, CompressionError>,
+        expected_size: usize,
+        expected_limit: usize,
+    ) {
+        match result {
+            Err(CompressionError::DecompressedSizeExceedsLimit { size, limit }) => {
+                assert_eq!((size, limit), (expected_size, expected_limit))
+            }
+            other => panic!("Expected DecompressedSizeExceedsLimit, got {other:?}"),
+        }
+    }
+
+    /// The chained part of [`captured_chained_read_response`], to patch one field.
+    #[cfg(feature = "compress_pattern_v1")]
+    fn captured_chained_message() -> CompressedChainedMessage {
+        match captured_chained_read_response() {
+            CompressedMessage::Chained(message) => message,
+            CompressedMessage::Unchained(_) => unreachable!("the captured response is chained"),
         }
     }
 
@@ -529,10 +604,84 @@ pub(crate) mod tests {
     #[test]
     pub fn test_lz4_requires_original_size() {
         let compressed = lz4_flex::compress(&[0x64; 0x400]);
-        let result = Lz4Compression.decompress(&compressed, None, &mut vec![]);
+        let result =
+            Lz4Compression.decompress(&compressed, None, &mut vec![], MAX_DECOMPRESSED_SIZE);
         assert!(
             matches!(result, Err(CompressionError::InvalidCompressedMessage)),
             "{result:?}"
+        );
+    }
+
+    #[cfg(feature = "compress_pattern_v1")]
+    fn chained_decompressor() -> Decompressor {
+        Decompressor::new(&CompressionCapabilities {
+            flags: CompressionCapsFlags::new().with_chained(true),
+            compression_algorithms: vec![
+                CompressionAlgorithm::None,
+                CompressionAlgorithm::PatternV1,
+            ],
+        })
+    }
+
+    /// An unchained message whose original size is u32::MAX is rejected before
+    /// the output buffer is allocated.
+    #[cfg(feature = "compress_lz4")]
+    #[test]
+    pub fn test_unchained_original_size_exceeds_limit() {
+        let message = CompressedMessage::Unchained(CompressedUnchainedMessage {
+            original_size: u32::MAX,
+            compression_algorithm: CompressionAlgorithm::LZ4,
+            data: vec![0x10, 0x64],
+        });
+        let decompressor = Decompressor::new(&CompressionCapabilities {
+            flags: CompressionCapsFlags::new(),
+            compression_algorithms: vec![CompressionAlgorithm::LZ4],
+        });
+        assert_size_exceeds(
+            decompressor.decompress(&message),
+            u32::MAX as usize,
+            MAX_DECOMPRESSED_SIZE,
+        );
+    }
+
+    /// A chained message whose original size is u32::MAX is rejected before
+    /// the output buffer is allocated.
+    #[cfg(feature = "compress_pattern_v1")]
+    #[test]
+    pub fn test_chained_original_size_exceeds_limit() {
+        let mut message = captured_chained_message();
+        message.original_size = u32::MAX;
+        assert_size_exceeds(
+            chained_decompressor().decompress(&CompressedMessage::Chained(message)),
+            u32::MAX as usize,
+            MAX_DECOMPRESSED_SIZE,
+        );
+    }
+
+    /// A Pattern_V1 item with u32::MAX repetitions is rejected before it is expanded.
+    #[cfg(feature = "compress_pattern_v1")]
+    #[test]
+    pub fn test_pattern_v1_repetitions_exceed_original_size() {
+        let mut message = captured_chained_message();
+        message.items[1].payload_data[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_size_exceeds(
+            chained_decompressor().decompress(&CompressedMessage::Chained(message)),
+            80 + u32::MAX as usize,
+            1104,
+        );
+    }
+
+    /// Chained items whose sizes add up to more than the declared original size
+    /// are rejected before the item that crosses it is decompressed.
+    #[cfg(feature = "compress_pattern_v1")]
+    #[test]
+    pub fn test_chained_items_exceed_original_size() {
+        let mut message = captured_chained_message();
+        message.original_size -= 1;
+        assert_size_exceeds(
+            chained_decompressor().decompress(&CompressedMessage::Chained(message)),
+            1104,
+            1103,
         );
     }
 }
