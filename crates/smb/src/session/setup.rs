@@ -466,7 +466,10 @@ pub(crate) trait SessionSetupProperties {
 pub(crate) struct SmbSessionBind;
 
 impl SmbSessionBind {
-    fn _make_binding_request(buffer: Vec<u8>, conn_info: &ConnectionInfo) -> OutgoingMessage {
+    pub(super) fn _make_binding_request(
+        buffer: Vec<u8>,
+        conn_info: &ConnectionInfo,
+    ) -> OutgoingMessage {
         let mut request = Self::_make_default_request(buffer, conn_info);
         request
             .message

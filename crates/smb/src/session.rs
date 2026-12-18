@@ -19,7 +19,7 @@ use crate::{
     sync_helpers::*,
     tree::Tree,
 };
-use smb_msg::{Command, Notification, ResponseContent, Status, session_setup::*};
+use smb_msg::{Command, Notification, RequestContent, ResponseContent, Status, session_setup::*};
 use smb_transport::IoVec;
 use std::collections::HashMap;
 use std::ops::Deref;

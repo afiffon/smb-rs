@@ -160,6 +160,17 @@ impl Transformer {
         let should_encrypt = msg.encrypt;
         let should_sign = msg.message.header.flags.signed();
         let session_id = msg.message.header.session_id;
+        // An encrypted message is not signed (MS-SMB2 3.2.4.1.1, 3.2.4.1.8); the session
+        // handler picks one, so both means a caller asked for both.
+        if should_sign && should_encrypt {
+            return Err(crate::Error::TranformFailed(TransformError {
+                outgoing: true,
+                phase: TransformPhase::SignVerify,
+                session_id: Some(session_id),
+                why: "Message is set to be both signed and encrypted!",
+                msg_id: Some(msg.message.header.message_id),
+            }));
+        }
 
         let mut outgoing_data = IoVec::default();
         // Plain header + content
@@ -174,11 +185,6 @@ impl Transformer {
 
         // 1. Sign
         if should_sign {
-            debug_assert!(
-                !should_encrypt,
-                "Should not sign and encrypt at the same time!"
-            );
-
             let mut signer = self
                 ._with_channel(session_id, |session| {
                     let channel_info =
@@ -246,8 +252,6 @@ impl Transformer {
                     Ok(encryptor.clone())
                 })
                 .await?;
-
-            debug_assert!(should_encrypt && !should_sign);
 
             let encrypted_header = encryptor.encrypt_message(&mut outgoing_data, session_id)?;
 
@@ -553,9 +557,20 @@ pub(crate) mod tests {
         session_id: u64,
         info: &ConnectionInfo,
     ) -> Arc<RwLock<SessionAndChannel>> {
+        session_with_channel(session_id, SessionFlags::new(), info)
+    }
+
+    /// A [`ready_session`] with `flags` and its channel, so the transformer can sign and
+    /// verify its messages.
+    #[cfg_attr(not(feature = "sign_cmac"), allow(dead_code))]
+    pub(crate) fn session_with_channel(
+        session_id: u64,
+        flags: SessionFlags,
+        info: &ConnectionInfo,
+    ) -> Arc<RwLock<SessionAndChannel>> {
         let mut session = SessionInfo::new(session_id);
         session.setup(&SESSION_KEY, &None, info).unwrap();
-        session.ready(SessionFlags::new(), info).unwrap();
+        session.ready(flags, info).unwrap();
         let mut session = SessionAndChannel::new(session_id, Arc::new(RwLock::new(session)));
         session.set_channel(ChannelInfo::new(1, &SESSION_KEY, &None, info).unwrap());
         Arc::new(RwLock::new(session))

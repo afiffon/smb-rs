@@ -87,6 +87,12 @@ Accessors on `SessionInfo`:
   session encrypts, the message is encrypted; otherwise it sets the `SIGNED`
   header flag when `should_sign()` is true. The transformer
   (`Transformer::transform_outgoing`) signs whatever has the flag set.
+  A `SIGNED` flag that the request's own code set (section 4) is a MUST-sign:
+  `sendo` neither drops it nor encrypts that message, and never encrypts a
+  SESSION_SETUP (MS-SMB2 3.2.4.1.8 forbids encrypting a binding request).
+  A message that a caller marks both signed and encrypted is an error, in
+  `sendo` (`Error::InvalidArgument`) and in the transformer
+  (`Error::TranformFailed`), never a silent choice of one.
 - **Incoming:** checks are split between two layers.
 
 | Layer | Function | Checks |

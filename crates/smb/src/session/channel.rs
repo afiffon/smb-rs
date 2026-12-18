@@ -302,6 +302,15 @@ impl MessageHandler for ChannelMessageHandler {
                 return Err(Error::InvalidState("Session is invalid".to_string()));
             }
 
+            // A `SIGNED` flag set by the request's own code is a MUST-sign (session binding,
+            // a 3.1.1 TREE_CONNECT): it is never dropped, nor combined with encryption.
+            let must_sign = msg.message.header.flags.signed();
+            if must_sign && msg.encrypt {
+                return Err(Error::InvalidArgument(format!(
+                    "{} request is both explicitly signed and encrypted",
+                    msg.message.content.associated_cmd()
+                )));
+            }
             // It is possible for a lower level to request encryption.
             if msg.encrypt {
                 // Session must be ready to encrypt messages.
@@ -312,9 +321,12 @@ impl MessageHandler for ChannelMessageHandler {
                 }
             }
             // Otherwise, we should check the session's configuration.
-            else if session.is_ready() || session.is_setting_up() {
-                // Encrypt if configured for the session,
-                if session.is_ready() && session.should_encrypt()? {
+            else if !must_sign && (session.is_ready() || session.is_setting_up()) {
+                // Encrypt if configured for the session, except SESSION_SETUP: MS-SMB2
+                // 3.2.4.1.8 never encrypts a binding request, which is the only one sent on
+                // a ready session.
+                let is_setup = matches!(msg.message.content, RequestContent::SessionSetup(_));
+                if session.is_ready() && session.should_encrypt()? && !is_setup {
                     msg.encrypt = true;
                 }
                 // Sign
@@ -486,6 +498,70 @@ mod tests {
             command: Command::Echo,
         };
         assert_disconnected_by(&worker, Some(first)).await;
+    }
+
+    /// MS-SMB2 3.2.4.1.8: a session binding request is never encrypted, even on a session
+    /// that encrypts everything else, and it keeps the `SIGNED` flag its builder set
+    /// (3.3.5.5). The handler used to add encryption to it, sending it signed and
+    /// encrypted (a `debug_assert!` panic in the transformer).
+    #[cfg(all(feature = "encrypt_aes128ccm", feature = "sign_cmac"))]
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn binding_request_on_an_encrypting_session_is_signed_not_encrypted() {
+        use crate::{
+            connection::transformer::tests::session_with_channel, session::setup::SmbSessionBind,
+        };
+        const SESSION: u64 = 0x30;
+        let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
+        let info = conn_info(SigningMode::Required);
+        worker.negotaite_complete(&info).await;
+        let session =
+            session_with_channel(SESSION, SessionFlags::new().with_encrypt_data(true), &info);
+        worker.session_started(&session).await.unwrap();
+        let upstream = handler_for_test(worker.clone());
+        // Session binding sends through a setup handler over the primary, ready session.
+        let channel = ChannelMessageHandler::make_for_setup(&session, &upstream)
+            .await
+            .unwrap();
+        let encrypts = {
+            let state = session.read().await.unwrap();
+            let info = state.session.read().await.unwrap();
+            info.should_encrypt().unwrap()
+        };
+        assert!(encrypts);
+
+        let request = SmbSessionBind::_make_binding_request(vec![1], &info);
+        let sent = channel.sendo(request).await.unwrap();
+        let mut raw = sent.raw.unwrap();
+        let raw = raw.consolidate();
+        assert_eq!(&raw[..4], b"\xfeSMB", "not a plain SMB2 message");
+        const SIGNED: u32 = 8;
+        let flags = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+        assert_ne!(flags & SIGNED, 0, "not signed: flags {flags:#x}");
+        assert_ne!(&raw[48..64], &[0; 16], "no signature");
+
+        assert_disconnected_by(&worker, None).await;
+    }
+
+    /// An explicitly signed request that a lower layer also asks to encrypt is refused,
+    /// rather than sent with one protection silently dropped.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn explicitly_signed_and_encrypted_request_is_refused() {
+        let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
+        let info = conn_info(SigningMode::Required);
+        let session = ready_session(0x31, SessionFlags::new(), &info);
+        let upstream = handler_for_test(worker.clone());
+        let channel = ChannelMessageHandler::new(0x31, 1, &upstream, &session);
+        let mut request =
+            OutgoingMessage::new(smb_msg::EchoRequest::default().into()).with_encrypt(true);
+        request.message.header.flags.set_signed(true);
+
+        let result = channel.sendo(request).await;
+        assert!(
+            matches!(result, Err(Error::InvalidArgument(_))),
+            "{result:?}"
+        );
+        let stop = worker.stop().await;
+        assert!(stop.is_ok(), "{stop:?}");
     }
 
     /// #202: a named session accepts an unsigned response when neither side requires
