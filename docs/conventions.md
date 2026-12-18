@@ -219,6 +219,12 @@ The `smb` crate builds in exactly one of three modes: `async`,
   `stop()` runs from `Drop`, and a panic during unwinding aborts the process
   (#208). Expect the other side to be gone already: a closed channel, a
   finished thread, a dead socket.
+- **Spawn from non-async code through `sync_helpers::with_current_runtime`.**
+  A `Drop` or a plain `fn` may run where there is no Tokio runtime, and
+  `tokio::spawn` panics there. The helper runs its closure with the current
+  runtime, or returns `Error::InvalidState`; a `Drop` logs that error. Match
+  on `Handle::try_current()` yourself only when the no-runtime path needs a
+  value the spawned future owns (`ConnectionMessageHandler`'s drop).
 - **Log every ignored error.** If an error is deliberately ignored, log it at
   `debug` level at least, with a short reason. Don't write a bare
   `let _ = ...` (#212).

@@ -912,6 +912,10 @@ impl Drop for ConnectionMessageHandler {
 
         // `Drop` may run where there is no runtime, e.g. on a plain thread, or after the runtime
         // that ran the connection returned. Spawning there panics.
+        //
+        // Not `sync_helpers::with_current_runtime`: the spawned future must own `worker`, and
+        // the fallback needs it too. A closure that moves `worker` drops it when there is no
+        // runtime, before the fallback could run.
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn(async move {

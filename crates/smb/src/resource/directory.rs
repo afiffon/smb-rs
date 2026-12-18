@@ -292,13 +292,6 @@ impl Directory {
         use tokio::select;
         use tokio_stream::wrappers::ReceiverStream;
 
-        // `tokio::spawn` panics outside a runtime; this is a plain fn, so callers may be anywhere.
-        let runtime = tokio::runtime::Handle::try_current().map_err(|e| {
-            Error::InvalidState(format!(
-                "watch_stream must be called within a Tokio runtime: {e}"
-            ))
-        })?;
-
         let (sender, receiver) = tokio::sync::mpsc::channel(1024);
         let (watch_tx, mut watch_rx) = tokio::sync::mpsc::channel(1024);
 
@@ -307,109 +300,112 @@ impl Directory {
             .with_timeout(Some(Duration::MAX))
             .with_async_msg_ids(Some(async_msg_ids.clone()));
 
-        // Receive task is required to avoid race conditions.
-        // if the receive task is aborted, we might miss a cancellation message.
-        // so cancelling a running watch should only be by cleanup/cancel ack messages,
-        // or stream drop.
-        runtime.spawn({
-            let receive_options = receive_options.clone();
+        // `tokio::spawn` panics outside a runtime; this is a plain fn, so callers may be anywhere.
+        crate::sync_helpers::with_current_runtime("watch_stream", |runtime| {
+            // Receive task is required to avoid race conditions.
+            // if the receive task is aborted, we might miss a cancellation message.
+            // so cancelling a running watch should only be by cleanup/cancel ack messages,
+            // or stream drop.
+            runtime.spawn({
+                let receive_options = receive_options.clone();
 
-            let directory = this.clone();
-            async move {
-                loop {
-                    select! {
-                        _ = watch_tx.closed() => {
-                            // Receiver dropped, exit the loop.
-                            break;
-                        }
-                        result = directory
-                            ._watch_options(filter, recursive, receive_options.clone())
-                            =>  {
-                            let should_stop = matches!(result, DirectoryWatchResult::Cancelled | DirectoryWatchResult::Cleanup);
-                            if watch_tx.send(result).await.is_err() {
-                                break; // Receiver dropped
-                            }
-                            if should_stop {
+                let directory = this.clone();
+                async move {
+                    loop {
+                        select! {
+                            _ = watch_tx.closed() => {
+                                // Receiver dropped, exit the loop.
                                 break;
                             }
+                            result = directory
+                                ._watch_options(filter, recursive, receive_options.clone())
+                                =>  {
+                                let should_stop = matches!(result, DirectoryWatchResult::Cancelled | DirectoryWatchResult::Cleanup);
+                                if watch_tx.send(result).await.is_err() {
+                                    break; // Receiver dropped
+                                }
+                                if should_stop {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
 
-        runtime.spawn({
-            let directory = this.clone();
-            async move {
-                let mut cancel_called = false;
-                loop {
-                    select! {
-                        biased;
-                        _ = sender.closed(), if sender.is_closed() && !cancel.is_cancelled() => {
-                            // Sender close. request a cancellation. That triggers the branch above.
-                            log::debug!("Watch receiver closed, stopping watch by raising cancellation.");
-                            if !cancel_called {
-                                cancel.cancel();
+            runtime.spawn({
+                let directory = this.clone();
+                async move {
+                    let mut cancel_called = false;
+                    loop {
+                        select! {
+                            biased;
+                            _ = sender.closed(), if sender.is_closed() && !cancel.is_cancelled() => {
+                                // Sender close. request a cancellation. That triggers the branch above.
+                                log::debug!("Watch receiver closed, stopping watch by raising cancellation.");
+                                if !cancel_called {
+                                    cancel.cancel();
+                                }
                             }
-                        }
-                        _ = cancel.cancelled(), if !cancel_called => {
-                            // Cancellation step 1: send cancel request to server.
-                            log::debug!("Watch cancelled by user");
-                            let (msg_id, async_id) = async_msg_ids.get();
-                            directory.send_cancel(msg_id, async_id).await.ok();
-                            cancel_called = true;
-                            // Now, wait for the server to confirm cancellation.
-                        }
-                        result = watch_rx.recv() => {
-                            match result {
-                                Some(DirectoryWatchResult::Notifications(v)) => {
-                                    for item in v {
-                                        if sender.send(Ok(item)).await.is_err() {
-                                            log::debug!("Watch notifications receiver closed, stop sending, begin cancellation.");
-                                            break;
+                            _ = cancel.cancelled(), if !cancel_called => {
+                                // Cancellation step 1: send cancel request to server.
+                                log::debug!("Watch cancelled by user");
+                                let (msg_id, async_id) = async_msg_ids.get();
+                                directory.send_cancel(msg_id, async_id).await.ok();
+                                cancel_called = true;
+                                // Now, wait for the server to confirm cancellation.
+                            }
+                            result = watch_rx.recv() => {
+                                match result {
+                                    Some(DirectoryWatchResult::Notifications(v)) => {
+                                        for item in v {
+                                            if sender.send(Ok(item)).await.is_err() {
+                                                log::debug!("Watch notifications receiver closed, stop sending, begin cancellation.");
+                                                break;
+                                            }
                                         }
                                     }
-                                }
-                                Some(DirectoryWatchResult::Cancelled) => {
-                                    if sender.is_closed() {
-                                        // Already closed, ignore - cancellation should be complete anyway.
-                                        log::debug!("Watch cancelled after sender closed, ignoring.");
+                                    Some(DirectoryWatchResult::Cancelled) => {
+                                        if sender.is_closed() {
+                                            // Already closed, ignore - cancellation should be complete anyway.
+                                            log::debug!("Watch cancelled after sender closed, ignoring.");
+                                            break;
+                                        }
+
+                                        if !cancel.is_cancelled() {
+                                            sender.send(Err(Error::Cancelled("watch cancelled unexpectedly"))).await.ok();
+                                        }
+
+                                        // Cancellation step 2: exit the loop.
+                                        log::debug!("Watch cancellation complete.");
                                         break;
                                     }
-
-                                    if !cancel.is_cancelled() {
-                                        sender.send(Err(Error::Cancelled("watch cancelled unexpectedly"))).await.ok();
+                                    Some(DirectoryWatchResult::Cleanup) => {
+                                        // Server cleaned up the watch, exit the loop.
+                                        log::debug!("Watch cleaned up by server. Stopping stream.");
+                                        break;
                                     }
-
-                                    // Cancellation step 2: exit the loop.
-                                    log::debug!("Watch cancellation complete.");
-                                    break;
-                                }
-                                Some(DirectoryWatchResult::Cleanup) => {
-                                    // Server cleaned up the watch, exit the loop.
-                                    log::debug!("Watch cleaned up by server. Stopping stream.");
-                                    break;
-                                }
-                                Some(x) => {
-                                    let x: crate::Result<_> = x.into();
-                                    let x = x.unwrap_err();
-                                    log::debug!("Error watching directory: {x}. Stopping stream.");
-                                    sender.send(Err(x)).await.map_err(|e| {
-                                        log::debug!("Error watching directory after sender closed: {e}. Ignoring.");
-                                        e
-                                    }).ok();
-                                    break; // Exit on error
-                                },
-                                None => {
-                                    log::debug!("Watch internal task ended, stopping stream.");
-                                    break; // Internal task ended
+                                    Some(x) => {
+                                        let x: crate::Result<_> = x.into();
+                                        let x = x.unwrap_err();
+                                        log::debug!("Error watching directory: {x}. Stopping stream.");
+                                        sender.send(Err(x)).await.map_err(|e| {
+                                            log::debug!("Error watching directory after sender closed: {e}. Ignoring.");
+                                            e
+                                        }).ok();
+                                        break; // Exit on error
+                                    },
+                                    None => {
+                                        log::debug!("Watch internal task ended, stopping stream.");
+                                        break; // Internal task ended
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-        });
+            });
+        })?;
 
         Ok(ReceiverStream::new(receiver))
     }

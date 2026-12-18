@@ -165,6 +165,43 @@ impl<'a> Drop for SemaphorePermit<'a> {
     }
 }
 
+/// Runs `f` with the current Tokio runtime, or returns [`Error::InvalidState`](crate::Error::InvalidState)
+/// naming `what` if there is none.
+///
+/// Use it before spawning from code that is not itself async, such as a `Drop`
+/// or a plain `fn`: `tokio::spawn` panics outside a runtime, for example on a
+/// plain thread or after the runtime that ran the connection has shut down.
+#[cfg(feature = "async")]
+pub(crate) fn with_current_runtime<R>(
+    what: &str,
+    f: impl FnOnce(&tokio::runtime::Handle) -> R,
+) -> crate::Result<R> {
+    let runtime = tokio::runtime::Handle::try_current().map_err(|e| {
+        crate::Error::InvalidState(format!("{what} must run within a Tokio runtime: {e}"))
+    })?;
+    Ok(f(&runtime))
+}
+
+#[cfg(all(test, feature = "async"))]
+mod runtime_tests {
+    use super::with_current_runtime;
+
+    #[test]
+    fn test_with_current_runtime_outside_runtime() {
+        let mut called = false;
+        let result = with_current_runtime("test", |_| called = true);
+        assert!(matches!(result, Err(crate::Error::InvalidState(_))));
+        assert!(!called, "the closure must not run without a runtime");
+    }
+
+    #[tokio::test]
+    async fn test_with_current_runtime_inside_runtime() {
+        let joined = with_current_runtime("test", |runtime| runtime.spawn(async { 7 }))
+            .expect("a runtime is running");
+        assert_eq!(joined.await.expect("the task completes"), 7);
+    }
+}
+
 #[cfg(all(test, not(feature = "async")))]
 mod tests {
     use super::Semaphore;
