@@ -178,4 +178,106 @@ mod tests {
         assert_eq!(bufs, vec![&[1u8, 10][..], &[2], &[3]]);
         assert!(matches!(iovec[1], IoVecBuf::Shared(_)));
     }
+
+    /// The buffers of `iovec`, as slices.
+    fn contents(iovec: &IoVec) -> Vec<&[u8]> {
+        iovec.iter().map(|b| &**b).collect()
+    }
+
+    fn shared(bytes: &[u8]) -> Arc<[u8]> {
+        Arc::from(bytes.to_vec())
+    }
+
+    #[test]
+    fn total_size_sums_every_buffer() {
+        assert_eq!(IoVec::default().total_size(), 0);
+
+        let mut iovec = IoVec::default();
+        iovec.add_owned(vec![1, 2]);
+        iovec.add_shared(shared(&[3, 4, 5]));
+        iovec.add_owned(vec![]);
+        assert_eq!(iovec.total_size(), 5);
+    }
+
+    #[test]
+    fn add_returns_the_pushed_buffer() {
+        let mut iovec = IoVec::default();
+        iovec.add_owned(vec![1]).push(2);
+        let buf = shared(&[3]);
+        assert!(Arc::ptr_eq(iovec.add_shared(buf.clone()), &buf));
+
+        assert_eq!(contents(&iovec), vec![&[1u8, 2][..], &[3]]);
+    }
+
+    /// Mixed buffers become one Owned buffer with their bytes in order, allocated once.
+    #[test]
+    fn consolidate_joins_buffers_in_order() {
+        let mut iovec = IoVec::from(vec![vec![1u8, 2], vec![]]);
+        iovec.add_shared(shared(&[3, 4]));
+        iovec.add_owned(vec![5]);
+
+        let consolidated = iovec.consolidate();
+        assert_eq!(consolidated, &[1, 2, 3, 4, 5]);
+        assert_eq!(consolidated.capacity(), 5);
+        assert_eq!(iovec.len(), 1);
+        assert!(matches!(iovec[0], IoVecBuf::Owned(_)));
+    }
+
+    #[test]
+    fn consolidate_on_empty_is_one_empty_buffer() {
+        let mut iovec = IoVec::default();
+        assert!(iovec.consolidate().is_empty());
+        assert_eq!(iovec.len(), 1);
+        assert_eq!(iovec.total_size(), 0);
+    }
+
+    #[test]
+    fn from_impls_keep_buffers_and_kinds() {
+        let iovec = IoVec::from(vec![1u8, 2]);
+        assert_eq!(contents(&iovec), vec![&[1u8, 2][..]]);
+        assert!(matches!(iovec[0], IoVecBuf::Owned(_)));
+
+        let iovec = IoVec::from(vec![vec![1u8], vec![2, 3]]);
+        assert_eq!(contents(&iovec), vec![&[1u8][..], &[2, 3]]);
+
+        let iovec = IoVec::from(IoVecBuf::from(shared(&[4])));
+        assert!(matches!(iovec[0], IoVecBuf::Shared(_)));
+
+        let iovec = IoVec::from(vec![
+            IoVecBuf::from(vec![5u8]),
+            IoVecBuf::from(shared(&[6])),
+        ]);
+        assert_eq!(contents(&iovec), vec![&[5u8][..], &[6]]);
+        assert!(matches!(iovec[0], IoVecBuf::Owned(_)));
+        assert!(matches!(iovec[1], IoVecBuf::Shared(_)));
+    }
+
+    /// `IoVec` derefs to its buffers, and an Owned buffer is changed in place.
+    #[test]
+    fn deref_mut_reaches_owned_buffers() {
+        let mut iovec = IoVec::from(vec![vec![1u8, 2], vec![3]]);
+        for buf in iovec.iter_mut() {
+            buf[0] += 10;
+        }
+        iovec.swap(0, 1);
+        assert_eq!(contents(&iovec), vec![&[13u8][..], &[11, 2]]);
+        assert!(iovec.iter().all(|b| matches!(b, IoVecBuf::Owned(_))));
+    }
+
+    /// Cloning a Shared buffer, or an `IoVec` holding one, shares the bytes.
+    #[test]
+    fn clone_of_shared_shares_the_arc() {
+        let original = shared(&[1, 2]);
+        let mut iovec = IoVec::default();
+        iovec.add_shared(original.clone());
+
+        let cloned = iovec.clone();
+        match (&iovec[0], &cloned[0]) {
+            (IoVecBuf::Shared(a), IoVecBuf::Shared(b)) => {
+                assert!(Arc::ptr_eq(a, b));
+                assert!(Arc::ptr_eq(a, &original));
+            }
+            other => panic!("expected two Shared buffers, got {other:?}"),
+        }
+    }
 }
