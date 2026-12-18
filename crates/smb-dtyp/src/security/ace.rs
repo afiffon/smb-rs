@@ -145,6 +145,10 @@ impl AceValue {
         /// # Panics
         ///
         #[doc = concat!("Panics if this is not an [`AceValue::", stringify!($type), "`]. Use [`AceValue::as_", stringify!([<$type:snake>]), "`] to get an [`Option`] instead.")]
+        #[deprecated(
+            since = "0.15.0",
+            note = "panics on another variant; use the matching `as_*` method, which returns an `Option`"
+        )]
         pub fn [<unwrap_ $type:snake>](&self) -> &$val {
             match self {
                 AceValue::$type(v) => v,
