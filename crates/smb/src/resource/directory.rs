@@ -103,7 +103,7 @@ impl Directory {
             .read_output()?)
     }
 
-    pub(crate) const QUERY_DIRECTORY_DEFAULT_BUFFER_SIZE: u32 = 0x10000;
+    const QUERY_DIRECTORY_DEFAULT_BUFFER_SIZE: u32 = 0x10000;
 
     /// Asynchronously iterates over the directory contents, using the provided pattern and information type.
     /// # Arguments
