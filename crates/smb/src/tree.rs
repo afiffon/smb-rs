@@ -16,7 +16,7 @@ use smb_msg::{
 use crate::{
     Error, Resource,
     msg_handler::{HandlerReference, MessageHandler},
-    session::SessionMessageHandler,
+    session::{SessionInfo, SessionMessageHandler},
 };
 mod dfs_tree;
 mod ipc_tree;
@@ -42,29 +42,31 @@ pub struct Tree {
 
 #[maybe_async(AFIT)]
 impl Tree {
-    #[maybe_async]
-    /// MS-SMB2 3.2.4.2.4: on SMB 3.1.1, a TREE_CONNECT request on a session that is not
-    /// guest, anonymous or encrypted MUST be signed.
+    /// MS-SMB2 3.2.4.2.4: on SMB 3.1.1, a TREE_CONNECT request MUST be signed if
+    /// `Session.EncryptData`, `Session.IsGuest` and `Session.IsAnonymous` are all FALSE,
+    /// whatever the session's signing policy. `session` must be ready.
     fn _must_sign_connect(
         conn_info: &ConnectionInfo,
-        authenticated_plaintext_session: bool,
-    ) -> bool {
-        authenticated_plaintext_session && conn_info.negotiation.dialect_rev == Dialect::Smb0311
+        session: &SessionInfo,
+    ) -> crate::Result<bool> {
+        Ok(conn_info.negotiation.dialect_rev == Dialect::Smb0311
+            && !session.should_encrypt()?
+            && !session.is_guest_or_null()?)
     }
 
-    /// Connects to a tree on a session.
-    ///
-    /// `authenticated_plaintext_session` is whether the session is neither guest, anonymous,
-    /// nor encrypted: on SMB 3.1.1 such a session signs the request whatever its signing
-    /// policy (MS-SMB2 3.2.4.2.4).
+    /// Connects to a tree on the session of `upstream`.
     pub(crate) async fn connect(
         name: &str,
         upstream: &Upstream,
         conn_info: &Arc<ConnectionInfo>,
-        authenticated_plaintext_session: bool,
     ) -> crate::Result<Tree> {
         let mut request = OutgoingMessage::new(TreeConnectRequest::new(name).into());
-        if Self::_must_sign_connect(conn_info, authenticated_plaintext_session) {
+        let must_sign = {
+            let state = upstream.session_state().read().await?;
+            let session = state.session.read().await?;
+            Self::_must_sign_connect(conn_info, &session)?
+        };
+        if must_sign {
             request.message.header.flags.set_signed(true);
         }
         // send and receive tree request & response.
@@ -419,26 +421,45 @@ impl Drop for TreeMessageHandler {
 #[cfg(test)]
 mod tests {
     use super::Tree;
-    use crate::connection::{ConnectionConfig, connection_info::tests::conn_info_for_test};
-    use smb_msg::Dialect;
+    use crate::connection::{SigningMode, transformer::tests::conn_info};
+    use smb_msg::{Dialect, SessionFlags};
 
-    /// MS-SMB2 3.2.4.2.4: only an authenticated, unencrypted session on 3.1.1 must sign.
-    #[test]
-    fn tree_connect_signed_on_311_authenticated_plaintext_sessions() {
-        let cases = [
-            (Dialect::Smb0311, true, true),
-            (Dialect::Smb0311, false, false),
-            (Dialect::Smb0302, true, false),
-            (Dialect::Smb021, true, false),
+    /// MS-SMB2 3.2.4.2.4: only an authenticated, unencrypted session on 3.1.1 must sign,
+    /// in every signing mode.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn tree_connect_signed_on_311_authenticated_plaintext_sessions() {
+        use crate::connection::transformer::tests::ready_session;
+        let named = SessionFlags::new();
+        let guest = SessionFlags::new().with_is_guest(true);
+        let null = SessionFlags::new().with_is_null_session(true);
+        #[rustfmt::skip]
+        #[cfg_attr(not(feature = "encrypt_aes128ccm"), allow(unused_mut))]
+        let mut cases = vec![
+            // dialect, session flags, expected
+            (Dialect::Smb0311, named, true),
+            (Dialect::Smb0311, guest, false),
+            (Dialect::Smb0311, null, false),
+            (Dialect::Smb0302, named, false),
+            (Dialect::Smb021, named, false),
         ];
-        for (dialect, authenticated_plaintext, expected) in cases {
-            let mut info = conn_info_for_test(ConnectionConfig::default());
-            info.negotiation.dialect_rev = dialect;
-            assert_eq!(
-                Tree::_must_sign_connect(&info, authenticated_plaintext),
-                expected,
-                "{dialect:?}, authenticated plaintext session: {authenticated_plaintext}"
-            );
+        // A session can encrypt only with a cipher (the fixture's keys use AES-128-CCM).
+        #[cfg(feature = "encrypt_aes128ccm")]
+        cases.push((
+            Dialect::Smb0311,
+            SessionFlags::new().with_encrypt_data(true),
+            false,
+        ));
+        for mode in [SigningMode::Disabled, SigningMode::Enabled] {
+            for (dialect, flags, expected) in cases.iter().copied() {
+                // The session is set up on SMB 3.0.2; only the dialect check reads `info`.
+                let mut info = conn_info(mode);
+                let session = ready_session(1, flags, &info);
+                info.negotiation.dialect_rev = dialect;
+                let state = session.read().await.unwrap();
+                let session = state.session.read().await.unwrap();
+                let actual = Tree::_must_sign_connect(&info, &session).unwrap();
+                assert_eq!(actual, expected, "{mode:?}, {dialect:?}, {flags:?}");
+            }
         }
     }
 }

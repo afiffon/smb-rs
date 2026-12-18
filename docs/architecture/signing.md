@@ -116,8 +116,9 @@ Request-specific checks belong with that request, not in the shared pipeline
 - **TREE_CONNECT on SMB 3.1.1 is signed** for a session that is not guest,
   anonymous or encrypted, whatever the mode (MS-SMB2 3.2.4.2.4; it replaces
   VALIDATE_NEGOTIATE_INFO in 3.1.1). `Tree::connect` decides with
-  `_must_sign_connect`; `Session::tree_connect` tells it what kind of session it
-  is. Samba answers an unsigned one with `STATUS_ACCESS_DENIED`.
+  `Tree::_must_sign_connect`, from the ready session it reads through
+  `SessionMessageHandler::session_state`. Samba answers an unsigned one with
+  `STATUS_ACCESS_DENIED`.
 - **Session setup responses** are checked by the setup itself, in
   `SessionSetup::validate_setup_response`: status, session ID, and that a
   successful non-guest response is signed or encrypted

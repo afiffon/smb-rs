@@ -184,18 +184,7 @@ impl Session {
     /// * `name` - The name of the tree to connect to.
     pub async fn tree_connect(&self, name: &UncPath) -> crate::Result<Tree> {
         let name = name.clone().with_no_path().to_string();
-        let authenticated_plaintext_session = {
-            let state = self.handler.session_state().read().await?;
-            let session = state.session.read().await?;
-            !session.is_guest_or_null()? && !session.should_encrypt()?
-        };
-        let tree = Tree::connect(
-            &name,
-            &self.session_handler,
-            &self.conn_info,
-            authenticated_plaintext_session,
-        )
-        .await?;
+        let tree = Tree::connect(&name, &self.session_handler, &self.conn_info).await?;
         Ok(tree)
     }
 
@@ -251,6 +240,11 @@ pub(crate) struct SessionMessageHandler {
 
 #[maybe_async(AFIT)]
 impl SessionMessageHandler {
+    /// The session's state, shared by all of its channels.
+    pub(crate) fn session_state(&self) -> &Arc<RwLock<SessionAndChannel>> {
+        self.primary_channel.session_state()
+    }
+
     pub fn new(primary_channel: HandlerReference<ChannelMessageHandler>) -> Self {
         let session_id = primary_channel.session_id();
         let primary_channel_id = primary_channel.channel_id();
