@@ -20,25 +20,33 @@ so code can compare with `>=`.
 
 ## 2. The decision
 
-`Session.SigningRequired` (MS-SMB2 3.2.5.3.1) is computed in one place:
-`session_signing_required` in `crates/smb/src/session/state.rs`. Its only
-caller is `SessionInfo::ready`, which stores the result in
-`SessionInfoState::Ready { signing_required, .. }`. Reason: one function is
-easy to test and to read against the spec, and no other code re-derives the
-policy from the config.
+How a ready session protects its messages, `Session.EncryptData` and
+`Session.SigningRequired` (MS-SMB2 3.2.5.3.1), is decided in one place:
+`SessionInfo::_determine_protection` in `crates/smb/src/session/state.rs`, a
+private function whose only caller is `SessionInfo::ready`. It returns a
+`SessionProtection` (`Encrypted`, `Signed` or `Unprotected`), stored in
+`SessionInfoState::Ready { protection, .. }`. Reason: one function is easy
+to test and to read against the spec, and no other code re-derives the
+policy from the config or the session flags.
 
-| Mode | Authenticated, server doesn't require | Authenticated, server requires | Server sets `ENCRYPT_DATA` | Guest or anonymous |
+| Mode | Authenticated, server doesn't require | Authenticated, server requires | Encrypted session | Guest or anonymous |
 | --- | --- | --- | --- | --- |
-| `Disabled` | unsigned | `ServerRequiresSigning` | unsigned (encrypted) | unsigned |
-| `Enabled` | unsigned | signed | unsigned (encrypted) | unsigned |
-| `RequiredUnlessGuest` | signed | signed | unsigned (encrypted) | unsigned |
-| `Required` | signed | signed | unsigned (encrypted) | `GuestSessionRejected` |
+| `Disabled` | unsigned | `ServerRequiresSigning` | encrypted | unsigned |
+| `Enabled` | unsigned | signed | encrypted | unsigned |
+| `RequiredUnlessGuest` | signed | signed | encrypted | unsigned |
+| `Required` | signed | signed | encrypted | `GuestSessionRejected` |
 
-The checks run in this order: guest or null first (they have no keys, so they
-are never signed), then `ENCRYPT_DATA` (encryption already protects every
-message), then the mode. Errors are `SigningPolicyError` variants
-(`crates/smb/src/error.rs`): the client's policy refuses what the server
-offers, and the connection stays usable.
+A session is encrypted when the server sets `ENCRYPT_DATA` on an SMB 3.x
+dialect, or when the config sets `EncryptionMode::Required`. Other dialects
+have no encryption, so the flag means nothing there. `Encrypted` needs an
+encryptor and a decryptor: without them, `ready()` fails
+(`Error::InvalidMessage`) instead of sending plaintext.
+
+The checks run in this order: a guest or null session under `Required`
+fails first, then encryption (it already protects every message), then
+guest or null (no keys, so never signed), then the mode. Policy errors are
+`SigningPolicyError` variants (`crates/smb/src/error.rs`): the client's
+policy refuses what the server offers, and the connection stays usable.
 
 `Disabled` with a server that requires signing also fails earlier, in
 `SessionSetup::new` (`session/setup.rs`), before any credentials are sent.
@@ -50,10 +58,12 @@ server answers.
 
 Accessors on `SessionInfo`:
 
-- `should_sign()`: outgoing signing. `signing_required` when ready,
+- `should_encrypt()`: ready sessions only. `protection == Encrypted`.
+- `should_sign()`: outgoing signing. `protection == Signed` when ready,
   `sign_requests` while setting up.
-- `signing_required()`: ready sessions only. Whether every response must be
-  signed or encrypted.
+- `signing_required()`: ready sessions only. `protection == Signed`: whether
+  every response must be signed (an encrypted session's responses must be
+  encrypted instead).
 - `is_guest_or_null()`: ready sessions only. Used by `Session` to refuse
   binding a guest session (`GuestChannelBinding`, MS-SMB2 3.3.5.5).
 

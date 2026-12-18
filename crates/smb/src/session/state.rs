@@ -216,12 +216,22 @@ enum SessionInfoState {
     Ready {
         algos: SessionAlgos,
         flags: SessionFlags,
-        force_encryption: bool,
-        /// `Session.SigningRequired` (MS-SMB2 3.2.5.3.1).
-        signing_required: bool,
+        protection: SessionProtection,
     },
     /// The session is invalid, and should not be used anymore.
     Invalid,
+}
+
+/// How a ready session protects its messages. [`SessionInfo::ready`] decides it once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionProtection {
+    /// Every message is encrypted (`Session.EncryptData`), which also authenticates it.
+    /// Only possible when the session has an encryptor and a decryptor.
+    Encrypted,
+    /// Every message is signed (`Session.SigningRequired`).
+    Signed,
+    /// Neither: a guest or anonymous session, or one where neither side requires signing.
+    Unprotected,
 }
 
 /// Holds the information of a session, to be used for actions requiring data from session,
@@ -340,49 +350,84 @@ impl SessionInfo {
             ));
         }
 
-        // When session flags are finally set, make sure the server accepts encryption,
-        // if it is required for us. Also, make sure it is not a null/guest session.
-
-        let force_encryption = if conn_info.config.encryption_mode.is_required() {
-            if !flags.encrypt_data() {
-                log::debug!(
-                    "Note! session does not require encryption, but it is required by the connection config. Forcing encryption."
-                );
-            }
-            let encryption_ok =
-                if let SessionInfoState::SettingUp { algos, .. } = self.state.as_ref().unwrap() {
-                    algos.encryptor.is_some() && algos.decryptor.is_some()
-                } else {
-                    false
-                };
-            if !encryption_ok {
-                return Err(crate::Error::InvalidMessage(
-                    "Encryption is required by the connection config, but is not available!"
-                        .to_string(),
-                ));
-            }
-            true
-        } else {
-            false
-        };
-
-        let signing_required = session_signing_required(
-            conn_info.config.signing_mode,
-            conn_info.negotiation.server_requires_signing,
-            flags,
-        )?;
+        let can_encrypt = matches!(
+            &self.state,
+            Some(SessionInfoState::SettingUp { algos, .. })
+                if algos.encryptor.is_some() && algos.decryptor.is_some()
+        );
+        let protection = Self::_determine_protection(conn_info, flags, can_encrypt)?;
 
         self.state = match self.state.take() {
             Some(SessionInfoState::SettingUp { algos, .. }) => Some(SessionInfoState::Ready {
                 algos,
                 flags,
-                force_encryption,
-                signing_required,
+                protection,
             }),
             _ => unreachable!(),
         };
-        log::debug!("Session {} flags set: {:?}", self.session_id, flags);
+        log::debug!(
+            "Session {} flags set: {:?}, protection: {:?}",
+            self.session_id,
+            flags,
+            protection
+        );
         Ok(())
+    }
+
+    /// Decides how a session that the server set up with `flags` protects its messages,
+    /// or fails if the session breaks the connection's configuration. Only called by
+    /// [`Self::ready`]. `can_encrypt` is whether the session has an encryptor and a
+    /// decryptor.
+    ///
+    /// MS-SMB2 3.2.5.3.1:
+    /// - On SMB 3.x, `SMB2_SESSION_FLAG_ENCRYPT_DATA` sets `Session.EncryptData`. The
+    ///   client also encrypts when its config requires it ([`EncryptionMode::Required`]).
+    ///   Either way it fails if it can't encrypt, rather than sending unprotected. Other
+    ///   dialects have no encryption, and the flag means nothing there.
+    /// - Guest and anonymous sessions have no keys, so they are not signed.
+    /// - Otherwise the session is signed if the server requires it
+    ///   (`Connection.RequireSigning`) or the client does (`RequireMessageSigning`).
+    ///
+    /// [`EncryptionMode::Required`]: crate::connection::EncryptionMode::Required
+    fn _determine_protection(
+        conn_info: &ConnectionInfo,
+        flags: SessionFlags,
+        can_encrypt: bool,
+    ) -> crate::Result<SessionProtection> {
+        let mode = conn_info.config.signing_mode;
+        let server_requires_signing = conn_info.negotiation.server_requires_signing;
+        let guest = flags.is_guest_or_null_session();
+        if guest && mode == SigningMode::Required {
+            return Err(SigningPolicyError::GuestSessionRejected.into());
+        }
+
+        let server_encrypts = flags.encrypt_data() && conn_info.dialect.supports_encryption();
+        if conn_info.config.encryption_mode.is_required() || server_encrypts {
+            if !can_encrypt {
+                return Err(crate::Error::InvalidMessage(format!(
+                    "Session must be encrypted (server requires it: {server_encrypts}, \
+                    config requires it: {}), but no cipher is available",
+                    conn_info.config.encryption_mode.is_required()
+                )));
+            }
+            return Ok(SessionProtection::Encrypted);
+        }
+
+        if guest {
+            return Ok(SessionProtection::Unprotected);
+        }
+        let signed = match mode {
+            SigningMode::Disabled if server_requires_signing => {
+                return Err(SigningPolicyError::ServerRequiresSigning.into());
+            }
+            SigningMode::Disabled => false,
+            _ => server_requires_signing || mode >= SigningMode::RequiredUnlessGuest,
+        };
+        Ok(if signed {
+            SessionProtection::Signed
+        } else {
+            SessionProtection::Unprotected
+        })
     }
 
     /// Changes the state of the session to be invalid,
@@ -412,17 +457,13 @@ impl SessionInfo {
         matches!(self.state, Some(SessionInfoState::Invalid))
     }
 
-    /// Returns whether encryption is needed for this session:
-    /// * Either because the session flags require it,
-    /// * Or because the connection config requires it.
-    ///   If the session is not ready, it will return an error.
+    /// Returns whether every message on this session is encrypted, because the server or
+    /// the connection config requires it. If the session is not ready, it will return an error.
     pub fn should_encrypt(&self) -> crate::Result<bool> {
         match &self.state {
-            Some(SessionInfoState::Ready {
-                flags,
-                force_encryption,
-                ..
-            }) => Ok(flags.encrypt_data() || *force_encryption),
+            Some(SessionInfoState::Ready { protection, .. }) => {
+                Ok(*protection == SessionProtection::Encrypted)
+            }
             _ => Err(crate::Error::InvalidState(
                 "Session is not ready!".to_string(),
             )),
@@ -434,9 +475,9 @@ impl SessionInfo {
     /// If the session is not setting up or ready, it will return an error.
     pub fn should_sign(&self) -> crate::Result<bool> {
         match &self.state {
-            Some(SessionInfoState::Ready {
-                signing_required, ..
-            }) => Ok(*signing_required),
+            Some(SessionInfoState::Ready { protection, .. }) => {
+                Ok(*protection == SessionProtection::Signed)
+            }
             Some(SessionInfoState::SettingUp { sign_requests, .. }) => Ok(*sign_requests),
             _ => Err(crate::Error::InvalidState(
                 "Session is not setting up or ready!".to_string(),
@@ -445,12 +486,14 @@ impl SessionInfo {
     }
 
     /// Returns `Session.SigningRequired`: whether every response on the session must be
-    /// signed or encrypted. If the session is not ready, it will return an error.
+    /// signed. A session that encrypts doesn't sign; its responses must be encrypted
+    /// instead (see [`Self::should_encrypt`]). If the session is not ready, it will return
+    /// an error.
     pub fn signing_required(&self) -> crate::Result<bool> {
         match &self.state {
-            Some(SessionInfoState::Ready {
-                signing_required, ..
-            }) => Ok(*signing_required),
+            Some(SessionInfoState::Ready { protection, .. }) => {
+                Ok(*protection == SessionProtection::Signed)
+            }
             _ => Err(crate::Error::InvalidState(
                 "Session is not ready!".to_string(),
             )),
@@ -487,36 +530,6 @@ impl SessionInfo {
     }
 }
 
-/// Computes `Session.SigningRequired` for a session that the server set up with `flags`,
-/// or fails if the session breaks the configured [`SigningMode`].
-///
-/// MS-SMB2 3.2.5.3.1: guest and anonymous sessions are never signed, nor are sessions
-/// the server encrypts (`SMB2_SESSION_FLAG_ENCRYPT_DATA`). Otherwise the session is signed
-/// if the server requires it (`Connection.RequireSigning`) or the client does
-/// (`RequireMessageSigning`).
-pub(crate) fn session_signing_required(
-    mode: SigningMode,
-    server_requires_signing: bool,
-    flags: SessionFlags,
-) -> crate::Result<bool> {
-    if flags.is_guest_or_null_session() {
-        return match mode {
-            SigningMode::Required => Err(SigningPolicyError::GuestSessionRejected.into()),
-            _ => Ok(false),
-        };
-    }
-    if flags.encrypt_data() {
-        return Ok(false);
-    }
-    if mode == SigningMode::Disabled {
-        if server_requires_signing {
-            return Err(SigningPolicyError::ServerRequiresSigning.into());
-        }
-        return Ok(false);
-    }
-    Ok(server_requires_signing || mode >= SigningMode::RequiredUnlessGuest)
-}
-
 /// A helper struct for deriving SMB2 keys from a session key and preauth hash.
 ///
 /// This is relevant for SMB3+ dialects.
@@ -538,53 +551,95 @@ impl<'a> KeyDeriver<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::KeyDeriver;
-    use super::session_signing_required;
-    use crate::{Error, SigningPolicyError, connection::SigningMode};
-    use smb_msg::SessionFlags;
+    use super::{KeyDeriver, SessionInfo, SessionProtection};
+    use crate::{
+        Error, SigningPolicyError,
+        connection::{EncryptionMode, SigningMode, transformer::tests::conn_info},
+        dialects::DialectImpl,
+    };
+    use smb_msg::{Dialect, SessionFlags};
 
-    /// MS-SMB2 3.2.5.3.1, per mode: (session flags, server requires signing) -> SigningRequired.
+    /// MS-SMB2 3.2.5.3.1, per mode: (session flags, server requires signing, can encrypt)
+    /// -> the session's protection.
     #[test]
-    fn session_signing_required_table() {
+    fn session_protection_table() {
+        use SessionProtection::*;
         use SigningMode::*;
         let named = SessionFlags::new();
         let guest = SessionFlags::new().with_is_guest(true);
         let null = SessionFlags::new().with_is_null_session(true);
         let encrypted = SessionFlags::new().with_encrypt_data(true);
-        let rejected_guest = Err(SigningPolicyError::GuestSessionRejected);
-        let server_requires = Err(SigningPolicyError::ServerRequiresSigning);
+        let rejected_guest = Err(Some(SigningPolicyError::GuestSessionRejected));
+        let server_requires = Err(Some(SigningPolicyError::ServerRequiresSigning));
+        // Encryption is needed but impossible: not a policy refusal.
+        let no_cipher = Err(None);
         #[rustfmt::skip]
         let cases = [
-            // mode, flags, server requires signing, expected
-            (Disabled, named, false, Ok(false)),
-            (Disabled, named, true, server_requires),
-            (Disabled, guest, true, Ok(false)),
-            (Disabled, encrypted, true, Ok(false)),
-            (Enabled, named, false, Ok(false)),
-            (Enabled, named, true, Ok(true)),
-            (Enabled, guest, true, Ok(false)),
-            (Enabled, null, false, Ok(false)),
-            (Enabled, encrypted, true, Ok(false)),
-            (RequiredUnlessGuest, named, false, Ok(true)),
-            (RequiredUnlessGuest, guest, false, Ok(false)),
-            (RequiredUnlessGuest, null, true, Ok(false)),
-            (RequiredUnlessGuest, encrypted, false, Ok(false)),
-            (Required, named, false, Ok(true)),
-            (Required, named, true, Ok(true)),
-            (Required, guest, false, rejected_guest),
-            (Required, null, false, rejected_guest),
-            (Required, encrypted, false, Ok(false)),
+            // mode, flags, server requires signing, can encrypt, expected
+            (Disabled, named, false, true, Ok(Unprotected)),
+            (Disabled, named, true, true, server_requires),
+            (Disabled, guest, true, true, Ok(Unprotected)),
+            (Disabled, encrypted, true, true, Ok(Encrypted)),
+            (Enabled, named, false, true, Ok(Unprotected)),
+            (Enabled, named, true, true, Ok(Signed)),
+            (Enabled, guest, true, true, Ok(Unprotected)),
+            (Enabled, null, false, true, Ok(Unprotected)),
+            (Enabled, encrypted, true, true, Ok(Encrypted)),
+            (RequiredUnlessGuest, named, false, true, Ok(Signed)),
+            (RequiredUnlessGuest, guest, false, true, Ok(Unprotected)),
+            (RequiredUnlessGuest, null, true, true, Ok(Unprotected)),
+            (RequiredUnlessGuest, encrypted, false, true, Ok(Encrypted)),
+            (Required, named, false, true, Ok(Signed)),
+            (Required, named, true, true, Ok(Signed)),
+            (Required, guest, false, true, rejected_guest),
+            (Required, null, false, true, rejected_guest),
+            (Required, encrypted, false, true, Ok(Encrypted)),
+            // ENCRYPT_DATA without a cipher fails, rather than falling back to plaintext.
+            (Disabled, encrypted, false, false, no_cipher),
+            (Enabled, encrypted, false, false, no_cipher),
+            (Required, encrypted, false, false, no_cipher),
+            // Without the flag, a missing cipher doesn't matter.
+            (Required, named, false, false, Ok(Signed)),
         ];
-        for (mode, flags, server_requires_signing, expected) in cases {
-            let actual = match session_signing_required(mode, server_requires_signing, flags) {
-                Ok(required) => Ok(required),
-                Err(Error::SigningPolicy(refusal)) => Err(refusal),
+        for (mode, flags, server_requires_signing, can_encrypt, expected) in cases {
+            let mut info = conn_info(mode);
+            info.negotiation.server_requires_signing = server_requires_signing;
+            let actual = match SessionInfo::_determine_protection(&info, flags, can_encrypt) {
+                Ok(protection) => Ok(protection),
+                Err(Error::SigningPolicy(refusal)) => Err(Some(refusal)),
+                Err(Error::InvalidMessage(_)) => Err(None),
                 Err(e) => panic!("unexpected error {e} for {mode:?}, {flags:?}"),
             };
             assert_eq!(
                 actual, expected,
-                "{mode:?}, {flags:?}, server requires signing: {server_requires_signing}"
+                "{mode:?}, {flags:?}, server requires signing: {server_requires_signing}, \
+                can encrypt: {can_encrypt}"
             );
+        }
+    }
+
+    /// The config's `EncryptionMode::Required` encrypts a session the server doesn't,
+    /// and fails without a cipher. On SMB 2.x, `ENCRYPT_DATA` means nothing.
+    #[test]
+    fn session_protection_by_encryption_config_and_dialect() {
+        let named = SessionFlags::new();
+        let encrypted = SessionFlags::new().with_encrypt_data(true);
+        let mut required = conn_info(SigningMode::Required);
+        required.config.encryption_mode = EncryptionMode::Required;
+        let mut smb21 = conn_info(SigningMode::Enabled);
+        smb21.negotiation.dialect_rev = Dialect::Smb021;
+        smb21.dialect = DialectImpl::new(Dialect::Smb021);
+
+        #[rustfmt::skip]
+        let cases = [
+            // name, connection, flags, can encrypt, expected
+            ("config requires, can encrypt", &required, named, true, Some(SessionProtection::Encrypted)),
+            ("config requires, no cipher", &required, named, false, None),
+            ("SMB 2.1 ignores ENCRYPT_DATA", &smb21, encrypted, false, Some(SessionProtection::Unprotected)),
+        ];
+        for (name, info, flags, can_encrypt, expected) in cases {
+            let actual = SessionInfo::_determine_protection(info, flags, can_encrypt).ok();
+            assert_eq!(actual, expected, "{name}");
         }
     }
 
