@@ -161,9 +161,10 @@ mod tests {
     use std::net::{SocketAddr, TcpListener};
     use std::time::Duration;
 
-    /// Starts a server that reads the session request, answers with `reply`
-    /// and keeps the connection open until the client closes it.
-    fn serve(reply: Vec<u8>) -> (SocketAddr, std::thread::JoinHandle<()>) {
+    /// Starts a server that reads the session request and answers with `reply`. Then it
+    /// closes the connection if `close` is set, and otherwise keeps it open until the
+    /// client closes it.
+    fn serve(reply: Vec<u8>, close: bool) -> (SocketAddr, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
@@ -173,6 +174,9 @@ mod tests {
             socket.read_exact(&mut request).unwrap();
             assert_eq!(request[..4], [0x81, 0x00, 0x00, 0x44]);
             socket.write_all(&reply).unwrap();
+            if close {
+                return;
+            }
             // Ends on EOF, or on a reset if the client left bytes unread.
             let closed = socket.read_to_end(&mut Vec::new());
             log::debug!("Client closed the connection: {closed:?}");
@@ -180,22 +184,20 @@ mod tests {
         (addr, handle)
     }
 
-    /// A negative session response (RFC 1002 4.3.4) is reported as such, with its
-    /// error code read from the trailer.
-    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
-    async fn negative_session_response_is_rejected() {
-        let (addr, server) = serve(vec![0x83, 0x00, 0x00, 0x01, 0x8F]);
+    /// Connects to a server that answers the session request with `reply`, and returns the
+    /// result of `connect`.
+    #[maybe_async::maybe_async]
+    async fn connect_with(reply: &[u8], close: bool) -> crate::error::Result<()> {
+        let (addr, server) = serve(reply.to_vec(), close);
         let mut transport = NetBiosTransport::new(Duration::from_secs(5));
         let result = transport.connect("localhost", addr).await;
-        assert!(
-            matches!(result, Err(TransportError::NetBiosSessionRejected(0x8F))),
-            "{result:?}"
-        );
         drop(transport);
         server.join().unwrap();
+        result
     }
 
-    /// After a positive session response, SMB messages are framed as over TCP.
+    /// After a positive session response (RFC 1002 4.3.3), SMB messages are framed as
+    /// over TCP.
     #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
     async fn positive_session_response_then_message() {
         let body = b"smb message".to_vec();
@@ -208,7 +210,7 @@ mod tests {
         framed.extend_from_slice(&body);
         let mut reply = vec![0x82, 0x00, 0x00, 0x00];
         reply.extend_from_slice(&framed);
-        let (addr, server) = serve(reply);
+        let (addr, server) = serve(reply, false);
 
         let mut transport = NetBiosTransport::new(Duration::from_secs(5));
         transport.connect("localhost", addr).await.unwrap();
@@ -218,20 +220,93 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// A packet other than a session response is an invalid message, whatever its
-    /// trailer holds. Here: a session request whose name bytes are below `'A'`.
+    /// A negative session response (RFC 1002 4.3.4) is reported as such, with each error
+    /// code RFC 1002 defines read from the trailer.
     #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
-    async fn non_response_packet_is_rejected() {
-        let mut reply = vec![0x81, 0x00, 0x00, 0x44, 0x20];
-        reply.extend_from_slice(&[0x00; 0x43]);
-        let (addr, server) = serve(reply);
-        let mut transport = NetBiosTransport::new(Duration::from_secs(5));
-        let result = transport.connect("localhost", addr).await;
+    async fn negative_session_response_is_rejected() {
+        for code in [0x80, 0x81, 0x82, 0x83, 0x8F] {
+            let result = connect_with(&[0x83, 0x00, 0x00, 0x01, code], false).await;
+            assert!(
+                matches!(result, Err(TransportError::NetBiosSessionRejected(c)) if c == code),
+                "{code:#04x}: {result:?}"
+            );
+        }
+    }
+
+    /// An error code RFC 1002 doesn't define is a parse error.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn negative_session_response_with_unknown_code_is_a_parse_error() {
+        let result = connect_with(&[0x83, 0x00, 0x00, 0x01, 0x84], false).await;
         assert!(
-            matches!(result, Err(TransportError::InvalidMessage)),
+            matches!(result, Err(TransportError::ParseError(_))),
             "{result:?}"
         );
-        drop(transport);
-        server.join().unwrap();
+    }
+
+    /// Session response trailers have fixed sizes: none for a positive response, one byte
+    /// for a negative one. Any other length is an invalid message, and its bytes are not
+    /// read.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn session_response_with_wrong_length_is_rejected() {
+        let replies: [&[u8]; 4] = [
+            &[0x82, 0x00, 0x00, 0x01, 0x00],
+            &[0x82, 0x00, 0xFF, 0xFF],
+            &[0x83, 0x00, 0x00, 0x00],
+            &[0x83, 0x00, 0x00, 0x02, 0x8F, 0x00],
+        ];
+        for reply in replies {
+            let result = connect_with(reply, false).await;
+            assert!(
+                matches!(result, Err(TransportError::InvalidMessage)),
+                "{reply:02x?}: {result:?}"
+            );
+        }
+    }
+
+    /// A packet other than a positive or negative session response is an invalid message,
+    /// whatever its trailer holds: a session request (here with name bytes below `'A'`),
+    /// a retarget response (RFC 1002 4.3.5, not supported), and a keep-alive (4.3.7) sent
+    /// before the session response, which RFC 1002 only allows once the session is up.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn non_response_packet_is_rejected() {
+        let mut request = vec![0x81, 0x00, 0x00, 0x44, 0x20];
+        request.extend_from_slice(&[0x00; 0x43]);
+        let retarget = [0x84, 0x00, 0x00, 0x06, 127, 0, 0, 1, 0x00, 0x8B];
+        let keep_alive = [0x85, 0x00, 0x00, 0x00, 0x82, 0x00, 0x00, 0x00];
+        for reply in [&request[..], &retarget, &keep_alive] {
+            let result = connect_with(reply, false).await;
+            assert!(
+                matches!(result, Err(TransportError::InvalidMessage)),
+                "{:02x?}: {result:?}",
+                &reply[..4]
+            );
+        }
+    }
+
+    /// A header with flags set (RFC 1002 4.3.1; only the length extension bit is defined,
+    /// and a session response never needs it) is a parse error.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn header_with_flags_is_a_parse_error() {
+        for flags in [0x01, 0x80] {
+            let result = connect_with(&[0x82, flags, 0x00, 0x00], false).await;
+            assert!(
+                matches!(result, Err(TransportError::ParseError(_))),
+                "{flags:#04x}: {result:?}"
+            );
+        }
+    }
+
+    /// A server that closes the connection before its response is complete, in the header
+    /// or in the trailer, leaves the client not connected.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn connection_closed_during_response_is_not_connected() {
+        let replies: [&[u8]; 3] = [&[], &[0x83, 0x00], &[0x83, 0x00, 0x00, 0x01]];
+        for reply in replies {
+            let result = connect_with(reply, true).await;
+            assert!(
+                matches!(result, Err(TransportError::NotConnected)),
+                "{reply:02x?}: {result:?}"
+            );
+        }
     }
 }
