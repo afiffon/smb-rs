@@ -20,15 +20,14 @@ impl FileTime {
     const SCALE_VALUE_TO_NANOS: u64 = 100;
     const SCALE_VALUE_TO_SECS: u64 = 1_000_000_000 / Self::SCALE_VALUE_TO_NANOS;
 
-    /// Converts the FileTime to a PrimitiveDateTime.
-    ///
-    /// A FileTime can hold dates up to about year 60056, but a `PrimitiveDateTime`
-    /// ends at year 9999. Values past that saturate to [`PrimitiveDateTime::MAX`];
-    /// use [`FileTime::try_date_time`] to detect them.
-    ///
-    /// > This is a legacy method. Use `FileTime::Into<PrimitiveDateTime>` instead.
+    /// Converts the FileTime to a PrimitiveDateTime, saturating past year 9999
+    /// like `PrimitiveDateTime::from(file_time)`.
+    #[deprecated(
+        since = "0.15.0",
+        note = "use `PrimitiveDateTime::from(file_time)`, or `FileTime::try_date_time` to detect dates past year 9999"
+    )]
     pub fn date_time(&self) -> PrimitiveDateTime {
-        self.try_date_time().unwrap_or(PrimitiveDateTime::MAX)
+        PrimitiveDateTime::from(*self)
     }
 
     /// Converts the FileTime to a PrimitiveDateTime, or returns `None` if the
@@ -99,10 +98,12 @@ impl From<PrimitiveDateTime> for FileTime {
     }
 }
 
-/// Saturates past year 9999, like [`FileTime::date_time`].
+/// A FileTime can hold dates up to about year 60056, but a `PrimitiveDateTime`
+/// ends at year 9999. Values past that saturate to [`PrimitiveDateTime::MAX`];
+/// use [`FileTime::try_date_time`] to detect them.
 impl From<FileTime> for PrimitiveDateTime {
     fn from(val: FileTime) -> Self {
-        val.date_time()
+        val.try_date_time().unwrap_or(PrimitiveDateTime::MAX)
     }
 }
 
@@ -126,6 +127,8 @@ impl From<FileTime> for SystemTime {
 }
 
 #[cfg(test)]
+// The tests keep covering the deprecated `date_time` until it is removed.
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use time::macros::datetime;
