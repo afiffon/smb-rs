@@ -380,7 +380,8 @@ impl SessionInfo {
     ///   client also encrypts when its config requires it ([`EncryptionMode::Required`]).
     ///   Either way it fails if it can't encrypt, rather than sending unprotected. Other
     ///   dialects have no encryption, and the flag means nothing there.
-    /// - Guest and anonymous sessions have no keys, so they are not signed.
+    /// - Guest and anonymous sessions have no keys, so they are neither signed nor
+    ///   encrypted (3.2.4.1.8). One that must be encrypted fails.
     /// - Otherwise the session is signed if the server requires it
     ///   (`Connection.RequireSigning`) or the client does (`RequireMessageSigning`).
     ///
@@ -398,11 +399,15 @@ impl SessionInfo {
         }
 
         let server_encrypts = flags.encrypt_data() && conn_info.dialect.supports_encryption();
-        if conn_info.config.encryption_mode.is_required() || server_encrypts {
-            if !can_encrypt {
+        let config_encrypts = conn_info.config.encryption_mode.is_required();
+        if config_encrypts || server_encrypts {
+            // A guest or anonymous session is never encrypted (3.2.4.1.8): the server
+            // derives no encryption keys for it (3.3.5.5.3). Rather than silently send
+            // plaintext on a session that must be encrypted, fail.
+            if guest || !can_encrypt {
                 return Err(crate::Error::EncryptionUnavailable {
                     server_requires: server_encrypts,
-                    config_requires: conn_info.config.encryption_mode.is_required(),
+                    config_requires: config_encrypts,
                 });
             }
             return Ok(SessionProtection::Encrypted);
@@ -564,6 +569,7 @@ mod tests {
         let guest = SessionFlags::new().with_is_guest(true);
         let null = SessionFlags::new().with_is_null_session(true);
         let encrypted = SessionFlags::new().with_encrypt_data(true);
+        let guest_encrypted = guest.with_encrypt_data(true);
         let rejected_guest = Err(Some(SigningPolicyError::GuestSessionRejected));
         let server_requires = Err(Some(SigningPolicyError::ServerRequiresSigning));
         // Encryption is needed but impossible: not a signing policy refusal.
@@ -595,6 +601,8 @@ mod tests {
             (Required, encrypted, false, false, no_cipher),
             // Without the flag, a missing cipher doesn't matter.
             (Required, named, false, false, Ok(Signed)),
+            // A guest session is never encrypted (3.2.4.1.8), so the flag fails it too.
+            (Enabled, guest_encrypted, false, true, no_cipher),
         ];
         for (mode, flags, server_requires_signing, can_encrypt, expected) in cases {
             let mut info = conn_info(mode);
@@ -641,7 +649,8 @@ mod tests {
     }
 
     /// The config's `EncryptionMode::Required` encrypts a session the server doesn't,
-    /// and fails without a cipher. On SMB 2.x, `ENCRYPT_DATA` means nothing.
+    /// and fails without a cipher, or for a guest or anonymous session, which is never
+    /// encrypted (MS-SMB2 3.2.4.1.8). On SMB 2.x, `ENCRYPT_DATA` means nothing.
     #[test]
     fn session_protection_by_encryption_config_and_dialect() {
         let named = SessionFlags::new();
@@ -663,17 +672,30 @@ mod tests {
             let actual = SessionInfo::_determine_protection(info, flags, can_encrypt).ok();
             assert_eq!(actual, expected, "{name}");
         }
-        let actual = SessionInfo::_determine_protection(&required, named, false);
-        assert!(
-            matches!(
-                actual,
-                Err(Error::EncryptionUnavailable {
-                    server_requires: false,
-                    config_requires: true
-                })
-            ),
-            "{actual:?}"
-        );
+        // `SigningMode::Required` rejects guest sessions before encryption is considered.
+        let mut required_enabled = conn_info(SigningMode::Enabled);
+        required_enabled.config.encryption_mode = EncryptionMode::Required;
+        let guest = SessionFlags::new().with_is_guest(true);
+        let null = SessionFlags::new().with_is_null_session(true);
+        #[rustfmt::skip]
+        let failing = [
+            ("config requires, no cipher", &required, named, false),
+            ("config requires, guest", &required_enabled, guest, true),
+            ("config requires, anonymous", &required_enabled, null, true),
+        ];
+        for (name, info, flags, can_encrypt) in failing {
+            let actual = SessionInfo::_determine_protection(info, flags, can_encrypt);
+            assert!(
+                matches!(
+                    actual,
+                    Err(Error::EncryptionUnavailable {
+                        server_requires: false,
+                        config_requires: true
+                    })
+                ),
+                "{name}: {actual:?}"
+            );
+        }
     }
 
     static SESSION_KEY: [u8; 16] = [

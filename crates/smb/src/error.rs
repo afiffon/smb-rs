@@ -152,13 +152,14 @@ pub enum Error {
     #[error("Signing policy: {0}")]
     SigningPolicy(#[from] SigningPolicyError),
     /// A session must be encrypted, because the server requires it (`ENCRYPT_DATA`) or
-    /// the config does ([`EncryptionMode::Required`]), but the client has no cipher for
-    /// it: none was negotiated, none is compiled in, or the config disables encryption.
-    /// The client fails instead of sending plaintext.
+    /// the config does ([`EncryptionMode::Required`]), but the client can't encrypt it:
+    /// it is a guest or anonymous session, which is never encrypted (MS-SMB2 3.2.4.1.8),
+    /// or the client has no cipher for it (none was negotiated, none is compiled in, or
+    /// the config disables encryption). The client fails instead of sending plaintext.
     ///
     /// [`EncryptionMode::Required`]: crate::connection::EncryptionMode::Required
     #[error(
-        "session must be encrypted (server requires it: {server_requires}, config requires it: {config_requires}), but no cipher is available"
+        "session must be encrypted (server requires it: {server_requires}, config requires it: {config_requires}), but it can't be: a guest or anonymous session, or no cipher available"
     )]
     EncryptionUnavailable {
         server_requires: bool,
