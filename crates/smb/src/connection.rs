@@ -911,20 +911,18 @@ impl Drop for ConnectionMessageHandler {
         };
 
         // `Drop` may run where there is no runtime, e.g. on a plain thread, or after the runtime
-        // that ran the connection returned. Spawning there panics.
-        //
-        // Not `sync_helpers::with_current_runtime`: the spawned future must own `worker`, and
-        // the fallback needs it too. A closure that moves `worker` drops it when there is no
-        // runtime, before the fallback could run.
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(async move {
-                    if let Err(e) = worker.stop().await {
-                        log::debug!("Failed to stop the worker on drop: {e}");
-                    }
-                });
-            }
-            Err(_) => worker.stop_without_runtime(),
+        // that ran the connection returned. Spawning there panics, so stop without awaiting.
+        let spawned = with_current_runtime("stopping a dropped connection", |runtime| {
+            let worker = Arc::clone(&worker);
+            runtime.spawn(async move {
+                if let Err(e) = worker.stop().await {
+                    log::debug!("Failed to stop the worker on drop: {e}");
+                }
+            });
+        });
+        if let Err(e) = spawned {
+            log::debug!("Stopping the worker without waiting for its loops: {e}");
+            worker.stop_without_runtime();
         }
     }
 }

@@ -33,7 +33,7 @@ where
 
     /// The backend implementation of the worker -
     /// multi-threaded or async, depending on the crate configuration.
-    backend_impl: Mutex<Option<Arc<BackendImplT>>>,
+    pub(super) backend_impl: Mutex<Option<Arc<BackendImplT>>>,
 
     transformer: Transformer,
 
@@ -326,27 +326,6 @@ where
 
     fn transformer(&self) -> &Transformer {
         &self.transformer
-    }
-}
-
-#[cfg(feature = "async")]
-impl ParallelWorker<super::async_backend::AsyncBackend> {
-    /// Stops the worker where there is no Tokio runtime to run [`Worker::stop`] on, such as
-    /// a `Drop` on a plain thread: ends the loops and closes the connection, without waiting
-    /// for the loops to finish. They finish when their runtime next runs them, or are dropped
-    /// with it. The receive loop fails any waiters as it ends.
-    pub(crate) fn stop_without_runtime(&self) {
-        let backend = match self.backend_impl.try_lock() {
-            Ok(mut backend) => backend.take(),
-            Err(e) => {
-                log::debug!("Worker is being stopped elsewhere, not stopping it: {e}");
-                return;
-            }
-        };
-        match backend {
-            Some(backend) => backend.cancel(),
-            None => log::debug!("Worker is already stopped."),
-        }
     }
 }
 

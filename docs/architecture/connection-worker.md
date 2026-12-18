@@ -387,9 +387,9 @@ is set or the channel disconnects). The notification path does not use
   loop next runs. It does not use a sentinel message and has no `unwrap`.
 - `cancel`: the plain (non-async) first half of `stop`: sets `stopped`,
   cancels the token and closes the connection, without joining the loops.
-  `ParallelWorker::stop_without_runtime` calls it when
+  `ParallelWorker::stop_without_runtime` (`async_backend.rs`) calls it when
   `ConnectionMessageHandler` is dropped where there is no Tokio runtime
-  (`Handle::try_current()` fails), since spawning `stop()` there panics. The
+  (`sync_helpers::with_current_runtime` fails), since spawning `stop()` there panics. The
   loops end when their runtime next runs them, or are dropped with it.
 
 ## 7. Transport layer: `crates/smb-transport`
@@ -537,11 +537,13 @@ Entry points:
 
 - `Connection::close()` (`connection.rs:178-183`) calls `worker.stop()`.
 - `Drop for ConnectionMessageHandler`:
-  - sync (`connection.rs:852-861`): `stop_notify()` (not in
-    `single_threaded`), then `worker.stop().ok()` **inline in `drop`**.
-  - async (`connection.rs:864-878`): `stop_notify()`, then
-    `tokio::task::spawn(async move { worker.stop().await.ok() })`. That call
-    requires a running tokio runtime at drop time.
+  - sync: `stop_notify()` (not in `single_threaded`), then `worker.stop()`
+    **inline in `drop`**, logging an error.
+  - async: `stop_notify()`, then, through
+    `sync_helpers::with_current_runtime`, spawns `stop()` on a clone of the
+    worker `Arc`. Where there is no runtime it keeps the original `Arc` and
+    calls `stop_without_runtime()` instead, which cancels the loops without
+    awaiting them.
 - `ParallelWorker::stop` (`base.rs`): calls `stop_and_fail_waiters()`
   (sets `ParallelWorker.stopped` and fails every waiter), `take()`s the backend (a second call returns
   `InvalidState("No backend present for worker.")`), then calls
