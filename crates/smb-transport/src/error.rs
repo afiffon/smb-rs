@@ -25,6 +25,11 @@ pub enum TransportError {
     /// [`SmbTransportRead::set_read_timeout`][crate::SmbTransportRead] (sync only).
     #[error("Read timed out after {0:?}")]
     ReadTimeout(std::time::Duration),
+    /// A message of this many bytes is too large to send: the transport header's 24-bit
+    /// length field holds at most [`SmbTcpMessageHeader::MAX_LENGTH`][crate::SmbTcpMessageHeader::MAX_LENGTH]
+    /// (MS-SMB2 2.1).
+    #[error("Message of {0} bytes is larger than the transport's maximum of 16 MiB - 1")]
+    MessageTooLarge(usize),
     #[error("Invalid address: {0}")]
     InvalidAddress(String),
     /// The server answered the NetBIOS session request with a negative session

@@ -14,6 +14,9 @@ pub struct SmbTcpMessageHeader {
 impl SmbTcpMessageHeader {
     /// Size of the header, including the magic number (0x00).
     pub const SIZE: usize = 4;
+
+    /// The largest message length the 24-bit length field holds (MS-SMB2 2.1).
+    pub const MAX_LENGTH: u32 = 0xFF_FFFF;
 }
 
 #[cfg(test)]
