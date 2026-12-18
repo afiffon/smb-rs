@@ -37,7 +37,8 @@ fn start_server() -> TestServer {
 }
 
 fn start_server_with_dates(not_before: i32, not_after: i32, wrong_key: bool) -> TestServer {
-    let (endpoint, fingerprint) = common::server_endpoint(not_before, not_after, wrong_key);
+    let (endpoint, fingerprint) =
+        common::quic::self_signed_quic_server(not_before, not_after, wrong_key);
     let address = endpoint.local_addr().expect("a local address");
 
     // Accept in the background; the handshake is all these tests look at.

@@ -26,7 +26,7 @@ async fn client_sends_a_framed_request_and_receives_the_response() {
     let request = b"\xfeSMB negotiate request".to_vec();
     let response = b"\xfeSMB negotiate response".to_vec();
 
-    let (endpoint, fingerprint) = common::server_endpoint(2020, 2040, false);
+    let (endpoint, fingerprint) = common::quic::self_signed_quic_server(2020, 2040, false);
     let address = endpoint.local_addr().unwrap();
     let (received_tx, received_rx) = oneshot::channel();
     let (closed_tx, closed_rx) = oneshot::channel();
