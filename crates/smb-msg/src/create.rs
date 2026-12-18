@@ -3,7 +3,6 @@
 //! Create & Close (files) requests and responses.
 
 use std::fmt::{Debug, Display};
-use std::io::Cursor;
 
 #[cfg(feature = "client")]
 use std::io::SeekFrom;
@@ -39,16 +38,26 @@ impl FileId {
     };
 }
 
+impl FileId {
+    /// Splits the 16 wire bytes, read as a little-endian `u128`: the low half
+    /// is `Persistent` and the high half is `Volatile` (MS-SMB2 2.2.14.1).
+    fn from_u128(value: u128) -> Self {
+        FileId {
+            persistent: value as u64,
+            volatile: (value >> 64) as u64,
+        }
+    }
+}
+
 impl From<[u8; 16]> for FileId {
     fn from(data: [u8; 16]) -> Self {
-        let mut cursor = Cursor::new(data);
-        Self::read_le(&mut cursor).expect("a FileId is two u64s: exactly the 16 bytes given")
+        Self::from_u128(u128::from_le_bytes(data))
     }
 }
 
 impl From<Guid> for FileId {
     fn from(guid: Guid) -> Self {
-        <[u8; 16]>::from(guid).into()
+        Self::from_u128(guid.as_u128())
     }
 }
 
@@ -900,9 +909,22 @@ pub struct CloseFlags {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use crate::*;
 
     use super::*;
+
+    /// `From<[u8; 16]>` and `From<Guid>` split the bytes the way binrw reads a
+    /// FileId off the wire.
+    #[test]
+    fn file_id_from_bytes_matches_wire_layout() {
+        let bytes: [u8; 16] = std::array::from_fn(|i| i as u8 + 1);
+        let parsed = FileId::read_le(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(parsed.persistent, 0x0807060504030201);
+        assert_eq!(FileId::from(bytes), parsed);
+        assert_eq!(FileId::from(Guid::from(bytes)), parsed);
+    }
 
     // POSIX CREATE request payload from Samba 4.23.8 capture frame 9674.
     #[cfg(all(feature = "client", feature = "server"))]

@@ -1,4 +1,4 @@
-use std::{fmt::Display, io::Cursor, str::FromStr};
+use std::{fmt::Display, str::FromStr};
 
 use binrw::prelude::*;
 use rand::{Rng, rngs::OsRng};
@@ -81,13 +81,7 @@ impl Guid {
 
     /// Returns the GUID as a `u128` value.
     pub fn as_u128(&self) -> u128 {
-        let mut bytes = [0u8; 16];
-        {
-            let mut cursor = Cursor::new(&mut bytes[..]);
-            self.write(&mut cursor)
-                .expect("a GUID is 16 bytes, so writing it to a 16-byte buffer cannot fail");
-        }
-        u128::from_le_bytes(bytes)
+        u128::from_le_bytes((*self).into())
     }
 }
 
@@ -120,30 +114,37 @@ macro_rules! guid {
 /// Prefer `make_guid!` when constructing GUIDs in SMB filesystem contexts.
 pub use guid as make_guid;
 
+/// Reads the wire layout: three little-endian integers, then 8 bytes.
 impl From<[u8; 16]> for Guid {
-    fn from(value: [u8; 16]) -> Self {
-        Self::try_from(&value).expect("a GUID is 16 bytes, so reading it from 16 bytes cannot fail")
+    fn from(b: [u8; 16]) -> Self {
+        Guid(
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            u16::from_le_bytes([b[4], b[5]]),
+            u16::from_le_bytes([b[6], b[7]]),
+            [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
+        )
     }
 }
 
+/// Never fails; kept for compatibility. Prefer [`Guid::from`].
 impl TryFrom<&[u8; 16]> for Guid {
     type Error = binrw::Error;
 
     fn try_from(value: &[u8; 16]) -> Result<Self, Self::Error> {
-        let mut cursor = Cursor::new(value);
-        Guid::read(&mut cursor)
+        Ok(Guid::from(*value))
     }
 }
 
+/// Writes the wire layout, the inverse of `From<[u8; 16]> for Guid`.
 impl From<Guid> for [u8; 16] {
     fn from(val: Guid) -> Self {
-        let mut cursor = Cursor::new(Vec::new());
-        val.write(&mut cursor)
-            .expect("writing a GUID to a growable buffer cannot fail");
-        cursor
-            .into_inner()
-            .try_into()
-            .expect("a GUID is written as exactly 16 bytes")
+        let Guid(a, b, c, d) = val;
+        let mut bytes = [0u8; 16];
+        bytes[0..4].copy_from_slice(&a.to_le_bytes());
+        bytes[4..6].copy_from_slice(&b.to_le_bytes());
+        bytes[6..8].copy_from_slice(&c.to_le_bytes());
+        bytes[8..16].copy_from_slice(&d);
+        bytes
     }
 }
 
@@ -229,5 +230,14 @@ mod tests {
 
     test_binrw! {
         Guid: PARSED_GUID_VALUE => TEST_GUID_BYTES
+    }
+
+    /// The byte-array conversions match the binrw wire layout.
+    #[test]
+    pub fn test_guid_bytes_match_wire_layout() {
+        let bytes: [u8; 16] = hex_to_u8_array! {TEST_GUID_BYTES}.try_into().unwrap();
+        assert_eq!(Guid::from(bytes), PARSED_GUID_VALUE);
+        assert_eq!(<[u8; 16]>::from(PARSED_GUID_VALUE), bytes);
+        assert_eq!(PARSED_GUID_VALUE.as_u128(), u128::from_le_bytes(bytes));
     }
 }
