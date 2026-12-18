@@ -76,6 +76,15 @@ pub enum Error {
         provided: usize,
     },
 
+    /// A WRITE response reports more bytes written than the request sent
+    /// (MS-SMB2 2.2.22: `Count` can't exceed the request's `Length`).
+    ///
+    /// A smaller count is a partial write, not an error. File writes return
+    /// this inside a [`std::io::Error`] of kind
+    /// [`InvalidData`](std::io::ErrorKind::InvalidData).
+    #[error("WRITE response reports {written} bytes written, more than the {requested} bytes sent")]
+    InvalidWriteCount { written: u32, requested: usize },
+
     #[error("Url parse error: {0}")]
     UrlParseError(#[from] url::ParseError),
     #[error("Unsupported authentication mechanism: {0}")]

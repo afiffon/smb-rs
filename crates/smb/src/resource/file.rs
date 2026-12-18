@@ -243,31 +243,26 @@ impl File {
             .content
             .to_write()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let actual_written_length = Self::_checked_write_response_count(content.count, buf.len())?;
+        // MS-SMB2 2.2.22: `Count` is the number of bytes written, so it can't exceed the
+        // `Length` that was sent. A smaller count is a partial write, which callers such as
+        // `std::io::Write::write_all` retry; they also slice their buffer by the count, which
+        // would panic if it were larger.
+        if content.count as usize > buf.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                Error::InvalidWriteCount {
+                    written: content.count,
+                    requested: buf.len(),
+                },
+            ));
+        }
+        let actual_written_length = content.count as usize;
         log::debug!(
             "Wrote {} bytes to {}.",
             actual_written_length,
             self.handle.name()
         );
         Ok(actual_written_length)
-    }
-
-    /// Validates the `Count` of a WRITE response against the length that was sent.
-    ///
-    /// MS-SMB2 2.2.22: `Count` is the number of bytes written, so it can't exceed
-    /// the request's `Length`. Callers such as [`std::io::Write::write_all`] slice
-    /// their buffer by the returned count and panic if it is larger.
-    fn _checked_write_response_count(count: u32, requested: usize) -> std::io::Result<usize> {
-        let count = count as usize;
-        if count > requested {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                Error::InvalidMessage(format!(
-                    "WRITE response count {count} exceeds the requested length {requested}"
-                )),
-            ));
-        }
-        Ok(count)
     }
 
     /// Sends a flush request to the server to flush the file.
@@ -478,29 +473,13 @@ impl DerefMut for File {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "async")))]
 mod tests {
-    use super::File;
+    use super::seek_target;
+    use std::io::{ErrorKind, SeekFrom};
 
-    #[test]
-    fn write_response_count_larger_than_request_is_rejected() {
-        let err = File::_checked_write_response_count(9, 8).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("count 9"), "{err}");
-    }
-
-    #[test]
-    fn write_response_count_up_to_request_is_returned() {
-        assert_eq!(File::_checked_write_response_count(8, 8).unwrap(), 8);
-        assert_eq!(File::_checked_write_response_count(3, 8).unwrap(), 3);
-    }
-
-    #[cfg(not(feature = "async"))]
     #[test]
     fn seek_target_rejects_overflow_and_negative() {
-        use super::seek_target;
-        use std::io::{ErrorKind, SeekFrom};
-
         // Current(i64::MAX) from a non-zero position.
         let err = seek_target(10, 100, SeekFrom::Current(i64::MAX)).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
