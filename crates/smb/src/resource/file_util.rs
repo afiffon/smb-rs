@@ -1,3 +1,5 @@
+// Only the std-fs `Mutex<File>` impls below use these.
+#[cfg(feature = "std-fs-impls")]
 use crate::sync_helpers::*;
 use maybe_async::*;
 
