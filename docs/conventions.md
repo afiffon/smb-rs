@@ -161,11 +161,57 @@ The `smb` crate builds in exactly one of three modes: `async`,
 
 - **`pub(crate)` unless it is public API.** Ask whether every new `pub` item
   really needs to be public (#197, #206).
-- **`getset` is for the public API.** Config structs keep their fields
-  `pub(crate)` and expose `getset` accessors to users. Code inside the crate
-  reads the fields directly (#199, #206).
+- **Public config structs use `getset`, not `pub` fields.** This covers
+  `ClientConfig`, `ConnectionConfig` and `AuthMethodsConfig`. Reason:
+  callers can't build them with struct literals, so adding a field doesn't
+  break them (see [API stability](#api-stability)) (#199, #206, #217).
+  - Fields are `pub(crate)`. The struct derives `Getters`/`CopyGetters`,
+    `Setters` and `WithSetters`, plus `MutGetters` for nested configs such as
+    `connection_mut()`.
+  - Getters on `Copy` fields use `get_copy`, so they return `bool` or
+    `Option<u32>` rather than `&bool`. Other fields use `get`.
+  - Users start from `Default`, build with `with_*`, and change a value with
+    `set_*` or `*_mut()`.
+  - When a field has an effective-value accessor, such as
+    `ConnectionConfig::timeout()` or `default_transaction_size()`, skip the
+    generated getter for it. Don't change what that method returns.
+  - Code inside the crate reads the fields directly.
+- **Internal option structs such as `ReceiveOptions` use getset's
+  struct-level defaults,** `#[getset(get = "pub", set = "pub",
+  set_with = "pub")]`, with `pub(crate)` fields and no per-field tuning.
+  They carry no compatibility promise and no `config_api.rs` coverage. Keep
+  changes to them minimal (#217).
+- **Name a bool config field for the feature,** such as `compression` or
+  `notifications`, with no `_enabled` suffix or `disable_` prefix, so the
+  accessors read `with_compression(true)` (#217).
 - **Prefix private helpers with `_`** as the surrounding code does, for
   example `_recv_upstream` (#199).
+
+## API stability
+
+- **These rules cover the public config structs** (`ClientConfig`,
+  `ConnectionConfig`, `AuthMethodsConfig`), not internal option structs.
+- **Adding a config field must not break callers.** That is why config
+  fields are private and reached through accessors (#217).
+- **Renaming or removing a public accessor, or changing a default, is a
+  breaking change.** List it under breaking changes in the PR description
+  (#217).
+- **Keep a renamed accessor as a deprecated method.** Use
+  `#[deprecated(since = "...", note = "...")]`, map it to the new accessor,
+  and name the replacement in the note. If the meaning is inverted
+  (`disable_notifications` became `notifications`), say so in the note.
+  Reason: a caller who renames the call without flipping the value gets a
+  silent bug (#217).
+- **Update `crates/smb/tests/config_api.rs` with every new public config
+  field or accessor.** It calls each accessor with explicit types and checks
+  the defaults, so a removal, a type change or a new default fails it.
+  Additions don't (#217).
+- **`scripts/semver-checks.sh` runs before publishing.** It checks the
+  published crates against their last release, and CI runs it on `v*` tags,
+  one job per group of checks. Run it locally before a release; with no
+  argument it runs every group. A reported break needs a version bump; to
+  publish anyway, dispatch the workflow with `skip_semver` and record why
+  (#217).
 
 ## Features and configuration
 
@@ -178,7 +224,12 @@ The `smb` crate builds in exactly one of three modes: `async`,
   Prefer a mode enum (`Disabled`, `Enabled`, `Required`) over a boolean when
   "required" is a meaningful choice (#197).
 - **Build without optional features.** Make sure the crate builds and tests
-  pass with a relevant feature disabled, not only with defaults (#205).
+  pass with a relevant feature disabled, not only with defaults (#205). CI
+  checks `smb` with only the threading mode enabled.
+- **CI enables `COMMON_FEATURES` in every job that takes a feature list.**
+  Add a new stable optional feature to that list in
+  `.github/workflows/build.yml` and to the default in
+  `scripts/semver-checks.sh` (#217).
 
 ## Panics and shutdown
 
@@ -261,7 +312,8 @@ The `smb` crate builds in exactly one of three modes: `async`,
 
 - `cargo fmt --check`.
 - Clippy as CI runs it, per mode, on the nightly toolchain CI uses:
-  `cargo +nightly clippy --no-default-features --features "<mode>,sign,encrypt,compress,kerberos" -- -Dclippy::all`.
+  `cargo +nightly clippy --no-default-features --features "<mode>,sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport" -- -Dclippy::all`
+  (the workflow's `COMMON_FEATURES`).
   New nightly lints can break CI on code you didn't touch. Fix them in a
   separate commit.
 - Unit tests in all three modes, and `smb-transport` in sync and async mode.

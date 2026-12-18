@@ -11,11 +11,9 @@ use smb::{
 };
 
 fn posix_config(mode: PosixExtensionMode) -> ConnectionConfig {
-    ConnectionConfig {
-        encryption_mode: EncryptionMode::Disabled,
-        posix_extension_mode: mode,
-        ..common::default_connection_config()
-    }
+    common::default_connection_config()
+        .with_encryption_mode(EncryptionMode::Disabled)
+        .with_posix_extension_mode(mode)
 }
 
 #[test_log::test(maybe_async::test(
@@ -81,10 +79,7 @@ async fn test_posix_create_and_reopen() -> smb::Result<()> {
     async(feature = "async", tokio::test(flavor = "multi_thread"))
 ))]
 async fn test_posix_requires_negotiation() -> smb::Result<()> {
-    let config = ConnectionConfig {
-        max_dialect: Some(Dialect::Smb0302),
-        ..posix_config(PosixExtensionMode::Enabled)
-    };
+    let config = posix_config(PosixExtensionMode::Enabled).with_max_dialect(Some(Dialect::Smb0302));
     let (client, share) =
         make_server_connection(TestConstants::DEFAULT_SHARE, Some(config)).await?;
     let connection = client.get_connection(share.server()).await?;

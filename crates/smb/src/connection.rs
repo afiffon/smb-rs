@@ -138,7 +138,7 @@ impl Connection {
     /// # Arguments
     /// * `transport` - The transport to use for the connection.
     /// * `server` - The name or address of the server to connect to.
-    /// * `config` - The connection configuration. Note that the [`ConnectionConfig::transport`] field is NOT used when
+    /// * `config` - The connection configuration. Note that its [`transport`][ConnectionConfig::transport] setting is NOT used when
     ///   creating the connection.
     /// # Returns
     /// A new [`Connection`] object with the specified transport and configuration.
@@ -153,7 +153,7 @@ impl Connection {
     /// # #[tokio::main]
     /// # async fn main() -> Result<()> {
     /// let custom_tcp_transport = Box::new(TcpTransport::new(Duration::from_millis(10))); // you may also implement you own transport!
-    /// let my_connection_config = ConnectionConfig { ..Default::default() };
+    /// let my_connection_config = ConnectionConfig::default();
     /// let connection = Connection::from_transport(custom_tcp_transport, "server", Guid::generate(), my_connection_config).await?;
     /// # Ok(())}
     /// ```
@@ -448,7 +448,7 @@ impl Connection {
             }
 
             // Enable notifications by client config + build config.
-            if !self.config.disable_notifications
+            if self.config.notifications
                 && cfg!(not(feature = "single_threaded"))
                 && supported_dialects.contains(&Dialect::Smb0311)
             {
@@ -499,7 +499,7 @@ impl Connection {
             .await;
 
         #[cfg(not(feature = "single_threaded"))]
-        if !self.config.disable_notifications && info.negotiation.caps.notifications() {
+        if self.config.notifications && info.negotiation.caps.notifications() {
             log::debug!("Starting Notification job.");
             self.handler.handler.start_notify().await?;
             log::debug!("Notification job started.");
