@@ -212,6 +212,14 @@ impl MultiWorkerBackend for ThreadingBackend {
         Ok(())
     }
 
+    fn disconnect(&self) {
+        // Wakes the receive thread with a closed connection. It then ends as on a server
+        // close, and wakes the send thread.
+        if let Err(e) = self.connection.shutdown() {
+            log::debug!("Failed to shut down the connection: {e}");
+        }
+    }
+
     fn wrap_msg_to_send(msg: IoVec) -> Self::SendMessage {
         SendLoopMessage::Send(msg)
     }

@@ -3,6 +3,7 @@
 mod common;
 use common::*;
 use serial_test::serial;
+use smb::connection::MultiChannelConfig;
 
 /// This test is a bit special.
 ///
@@ -18,8 +19,7 @@ use serial_test::serial;
 ))]
 #[serial]
 async fn test_multichannel_connection() -> Result<(), Box<dyn std::error::Error>> {
-    let mut config = default_connection_config();
-    config.multichannel.enabled = true;
+    let config = default_connection_config().with_multichannel(MultiChannelConfig::Always);
     let (client, share_path) =
         make_server_connection(TestConstants::DEFAULT_SHARE, Some(config)).await?;
 

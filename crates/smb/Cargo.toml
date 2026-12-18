@@ -127,6 +127,9 @@ posix = []
 
 # Estooric use cases
 ksmbd-multichannel-compat = []
+# Drop the connection only on the security violations MS-SMB2 requires a disconnect for
+# (3.2.5.1.1.1), instead of on every one. See `SecurityViolation`.
+minimal-security-checks = []
 
 # Debugging
 __debug-dump-keys = []

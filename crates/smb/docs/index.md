@@ -127,6 +127,20 @@ file.close().await?;
 
 * The Pattern_V1 compression algorithm currently supports in-bound decompression only.
 
+### Security violations
+
+<!-- markdownlint-disable reference-links-images -->
+By default, the client drops the connection whenever the server breaks a signing or
+encryption rule, such as an unsigned message on a session that requires signing.
+The request that saw it, every pending request, and every later call on the connection
+fail with [`Error::SecurityViolation`][crate::Error::SecurityViolation].
+
+The non-default `minimal-security-checks` feature enforces only what MS-SMB2 requires:
+it drops the connection on the encrypted-message failures of MS-SMB2 3.2.5.1.1.1, and
+otherwise discards the offending message and fails only the request it answers
+(MS-SMB2 3.2.5.1.3). See [`SecurityViolation`][crate::SecurityViolation].
+<!-- markdownlint-enable reference-links-images -->
+
 ## Advanced documentation
 <!-- markdownlint-disable reference-links-images -->
 * [Switching between threading models][docs::threading_models]

@@ -1,8 +1,11 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use crate::{
-    Error, connection::connection_info::ConnectionInfo, msg_handler::ReceiveOptions,
-    session::SessionAndChannel, sync_helpers::*,
+    Error, SecurityViolation, connection::connection_info::ConnectionInfo,
+    msg_handler::ReceiveOptions, session::SessionAndChannel, sync_helpers::*,
 };
 use smb_transport::SmbTransport;
 
@@ -30,6 +33,15 @@ pub trait Worker: Sized + std::fmt::Debug {
 
     async fn send(&self, msg: OutgoingMessage) -> crate::Result<SendMessageResult>;
 
+    /// Drops the connection because the server broke a security rule, found above the
+    /// worker (for example an unsigned message on a session that requires signing).
+    ///
+    /// Pending and later calls fail with [`Error::SecurityViolation`] carrying `violation`.
+    /// Unlike [`Worker::stop`], it doesn't wait for the worker's loops; `stop` still has to
+    /// be called to release them. Violations the worker finds itself, in the transformer,
+    /// take the same path without this call.
+    async fn disconnect_on(&self, violation: SecurityViolation);
+
     /// (Internal)
     ///
     /// This function is implemented to receive a single message from the server,
@@ -40,12 +52,21 @@ pub trait Worker: Sized + std::fmt::Debug {
     /// is received.
     /// # Returns
     /// * The message received from the server, matching the filters.
-    async fn receive_next(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage>;
+    ///
+    /// The receive methods take `&'a ReceiveOptions<'a>`, not `&ReceiveOptions<'_>`.
+    /// With two independent lifetimes, a provided method that awaits another trait method
+    /// makes rustc nightly-2026-12-18 fail to prove the caller's future `Send`
+    /// ("lifetime bound not satisfied", rust-lang/rust#100013), which breaks every
+    /// `tokio::spawn` that receives. Callers are unaffected: `ReceiveOptions` is covariant.
+    async fn receive_next<'a>(
+        &self,
+        options: &'a ReceiveOptions<'a>,
+    ) -> crate::Result<IncomingMessage>;
 
     #[cfg(feature = "async")]
-    async fn receive_next_cancellable(
+    async fn receive_next_cancellable<'a>(
         &self,
-        options: &ReceiveOptions<'_>,
+        options: &'a ReceiveOptions<'a>,
     ) -> crate::Result<IncomingMessage> {
         if options.async_cancel.is_none() {
             return self.receive_next(options).await;
@@ -63,9 +84,9 @@ pub trait Worker: Sized + std::fmt::Debug {
     }
 
     #[cfg(not(feature = "async"))]
-    async fn receive_next_cancellable(
+    async fn receive_next_cancellable<'a>(
         &self,
-        options: &ReceiveOptions<'_>,
+        options: &'a ReceiveOptions<'a>,
     ) -> crate::Result<IncomingMessage> {
         // There's no actual async cancellation, so we do our best effort.
         // If the request is already running, cancellation must be performed by sending a
@@ -83,7 +104,7 @@ pub trait Worker: Sized + std::fmt::Debug {
 
     /// Receive a message from the server.
     /// This is a user function that will wait for the message to be received.
-    async fn receive(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
+    async fn receive<'a>(&self, options: &'a ReceiveOptions<'a>) -> crate::Result<IncomingMessage> {
         if options.msg_id == u64::MAX {
             return Err(Error::InvalidArgument(
                 "Message ID -1 is not valid for receive()".to_string(),
@@ -190,5 +211,31 @@ pub trait Worker: Sized + std::fmt::Debug {
     #[maybe_async]
     async fn session_ended(&self, info: &Arc<RwLock<SessionAndChannel>>) -> crate::Result<()> {
         self.transformer().session_ended(info).await
+    }
+}
+
+/// Why a worker dropped its connection, if it was a [`SecurityViolation`].
+///
+/// Each worker keeps one, so that every call failing on the dropped connection reports
+/// the violation rather than a bare [`Error::ConnectionStopped`]. The worker loops still
+/// end on `ConnectionStopped`; it is replaced only where an error leaves the worker.
+#[derive(Debug, Default)]
+pub(crate) struct DisconnectReason(OnceLock<SecurityViolation>);
+
+impl DisconnectReason {
+    /// Records the violation the connection is dropped for. The first one wins.
+    pub(crate) fn set(&self, violation: SecurityViolation) {
+        log::error!("Disconnecting: {violation}");
+        if let Err(later) = self.0.set(violation) {
+            log::debug!("Connection already dropped for an earlier violation; also saw: {later}");
+        }
+    }
+
+    /// The error for a call on the stopped connection.
+    pub(crate) fn error(&self) -> Error {
+        match self.0.get() {
+            Some(violation) => Error::SecurityViolation(*violation),
+            None => Error::ConnectionStopped,
+        }
     }
 }

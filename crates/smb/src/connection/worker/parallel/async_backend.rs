@@ -209,6 +209,16 @@ impl MultiWorkerBackend for AsyncBackend {
         loop_handles.1.await?;
         Ok(())
     }
+    fn disconnect(&self) {
+        // Cancelling ends both loops at their next step; closing the connection also ends
+        // a read or a write pending in the OS. `stopped` stays false, so the loops treat
+        // this like a server close.
+        self.token.cancel();
+        if let Err(e) = self.connection.shutdown() {
+            log::debug!("Failed to shut down the connection: {e}");
+        }
+    }
+
     fn wrap_msg_to_send(msg: IoVec) -> Self::SendMessage {
         msg
     }

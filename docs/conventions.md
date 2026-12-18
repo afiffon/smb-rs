@@ -87,9 +87,16 @@ The `smb` crate builds in exactly one of three modes: `async`,
   `Error::ConnectionStopped` in every mode. The worker loops end on
   `Error::ConnectionStopped` only (#212).
 - **Specific variants over free-form strings.** Give each failure its own
-  variant (for example a `SecurityViolation` kind for a signing policy
+  variant (for example a `SigningPolicyError` kind for a signing policy
   mismatch) instead of a generic error with a message. Be generous in adding
   them (#206, #212).
+- **A `SecurityViolation` is the server's misbehaviour; a refusal by the
+  client's own policy is a `SigningPolicyError`.** By default every
+  violation drops the connection, and calls on it then fail with that
+  violation, not a bare `ConnectionStopped`. The `minimal-security-checks`
+  feature limits disconnects to what MS-SMB2 requires.
+  `SecurityViolation::requires_disconnect` is the only place that decides
+  (#218). See [architecture/signing.md](architecture/signing.md).
 - **Fail, don't guess.** Return an error instead of doing a best-effort
   version of what the caller asked. Unknown enum or bitfield values are
   errors, not a default fallback (#197, #205).

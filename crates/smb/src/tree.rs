@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use maybe_async::*;
-use smb_msg::{FileId, FsctlRequest, IoctlRequest, IoctlRequestFlags};
+use smb_msg::{Dialect, FileId, FsctlRequest, IoctlRequest, IoctlRequestFlags};
 
 use crate::FileCreateArgs;
 use crate::connection::connection_info::ConnectionInfo;
@@ -16,7 +16,7 @@ use smb_msg::{
 use crate::{
     Error, Resource,
     msg_handler::{HandlerReference, MessageHandler},
-    session::SessionMessageHandler,
+    session::{SessionInfo, SessionMessageHandler},
 };
 mod dfs_tree;
 mod ipc_tree;
@@ -42,16 +42,35 @@ pub struct Tree {
 
 #[maybe_async(AFIT)]
 impl Tree {
-    #[maybe_async]
+    /// MS-SMB2 3.2.4.2.4: on SMB 3.1.1, a TREE_CONNECT request MUST be signed if
+    /// `Session.EncryptData`, `Session.IsGuest` and `Session.IsAnonymous` are all FALSE,
+    /// whatever the session's signing policy. `session` must be ready.
+    fn _must_sign_connect(
+        conn_info: &ConnectionInfo,
+        session: &SessionInfo,
+    ) -> crate::Result<bool> {
+        Ok(conn_info.negotiation.dialect_rev == Dialect::Smb0311
+            && !session.should_encrypt()?
+            && !session.is_guest_or_null()?)
+    }
+
+    /// Connects to a tree on the session of `upstream`.
     pub(crate) async fn connect(
         name: &str,
         upstream: &Upstream,
         conn_info: &Arc<ConnectionInfo>,
     ) -> crate::Result<Tree> {
+        let mut request = OutgoingMessage::new(TreeConnectRequest::new(name).into());
+        let must_sign = {
+            let state = upstream.session_state().read().await?;
+            let session = state.session.read().await?;
+            Self::_must_sign_connect(conn_info, &session)?
+        };
+        if must_sign {
+            request.message.header.flags.set_signed(true);
+        }
         // send and receive tree request & response.
-        let response = upstream
-            .send_recv(TreeConnectRequest::new(name).into())
-            .await?;
+        let response = upstream.sendo_recv(request).await?;
 
         let content = response.message.content.to_treeconnect()?;
 
@@ -396,5 +415,51 @@ impl Drop for TreeMessageHandler {
                 })
                 .ok();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tree;
+    use crate::connection::{SigningMode, transformer::tests::conn_info};
+    use smb_msg::{Dialect, SessionFlags};
+
+    /// MS-SMB2 3.2.4.2.4: only an authenticated, unencrypted session on 3.1.1 must sign,
+    /// in every signing mode.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn tree_connect_signed_on_311_authenticated_plaintext_sessions() {
+        use crate::connection::transformer::tests::ready_session;
+        let named = SessionFlags::new();
+        let guest = SessionFlags::new().with_is_guest(true);
+        let null = SessionFlags::new().with_is_null_session(true);
+        #[rustfmt::skip]
+        #[cfg_attr(not(feature = "encrypt_aes128ccm"), allow(unused_mut))]
+        let mut cases = vec![
+            // dialect, session flags, expected
+            (Dialect::Smb0311, named, true),
+            (Dialect::Smb0311, guest, false),
+            (Dialect::Smb0311, null, false),
+            (Dialect::Smb0302, named, false),
+            (Dialect::Smb021, named, false),
+        ];
+        // A session can encrypt only with a cipher (the fixture's keys use AES-128-CCM).
+        #[cfg(feature = "encrypt_aes128ccm")]
+        cases.push((
+            Dialect::Smb0311,
+            SessionFlags::new().with_encrypt_data(true),
+            false,
+        ));
+        for mode in [SigningMode::Disabled, SigningMode::Enabled] {
+            for (dialect, flags, expected) in cases.iter().copied() {
+                // The session is set up on SMB 3.0.2; only the dialect check reads `info`.
+                let mut info = conn_info(mode);
+                let session = ready_session(1, flags, &info);
+                info.negotiation.dialect_rev = dialect;
+                let state = session.read().await.unwrap();
+                let session = state.session.read().await.unwrap();
+                let actual = Tree::_must_sign_connect(&info, &session).unwrap();
+                assert_eq!(actual, expected, "{mode:?}, {dialect:?}, {flags:?}");
+            }
+        }
     }
 }
