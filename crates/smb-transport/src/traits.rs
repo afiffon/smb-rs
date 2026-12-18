@@ -42,7 +42,7 @@ pub trait SmbTransport: Send + SmbTransportRead + SmbTransportWrite {
 pub trait SmbTransportShutdown: Send + Sync + std::fmt::Debug {
     /// Closes the connection in both directions, as [`SmbTransportWrite::shutdown`] does.
     /// A read or a write blocked on the connection then fails with
-    /// [`TransportError::NotConnected`](crate::TransportError::NotConnected).
+    /// [`TransportError::NotConnected`].
     /// A connection that is already closed is not an error. Never blocks.
     fn shutdown(&self) -> Result<()>;
 }
@@ -80,7 +80,6 @@ pub trait SmbTransportWrite: Send {
     /// worker it is also what wakes the receive thread on stop.
     /// A connection the peer already closed is not an error.
     ///
-    /// [`TransportError::NotConnected`]: crate::TransportError::NotConnected
     async fn shutdown(&mut self) -> Result<()>;
 }
 
@@ -125,7 +124,7 @@ pub trait SmbTransportRead: Send {
     /// For synchronous implementations, sets the read timeout for the connection, as
     /// [`std::net::TcpStream::set_read_timeout`] does: `None` means reads block until data
     /// arrives, and `Some(Duration::ZERO)` is an error. A read that times out fails with
-    /// [`TransportError::ReadTimeout`](crate::TransportError::ReadTimeout).
+    /// [`TransportError::ReadTimeout`].
     #[cfg(not(feature = "async"))]
     fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> Result<()>;
 }
