@@ -614,6 +614,30 @@ mod tests {
         }
     }
 
+    /// While a session sets up, only `SigningMode::Required` signs its requests: only a
+    /// client that rejects guest sessions knows the session will have keys (a guest
+    /// session has none, MS-SMB2 3.2.5.3.1). MS-SMB2 3.2.4.1.1 lets the client sign a
+    /// request it doesn't have to, and the final response is checked in every mode.
+    #[test]
+    fn setup_requests_are_signed_only_when_required() {
+        use SigningMode::*;
+        for mode in [Disabled, Enabled, RequiredUnlessGuest, Required] {
+            for server_requires_signing in [false, true] {
+                let mut info = conn_info(mode);
+                info.negotiation.server_requires_signing = server_requires_signing;
+                let mut session = SessionInfo::new(1);
+                assert!(session.should_sign().is_err(), "not set up yet");
+                session.setup(&[0x11; 16], &None, &info).unwrap();
+                assert!(session.is_setting_up());
+                assert_eq!(
+                    session.should_sign().unwrap(),
+                    mode == Required,
+                    "{mode:?}, server requires signing: {server_requires_signing}"
+                );
+            }
+        }
+    }
+
     /// The config's `EncryptionMode::Required` encrypts a session the server doesn't,
     /// and fails without a cipher. On SMB 2.x, `ENCRYPT_DATA` means nothing.
     #[test]

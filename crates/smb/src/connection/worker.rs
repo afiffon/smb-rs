@@ -34,7 +34,7 @@ pub(crate) mod tests {
 
     /// The header of a plain, unsigned, successful SMB2 response (SERVER_TO_REDIR, MS-SMB2
     /// 2.2.1.2) with the given fields.
-    fn response_header(command: Command, message_id: u64, session_id: u64) -> Header {
+    pub(crate) fn response_header(command: Command, message_id: u64, session_id: u64) -> Header {
         Header {
             credit_charge: 0,
             status: Status::Success as u32,
@@ -51,7 +51,7 @@ pub(crate) mod tests {
     }
 
     /// An SMB2 message: `header`, then `body`, without its transport header.
-    fn message(header: &Header, body: &[u8]) -> Vec<u8> {
+    pub(crate) fn message(header: &Header, body: &[u8]) -> Vec<u8> {
         let mut smb = Vec::new();
         header.write(&mut Cursor::new(&mut smb)).unwrap();
         smb.extend_from_slice(body);

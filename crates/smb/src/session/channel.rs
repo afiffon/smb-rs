@@ -560,6 +560,63 @@ mod tests {
         assert!(stop.is_ok(), "{stop:?}");
     }
 
+    /// While a session sets up, an unsigned failure reply, such as a forged
+    /// STATUS_LOGON_FAILURE, is rejected only by a client that signs its setup requests
+    /// (`SigningMode::Required`). The other modes can't tell it from a guest setup's reply,
+    /// and MS-SMB2 3.2.5.1.3 verifies only when `Session.SigningRequired`, which isn't set
+    /// until setup completes (3.2.5.3.1).
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn unsigned_setup_failure_reply_by_signing_mode() {
+        use crate::{
+            connection::worker::tests::{message, response_header},
+            session::{SessionAndChannel, SessionInfo},
+            sync_helpers::RwLock,
+        };
+        use smb_msg::Status;
+        use std::sync::Arc;
+        let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
+        worker
+            .negotaite_complete(&conn_info(SigningMode::Required))
+            .await;
+        let upstream = handler_for_test(worker.clone());
+        // An SMB2 ERROR response body (MS-SMB2 2.2.2): StructureSize 9, no error data.
+        const ERROR_BODY: [u8; 9] = [9, 0, 0, 0, 0, 0, 0, 0, 0];
+        let rejected = Outcome::Unsigned(Command::SessionSetup);
+
+        #[rustfmt::skip]
+        let cases = [
+            (SigningMode::Disabled, Outcome::Accepted),
+            (SigningMode::Enabled, Outcome::Accepted),
+            (SigningMode::RequiredUnlessGuest, Outcome::Accepted),
+            // Last: by default, the violation drops the connection.
+            (SigningMode::Required, rejected),
+        ];
+        for (session_id, (mode, expected)) in (0x40..).zip(cases) {
+            let info = conn_info(mode);
+            let mut session = SessionInfo::new(session_id);
+            session.setup(&[0x11; 16], &None, &info).unwrap();
+            let session = Arc::new(RwLock::new(SessionAndChannel::new(
+                session_id,
+                Arc::new(RwLock::new(session)),
+            )));
+            let channel = ChannelMessageHandler::make_for_setup(&session, &upstream)
+                .await
+                .unwrap();
+            let mut header = response_header(Command::SessionSetup, 1, session_id);
+            header.status = Status::LogonFailure as u32;
+            let reply = incoming(message(&header, &ERROR_BODY)).await;
+
+            let result = channel._verify_incoming(&reply).await;
+            let actual =
+                outcome(result).unwrap_or_else(|e| panic!("{mode:?}: unexpected error {e:?}"));
+            assert_eq!(actual, expected, "{mode:?}");
+        }
+        let first = SecurityViolation::UnsignedMessage {
+            command: Command::SessionSetup,
+        };
+        assert_disconnected_by(&worker, Some(first)).await;
+    }
+
     /// #202: a named session accepts an unsigned response when neither side requires
     /// signing (MS-SMB2 3.2.5.1.3 verifies only if Session.SigningRequired), and rejects it
     /// when either side does.
