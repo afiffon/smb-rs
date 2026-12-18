@@ -507,7 +507,7 @@ impl Connection {
         #[cfg(not(feature = "single_threaded"))]
         if self.config.notifications && info.negotiation.caps.notifications() {
             log::debug!("Starting Notification job.");
-            self.handler.handler.start_notify().await?;
+            self.handler.handler.start_notify(&info).await?;
             log::debug!("Notification job started.");
         }
 
@@ -720,8 +720,27 @@ impl ConnectionMessageHandler {
         Ok(())
     }
 
+    /// Names the connection in the notification job's log lines: the server's name and
+    /// address. The client GUID is shared by all of a client's connections, and the
+    /// transport doesn't expose the local address.
+    #[cfg(not(feature = "single_threaded"))]
+    fn _notify_log_label(conn_info: &ConnectionInfo) -> String {
+        format!("{} ({})", conn_info.server_name, conn_info.server_address)
+    }
+
+    /// Handles one notification for the notification job, logging a failure with the
+    /// connection's `label` and the notification's session.
+    #[cfg(not(feature = "single_threaded"))]
+    #[maybe_async]
+    async fn _notify_logged(&self, label: &str, msg: IncomingMessage) {
+        let session_id = msg.message.header.session_id;
+        if let Err(e) = self.notify(msg).await {
+            log::error!("[{label}] Error handling notification for session {session_id:#x}: {e:?}");
+        }
+    }
+
     #[cfg(feature = "async")]
-    async fn start_notify(self: &Arc<Self>) -> crate::Result<()> {
+    async fn start_notify(self: &Arc<Self>, conn_info: &ConnectionInfo) -> crate::Result<()> {
         let worker = self.worker.get().unwrap();
         let worker = worker.clone();
         const CHANNEL_BUFFER_SIZE: usize = 10;
@@ -729,33 +748,32 @@ impl ConnectionMessageHandler {
         worker.start_notify_channel(tx)?;
         let stop_notification = self.stop_notifications.clone();
         let self_clone = self.clone();
+        let label = Self::_notify_log_label(conn_info);
         tokio::spawn(async move {
             loop {
                 // `else` in `select!` only runs once every branch is disabled, so each
                 // message is received in a branch of its own.
                 select! {
                     _ = stop_notification.cancelled() => {
-                        log::info!("Notification handler cancelled.");
+                        log::info!("[{label}] Notification handler cancelled.");
                         break;
                     }
                     msg = rx.recv() => {
                         let Some(msg) = msg else {
-                            log::debug!("Notification channel closed.");
+                            log::debug!("[{label}] Notification channel closed.");
                             break;
                         };
-                        self_clone.notify(msg).await.unwrap_or_else(|e| {
-                            log::error!("Error handling notification: {e:?}");
-                        });
+                        self_clone._notify_logged(&label, msg).await;
                     }
                 }
             }
-            log::info!("Notification handler thread stopped.");
+            log::info!("[{label}] Notification handler thread stopped.");
         });
         Ok(())
     }
 
     #[cfg(feature = "multi_threaded")]
-    fn start_notify(self: &Arc<Self>) -> crate::Result<()> {
+    fn start_notify(self: &Arc<Self>, conn_info: &ConnectionInfo) -> crate::Result<()> {
         let (tx, rx) = mpsc::channel();
         let worker = self.worker.get().unwrap();
         worker.start_notify_channel(tx)?;
@@ -763,19 +781,19 @@ impl ConnectionMessageHandler {
         const POLLING_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
         let stopped_ref = self.stop_notifications.clone();
         let self_clone = self.clone();
+        let label = Self::_notify_log_label(conn_info);
         std::thread::spawn(move || {
             while !stopped_ref.load(Ordering::SeqCst) {
                 match rx.recv_timeout(POLLING_INTERVAL) {
-                    Ok(notification) => {
-                        self_clone.notify(notification).unwrap_or_else(|e| {
-                            log::error!("Error handling notification: {e:?}");
-                        });
+                    Ok(notification) => self_clone._notify_logged(&label, notification),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        log::debug!("[{label}] Notification channel closed.");
+                        break;
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             }
-            log::info!("Notification handler thread stopped.");
+            log::info!("[{label}] Notification handler thread stopped.");
         });
         Ok(())
     }
@@ -786,7 +804,13 @@ impl ConnectionMessageHandler {
         self.stop_notifications.cancel();
         #[cfg(not(feature = "async"))]
         self.stop_notifications.store(true, Ordering::SeqCst);
-        log::info!("Notification handler stopped.");
+        match self.conn_info.get() {
+            Some(info) => log::info!(
+                "[{}] Notification handler stopped.",
+                Self::_notify_log_label(info)
+            ),
+            None => log::info!("Notification handler stopped."),
+        }
     }
 }
 
@@ -1020,7 +1044,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .insert(SESSION, Arc::downgrade(&channel));
-        handler.handler.start_notify().await.unwrap();
+        handler.handler.start_notify(&info).await.unwrap();
 
         let sent = worker
             .send(OutgoingMessage::new(smb_msg::EchoRequest::default().into()))
