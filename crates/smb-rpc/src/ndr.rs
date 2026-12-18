@@ -321,8 +321,8 @@ fn check_align(to: usize, pos: u64) -> BinResult<()> {
 /// Writes NDR stub data in the transfer syntax `F`.
 pub struct NdrWriter<F: NdrFormat> {
     cursor: Cursor<Vec<u8>>,
-    /// The next referent ID, or `None` once all 32-bit IDs are used.
-    next_referent: Option<u32>,
+    /// The next referent ID.
+    next_referent: u32,
     format: PhantomData<F>,
 }
 
@@ -330,7 +330,7 @@ impl<F: NdrFormat> NdrWriter<F> {
     pub fn new() -> Self {
         Self {
             cursor: Cursor::new(Vec::new()),
-            next_referent: Some(FIRST_REFERENT_ID),
+            next_referent: FIRST_REFERENT_ID,
             format: PhantomData,
         }
     }
@@ -383,12 +383,15 @@ impl<F: NdrFormat> NdrWriter<F> {
         self.align(F::INT_SIZE)?;
         let id = if present {
             // IDs don't wrap: a wrapped ID would reach 0, which reads back
-            // as a null pointer.
-            let id = self.next_referent.ok_or_else(|| binrw::Error::AssertFail {
-                pos: self.cursor.position(),
-                message: "no NDR referent IDs left: all 32-bit IDs are used".into(),
-            })?;
-            self.next_referent = id.checked_add(F::REFERENT_STEP);
+            // as a null pointer. No real stub gets near the end, so stop
+            // with an error there (giving up the last ID).
+            let id = self.next_referent;
+            self.next_referent =
+                id.checked_add(F::REFERENT_STEP)
+                    .ok_or_else(|| binrw::Error::AssertFail {
+                        pos: self.cursor.position(),
+                        message: "no NDR referent IDs left: all 32-bit IDs are used".into(),
+                    })?;
             id
         } else {
             0
@@ -813,10 +816,11 @@ mod tests {
     #[test]
     fn ndr20_referent_ids_do_not_wrap() {
         let mut w = NdrWriter::<Ndr20>::new();
-        w.next_referent = Some(u32::MAX - 3);
+        w.next_referent = u32::MAX - 7;
         w.write_referent(true).unwrap();
+        // The next ID, u32::MAX - 3, would leave no ID after it.
         assert!(w.write_referent(true).is_err());
-        assert_eq!(w.into_inner(), (u32::MAX - 3).to_le_bytes());
+        assert_eq!(w.into_inner(), (u32::MAX - 7).to_le_bytes());
     }
 
     #[test]
