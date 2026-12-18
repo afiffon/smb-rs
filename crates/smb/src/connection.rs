@@ -878,3 +878,39 @@ impl Drop for ConnectionMessageHandler {
         });
     }
 }
+
+#[cfg(all(test, feature = "async"))]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A connection handler with no worker, for tests that never send.
+    pub(crate) fn handler_for_test() -> HandlerReference<ConnectionMessageHandler> {
+        HandlerReference::new(ConnectionMessageHandler::new(Guid::ZERO, None))
+    }
+
+    /// Connection info for an SMB 3.1.1 connection, for tests that never send.
+    pub(crate) fn conn_info_for_test() -> Arc<ConnectionInfo> {
+        Arc::new(ConnectionInfo {
+            server_name: "localhost".into(),
+            server_address: SocketAddr::from(([127, 0, 0, 1], 445)),
+            negotiation: NegotiatedProperties {
+                server_guid: Guid::ZERO,
+                caps: Default::default(),
+                max_transact_size: 0x10000,
+                max_read_size: 0x10000,
+                max_write_size: 0x10000,
+                auth_buffer: vec![],
+                signing_algo: None,
+                encryption_cipher: None,
+                compression: None,
+                #[cfg(feature = "posix")]
+                posix_version: Default::default(),
+                dialect_rev: Dialect::Smb0311,
+            },
+            dialect: DialectImpl::new(Dialect::Smb0311),
+            config: Default::default(),
+            preauth_hash: PreauthHashState::unsupported(),
+            client_guid: Guid::ZERO,
+        })
+    }
+}
