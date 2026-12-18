@@ -53,11 +53,17 @@ A session is encrypted when the server sets `ENCRYPT_DATA` on an SMB 3.x
 dialect, or when the config sets `EncryptionMode::Required`. Other dialects
 have no encryption, so the flag means nothing there. `Encrypted` needs an
 encryptor and a decryptor: without them, `ready()` fails
-(`Error::EncryptionUnavailable`) instead of sending plaintext.
+(`Error::EncryptionUnavailable`) instead of sending plaintext. A guest or
+anonymous session that must be encrypted fails the same way: MS-SMB2
+3.2.4.1.8 never encrypts a guest session (and should not encrypt an
+anonymous one), and the server derives no encryption keys for either
+(3.3.5.5.3). Reason: a session the user required to be encrypted must never
+silently become plaintext.
 
 The checks run in this order: a guest or null session under `Required`
-fails first, then encryption (it already protects every message), then
-guest or null (no keys, so never signed), then the mode. Policy errors are
+fails first, then encryption (it already protects every message; a guest or
+null session that must be encrypted fails), then guest or null (no keys, so
+never signed), then the mode. Policy errors are
 `SigningPolicyError` variants (`crates/smb/src/error.rs`): the client's
 policy refuses what the server offers, and the connection stays usable.
 
@@ -88,8 +94,11 @@ Accessors on `SessionInfo`:
   header flag when `should_sign()` is true. The transformer
   (`Transformer::transform_outgoing`) signs whatever has the flag set.
   A `SIGNED` flag that the request's own code set (section 4) is a MUST-sign:
-  `sendo` neither drops it nor encrypts that message, and never encrypts a
-  SESSION_SETUP (MS-SMB2 3.2.4.1.8 forbids encrypting a binding request).
+  `sendo` neither drops it nor encrypts that message. `sendo` also sets
+  `SIGNED` on any SESSION_SETUP with `SMB2_SESSION_FLAG_BINDING`, so a
+  binding request is always a MUST-sign: 3.2.4.1.8 exempts only that
+  SESSION_SETUP from encryption. Any other SESSION_SETUP on a session that
+  encrypts is encrypted.
   A message that a caller marks both signed and encrypted is an error, in
   `sendo` (`Error::InvalidArgument`) and in the transformer
   (`Error::TranformFailed`), never a silent choice of one.
@@ -98,7 +107,7 @@ Accessors on `SessionInfo`:
 | Layer | Function | Checks |
 | --- | --- | --- |
 | Transformer | `verify_plain_incoming` (`connection/transformer.rs`) | Verifies the signature when the `SIGNED` flag is set. Skips MessageId `0xFFFFFFFFFFFFFFFF`, `STATUS_PENDING`, and messages that were decrypted (MS-SMB2 3.2.5.1.3). |
-| Session | `_verify_incoming` → `_verify_protection` (`session/channel.rs`) | Session ID matches; encrypted if the session encrypts; signed or encrypted if `signing_required()` (MS-SMB2 3.2.5.1.3). |
+| Session | `_verify_incoming` → `_verify_protection` (`session/channel.rs`) | Session ID matches; encrypted if the session encrypts; signed or encrypted if `signing_required()` (MS-SMB2 3.2.5.1.3). A SESSION_SETUP response on a ready session (binding) must be signed, and need not be encrypted (section 4). |
 
 Reason for the split: the transformer has the keys but not the policy, and the
 session has the policy but not the keys. The transformer marks
@@ -119,6 +128,20 @@ Request-specific checks belong with that request, not in the shared pipeline
   instead (`SigningPolicyError::BindingRequiresSigning`), in
   `ConnectionConfig::validate()` when multichannel is enabled, and in
   `Session::bind`.
+- **Binding responses are signed, not encrypted.** The binding setup's
+  handler wraps the primary session, which is ready, so its replies go
+  through `_verify_protection`. A SESSION_SETUP response on a ready session
+  can only answer a binding request (smb-rs doesn't reauthenticate), so
+  there it never has to be encrypted and must always be signed. The server
+  doesn't encrypt it, because the request wasn't encrypted and it is a
+  SESSION_SETUP (3.3.4.1.4); it signs it because the request was signed
+  (3.3.4.1.1), and MUST sign the final one (3.3.5.5.3). The transformer
+  verifies with the setup's channel, which follows 3.2.5.1.3: the primary
+  channel's key (`Session.SigningKey`) for interim replies, and the new
+  channel's key, installed by `make_channel` before the final exchange, for
+  the `STATUS_SUCCESS` reply. MS-SMB2 3.2.5.1.3 itself checks only when
+  `Session.SigningRequired`, which an encrypted session clears; requiring
+  the signature anyway is stricter than the spec.
 - **TREE_CONNECT on SMB 3.1.1 is signed** for a session that is not guest,
   anonymous or encrypted, whatever the mode (MS-SMB2 3.2.4.2.4; it replaces
   VALIDATE_NEGOTIATE_INFO in 3.1.1). `Tree::connect` decides with
