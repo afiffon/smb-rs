@@ -633,13 +633,17 @@ pub(crate) mod tests {
     #[cfg(feature = "encrypt_aes128ccm")]
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn encrypted_message_session_checks() {
-        use crate::{Error, SecurityViolation, connection::worker::tests::plain_response};
+        use crate::{
+            Error, SecurityViolation,
+            connection::worker::tests::{ECHO_BODY, plain_response},
+        };
+        use smb_msg::Command;
         const SESSION: u64 = 0x10;
         const OTHER: u64 = 0x20;
         let info = conn_info(SigningMode::Enabled);
         let session = ready_session(SESSION, SessionFlags::new().with_encrypt_data(true), &info);
         let transformer = transformer_with(&info, &[&session]).await;
-        let echo = |session_id| plain_response(0x000d, 7, session_id, &[4, 0, 0, 0]);
+        let echo = |session_id| plain_response(Command::Echo, 7, session_id, &ECHO_BODY);
         let tampered = {
             let mut message = server_encrypt(&info, SESSION, echo(SESSION));
             *message.last_mut().unwrap() ^= 1;

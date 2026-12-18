@@ -375,7 +375,10 @@ mod tests {
             },
             worker::{
                 Worker, WorkerImpl,
-                tests::{Step, plain_response, serve, session_closed_notification, start_worker},
+                tests::{
+                    ECHO_BODY, Step, plain_response, serve, session_closed_notification,
+                    start_worker,
+                },
             },
         },
         msg_handler::{IncomingMessage, MessageHandler, OutgoingMessage},
@@ -447,7 +450,7 @@ mod tests {
         worker.negotaite_complete(&info).await;
         let upstream = handler_for_test(worker.clone());
         let signed = SessionFlags::new();
-        let echo = |session_id| plain_response(0x000d, 1, session_id, &[4, 0, 0, 0]);
+        let echo = |session_id| plain_response(Command::Echo, 1, session_id, &ECHO_BODY);
 
         #[rustfmt::skip]
         #[cfg_attr(not(feature = "encrypt_aes128ccm"), allow(unused_mut))]
@@ -569,7 +572,7 @@ mod tests {
             .await;
         let upstream = handler_for_test(worker.clone());
         let named = SessionFlags::new();
-        let echo = |session_id| plain_response(0x000d, 1, session_id, &[4, 0, 0, 0]);
+        let echo = |session_id| plain_response(Command::Echo, 1, session_id, &ECHO_BODY);
         let unsigned = Outcome::Unsigned(Command::Echo);
 
         #[rustfmt::skip]
