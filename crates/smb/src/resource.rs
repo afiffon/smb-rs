@@ -1085,3 +1085,40 @@ impl Drop for ResourceHandle {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::session::{
+        ChannelMessageHandler, SessionAndChannel, SessionInfo, SessionMessageHandler,
+    };
+    use crate::sync_helpers::RwLock;
+
+    /// A closed resource handle on an unconnected chain of handlers: enough for calls that
+    /// fail before sending anything, or don't send.
+    #[maybe_async]
+    pub(crate) async fn closed_handle_for_test(name: &str) -> ResourceHandle {
+        let connection = crate::connection::tests::handler_for_test();
+        let session_info = Arc::new(RwLock::new(SessionInfo::new(1)));
+        let setup = Arc::new(RwLock::new(SessionAndChannel::new(1, session_info)));
+        let channel = ChannelMessageHandler::make_for_setup(&setup, &connection)
+            .await
+            .expect("session info is readable");
+        let session =
+            HandlerReference::new(SessionMessageHandler::new(HandlerReference::new(channel)));
+        let tree = crate::tree::tests::handler_for_test(&session);
+        ResourceHandle {
+            name: name.into(),
+            handler: ResourceMessageHandle::new(&tree),
+            open: AtomicBool::new(false),
+            _file_id: FileId::EMPTY,
+            created: PrimitiveDateTime::MIN,
+            modified: PrimitiveDateTime::MIN,
+            share_type: ShareType::Disk,
+            access: FileAccessMask::new(),
+            conn_info: crate::connection::tests::conn_info_for_test(),
+            #[cfg(feature = "posix")]
+            posix_info: None,
+        }
+    }
+}

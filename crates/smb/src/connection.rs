@@ -945,7 +945,6 @@ pub(crate) mod tests {
         time::Duration,
     };
 
-    #[cfg(feature = "async")]
     pub(crate) use helpers::{conn_info_for_test, handler_for_test};
 
     /// The SMB2 NEGOTIATE response a server sends to a multi-protocol (SMB1) negotiate
@@ -1182,8 +1181,7 @@ pub(crate) mod tests {
         assert_eq!(read, Ok(0), "the server didn't see the connection close");
     }
 
-    /// Handlers for tests that never send (async only).
-    #[cfg(feature = "async")]
+    /// Handlers for tests that never send.
     mod helpers {
         use super::super::*;
 

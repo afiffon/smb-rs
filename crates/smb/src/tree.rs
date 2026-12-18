@@ -406,7 +406,7 @@ impl Drop for TreeMessageHandler {
     }
 }
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 

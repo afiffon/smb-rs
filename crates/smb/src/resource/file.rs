@@ -343,12 +343,12 @@ impl File {
     }
 }
 
-// Despite being available, seeking means nothing here,
-// since it may only be used when calling read/write from the std::io traits.
+// Moves the position that the std::io Read and Write impls use. The other methods take an
+// explicit offset and ignore it.
 #[cfg(not(feature = "async"))]
 impl Seek for File {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        seek_target(self.pos, self.end_of_file, pos)?;
+        self.pos = seek_target(self.pos, self.end_of_file, pos)?;
         Ok(self.pos)
     }
 }
@@ -475,8 +475,23 @@ impl DerefMut for File {
 
 #[cfg(all(test, not(feature = "async")))]
 mod tests {
-    use super::seek_target;
-    use std::io::{ErrorKind, SeekFrom};
+    use super::{File, seek_target};
+    use std::io::{ErrorKind, Seek, SeekFrom};
+
+    /// `Seek` moves the position that `Read` and `Write` use, and a failed seek leaves it.
+    #[test]
+    fn seek_moves_the_position() {
+        let mut file = File::new(crate::resource::tests::closed_handle_for_test("file"), 100);
+
+        assert_eq!(file.seek(SeekFrom::Start(10)).unwrap(), 10);
+        assert_eq!(file.stream_position().unwrap(), 10);
+        assert_eq!(file.seek(SeekFrom::Current(5)).unwrap(), 15);
+        assert_eq!(file.seek(SeekFrom::End(-1)).unwrap(), 99);
+
+        let err = file.seek(SeekFrom::Current(-100)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(file.stream_position().unwrap(), 99);
+    }
 
     #[test]
     fn seek_target_rejects_overflow_and_negative() {

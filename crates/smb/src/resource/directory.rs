@@ -1053,39 +1053,13 @@ mod tests {
     #[cfg(feature = "async")]
     mod watch_stream {
         use super::super::*;
-        use crate::msg_handler::HandlerReference;
-        use crate::resource::ResourceMessageHandle;
-        use crate::session::{
-            ChannelMessageHandler, SessionAndChannel, SessionInfo, SessionMessageHandler,
-        };
-        use std::sync::atomic::AtomicBool;
 
         /// A closed directory on an unconnected chain of handlers: enough for calls that fail
         /// before sending anything.
         async fn directory_for_test() -> Arc<Directory> {
-            let connection = crate::connection::tests::handler_for_test();
-            let session_info = Arc::new(RwLock::new(SessionInfo::new(1)));
-            let setup = Arc::new(RwLock::new(SessionAndChannel::new(1, session_info)));
-            let channel = ChannelMessageHandler::make_for_setup(&setup, &connection)
-                .await
-                .expect("session info is readable");
-            let session =
-                HandlerReference::new(SessionMessageHandler::new(HandlerReference::new(channel)));
-            let tree = crate::tree::tests::handler_for_test(&session);
-            let handle = ResourceHandle {
-                name: "dir".into(),
-                handler: ResourceMessageHandle::new(&tree),
-                open: AtomicBool::new(false),
-                _file_id: FileId::EMPTY,
-                created: time::PrimitiveDateTime::MIN,
-                modified: time::PrimitiveDateTime::MIN,
-                share_type: ShareType::Disk,
-                access: FileAccessMask::new(),
-                conn_info: crate::connection::tests::conn_info_for_test(),
-                #[cfg(feature = "posix")]
-                posix_info: None,
-            };
-            Arc::new(Directory::new(handle))
+            Arc::new(Directory::new(
+                crate::resource::tests::closed_handle_for_test("dir").await,
+            ))
         }
 
         /// `watch_stream` is a plain fn, so it can be called outside a runtime: that must be an
