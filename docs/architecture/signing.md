@@ -53,7 +53,7 @@ A session is encrypted when the server sets `ENCRYPT_DATA` on an SMB 3.x
 dialect, or when the config sets `EncryptionMode::Required`. Other dialects
 have no encryption, so the flag means nothing there. `Encrypted` needs an
 encryptor and a decryptor: without them, `ready()` fails
-(`Error::InvalidMessage`) instead of sending plaintext.
+(`Error::EncryptionUnavailable`) instead of sending plaintext.
 
 The checks run in this order: a guest or null session under `Required`
 fails first, then encryption (it already protects every message), then

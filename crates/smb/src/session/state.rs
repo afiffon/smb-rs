@@ -103,20 +103,20 @@ impl SessionAlgosFactory {
     ) -> crate::Result<SessionAlgos> {
         let deriver = KeyDeriver::new(session_key);
 
-        let (enc, dec) = if let Some((e, d)) =
-            Self::smb3xx_make_cipher_pair(&deriver, info, preauth_hash)?
-        {
-            (Some(e), Some(d))
-        } else {
-            // There's no matching algorithm, so no encryption/decryption.
-            // if the encryption is required, then we should fail ASAP.
-            if info.config.encryption_mode.is_required() {
-                return Err(crate::Error::InvalidMessage(
-                    "Encryption is required, seems to be unsupported by the server with current config.".to_string(),
-                ));
+        let (enc, dec) =
+            if let Some((e, d)) = Self::smb3xx_make_cipher_pair(&deriver, info, preauth_hash)? {
+                (Some(e), Some(d))
+            } else {
+                // There's no matching algorithm, so no encryption/decryption.
+                // if the encryption is required, then we should fail ASAP.
+                if info.config.encryption_mode.is_required() {
+                    return Err(crate::Error::EncryptionUnavailable {
+                        server_requires: false,
+                        config_requires: true,
+                    });
+                };
+                (None, None)
             };
-            (None, None)
-        };
 
         Ok(SessionAlgos {
             encryptor: enc,
@@ -400,11 +400,10 @@ impl SessionInfo {
         let server_encrypts = flags.encrypt_data() && conn_info.dialect.supports_encryption();
         if conn_info.config.encryption_mode.is_required() || server_encrypts {
             if !can_encrypt {
-                return Err(crate::Error::InvalidMessage(format!(
-                    "Session must be encrypted (server requires it: {server_encrypts}, \
-                    config requires it: {}), but no cipher is available",
-                    conn_info.config.encryption_mode.is_required()
-                )));
+                return Err(crate::Error::EncryptionUnavailable {
+                    server_requires: server_encrypts,
+                    config_requires: conn_info.config.encryption_mode.is_required(),
+                });
             }
             return Ok(SessionProtection::Encrypted);
         }
@@ -567,7 +566,7 @@ mod tests {
         let encrypted = SessionFlags::new().with_encrypt_data(true);
         let rejected_guest = Err(Some(SigningPolicyError::GuestSessionRejected));
         let server_requires = Err(Some(SigningPolicyError::ServerRequiresSigning));
-        // Encryption is needed but impossible: not a policy refusal.
+        // Encryption is needed but impossible: not a signing policy refusal.
         let no_cipher = Err(None);
         #[rustfmt::skip]
         let cases = [
@@ -603,7 +602,10 @@ mod tests {
             let actual = match SessionInfo::_determine_protection(&info, flags, can_encrypt) {
                 Ok(protection) => Ok(protection),
                 Err(Error::SigningPolicy(refusal)) => Err(Some(refusal)),
-                Err(Error::InvalidMessage(_)) => Err(None),
+                Err(Error::EncryptionUnavailable {
+                    server_requires: true,
+                    config_requires: false,
+                }) => Err(None),
                 Err(e) => panic!("unexpected error {e} for {mode:?}, {flags:?}"),
             };
             assert_eq!(
@@ -661,6 +663,17 @@ mod tests {
             let actual = SessionInfo::_determine_protection(info, flags, can_encrypt).ok();
             assert_eq!(actual, expected, "{name}");
         }
+        let actual = SessionInfo::_determine_protection(&required, named, false);
+        assert!(
+            matches!(
+                actual,
+                Err(Error::EncryptionUnavailable {
+                    server_requires: false,
+                    config_requires: true
+                })
+            ),
+            "{actual:?}"
+        );
     }
 
     static SESSION_KEY: [u8; 16] = [

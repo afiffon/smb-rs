@@ -151,6 +151,19 @@ pub enum Error {
     /// The client's signing policy refused a session or operation.
     #[error("Signing policy: {0}")]
     SigningPolicy(#[from] SigningPolicyError),
+    /// A session must be encrypted, because the server requires it (`ENCRYPT_DATA`) or
+    /// the config does ([`EncryptionMode::Required`]), but the client has no cipher for
+    /// it: none was negotiated, none is compiled in, or the config disables encryption.
+    /// The client fails instead of sending plaintext.
+    ///
+    /// [`EncryptionMode::Required`]: crate::connection::EncryptionMode::Required
+    #[error(
+        "session must be encrypted (server requires it: {server_requires}, config requires it: {config_requires}), but no cipher is available"
+    )]
+    EncryptionUnavailable {
+        server_requires: bool,
+        config_requires: bool,
+    },
     #[error("Unexpected message status: {}.", Status::try_display_as_status(*.0))]
     UnexpectedMessageStatus(u32),
     // TODO: This vs UnexpectedMessageStatus?!
