@@ -18,6 +18,19 @@ See also: [overview.md](overview.md) and
 The modes are ordered from least to most strict (`SigningMode` derives `Ord`),
 so code can compare with `>=`.
 
+`Disabled` means "never require signing". It behaves as `Enabled`, except
+where `Enabled` would sign, `Disabled` refuses with a `SigningPolicyError`:
+when the server requires signing (`ServerRequiresSigning`, before any
+credentials are sent), and for session binding (`BindingRequiresSigning`).
+On SMB 2.x and 3.0.x the client signs nothing. On SMB 3.1.1, the messages
+MS-SMB2 always protects still are, in every mode (section 4): the
+TREE_CONNECT request is signed (3.2.4.2.4), and the server's signed final
+SESSION_SETUP response is verified (3.2.5.3.1). An SMB 3.1.1 session is
+unsigned only after those, and only when neither side requires signing.
+The client verifies the final SESSION_SETUP response on older dialects too,
+in every mode: the spec requires that check only on 3.1.1, but the server
+signs that response on every dialect (3.3.5.5.3).
+
 ## 2. The decision
 
 How a ready session protects its messages, `Session.EncryptData` and
@@ -95,8 +108,11 @@ Request-specific checks belong with that request, not in the shared pipeline
 (see "Where code belongs" in [../conventions.md](../conventions.md)).
 
 - **Session binding is always signed.** `SmbSessionBind::_make_binding_request`
-  (`session/setup.rs`) sets `SIGNED` whatever the mode, as MS-SMB2 3.2.5.3.1
-  requires for binding.
+  (`session/setup.rs`) sets `SIGNED` whatever the mode: the server fails an
+  unsigned binding request (MS-SMB2 3.3.5.5). `Disabled` refuses binding
+  instead (`SigningPolicyError::BindingRequiresSigning`), in
+  `ConnectionConfig::validate()` when multichannel is enabled, and in
+  `Session::bind`.
 - **TREE_CONNECT on SMB 3.1.1 is signed** for a session that is not guest,
   anonymous or encrypted, whatever the mode (MS-SMB2 3.2.4.2.4; it replaces
   VALIDATE_NEGOTIATE_INFO in 3.1.1). `Tree::connect` decides with

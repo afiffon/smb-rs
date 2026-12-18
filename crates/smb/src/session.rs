@@ -4,6 +4,7 @@
 //! including encryption and signing of messages.
 
 use crate::UncPath;
+use crate::connection::SigningMode;
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::{PreauthHashState, PreauthHashValue};
 use crate::connection::worker::Worker;
@@ -103,6 +104,10 @@ impl Session {
             return Err(Error::InvalidState(
                 "Cannot bind session to connection with different client GUID.".to_string(),
             ));
+        }
+        // A binding request is always signed; `SigningMode::Disabled` never signs it.
+        if conn_info.config.signing_mode == SigningMode::Disabled {
+            return Err(SigningPolicyError::BindingRequiresSigning.into());
         }
 
         {

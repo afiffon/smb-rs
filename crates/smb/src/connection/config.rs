@@ -23,14 +23,31 @@ pub enum EncryptionMode {
 /// Specifies the signing policy for sessions on the connection.
 /// Use this as part of the [ConnectionConfig].
 ///
-/// The modes are ordered from least to most strict. The mode applies to ordinary
-/// session traffic: requests that MS-SMB2 always requires to be signed, such as a
-/// session binding request, are signed in every mode.
+/// The modes are ordered from least to most strict. The mode decides whether ordinary
+/// session traffic is signed (`Session.SigningRequired`, MS-SMB2 3.2.5.3.1). Some
+/// messages are signed or verified in every mode, because MS-SMB2 requires it:
+/// - on SMB 3.1.1, a TREE_CONNECT request on a session that is not guest, anonymous or
+///   encrypted (3.2.4.2.4);
+/// - the server's final SESSION_SETUP response of a session that is not guest or
+///   anonymous, which the client verifies (3.2.5.3.1 requires it on SMB 3.1.1; this
+///   client checks it on every dialect, and servers always sign it);
+/// - a session binding request, for multichannel (the server rejects an unsigned one, 3.3.5.5), except in
+///   [`SigningMode::Disabled`], which refuses binding instead.
+///
+/// So every session that gets keys needs a signer in the build: see the `sign_*` features.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum SigningMode {
-    /// Never sign ordinary traffic, and fail before session setup if the server
-    /// requires signing.
+    /// Never require signing: like [`SigningMode::Enabled`], except that where `Enabled`
+    /// would sign, the client refuses instead:
+    /// - session setup fails, before any credentials are sent, if the server requires
+    ///   signing ([`SigningPolicyError::ServerRequiresSigning`]);
+    /// - session binding and multichannel are refused
+    ///   ([`SigningPolicyError::BindingRequiresSigning`]), in
+    ///   [`ConnectionConfig::validate`] and when binding.
+    ///
+    /// On SMB 2.x and 3.0.x, nothing is signed. On SMB 3.1.1, the spec-mandated
+    /// TREE_CONNECT signing and final SESSION_SETUP check above still apply.
     Disabled,
     /// Sign only when the server requires it. This is the MS-SMB2 client default
     /// (`RequireMessageSigning` is FALSE). Guest and anonymous sessions are allowed, unsigned.
@@ -343,7 +360,11 @@ impl ConnectionConfig {
     /// signing algorithm is compiled in). Whether the negotiated dialect's algorithm is
     /// compiled in is checked before session setup, once the dialect is known.
     fn _validate_signing(&self, can_sign: bool) -> crate::Result<()> {
-        if self.signing_mode.always_signs() && !can_sign {
+        // A session binding request is always signed, so multichannel needs signing too.
+        if self.multichannel.is_enabled() && self.signing_mode == SigningMode::Disabled {
+            return Err(SigningPolicyError::BindingRequiresSigning.into());
+        }
+        if (self.signing_mode.always_signs() || self.multichannel.is_enabled()) && !can_sign {
             return Err(SigningPolicyError::SigningUnavailable { algorithm: None }.into());
         }
         Ok(())
@@ -462,6 +483,33 @@ mod tests {
 
     /// A mode that signs every authenticated session needs a signing algorithm in the
     /// build; the others are checked against the negotiated dialect at session setup.
+    /// `Disabled` refuses multichannel, since binding is always signed (MS-SMB2 3.3.5.5),
+    /// and multichannel needs a signing algorithm in the build in every mode.
+    #[test]
+    fn validate_rejects_multichannel_without_signing() {
+        use SigningMode::*;
+        let refusal = |config: &ConnectionConfig, can_sign| match config._validate_signing(can_sign)
+        {
+            Ok(()) => None,
+            Err(crate::Error::SigningPolicy(refusal)) => Some(refusal),
+            Err(e) => panic!("unexpected error {e}"),
+        };
+        for mode in [Disabled, Enabled, RequiredUnlessGuest, Required] {
+            let config = ConnectionConfig::default()
+                .with_signing_mode(mode)
+                .with_multichannel(MultiChannelConfig::Always);
+            let expected = (mode == Disabled).then_some(SigningPolicyError::BindingRequiresSigning);
+            assert_eq!(refusal(&config, true), expected, "{mode:?}");
+            let expected = expected.or(Some(SigningPolicyError::SigningUnavailable {
+                algorithm: None,
+            }));
+            assert_eq!(refusal(&config, false), expected, "{mode:?}");
+            // Without multichannel, `Disabled` is fine.
+            let single = config.with_multichannel(MultiChannelConfig::Disabled);
+            assert_eq!(refusal(&single, true), None, "{mode:?}");
+        }
+    }
+
     #[test]
     fn validate_rejects_signing_modes_the_build_cannot_sign() {
         use SigningMode::*;

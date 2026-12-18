@@ -475,7 +475,7 @@ impl SmbSessionBind {
             .unwrap()
             .flags
             .set_binding(true);
-        // MS-SMB2 3.2.5.3.1: a binding request is signed, whatever the session's signing policy.
+        // MS-SMB2 3.3.5.5: the server fails an unsigned binding request.
         request.message.header.flags.set_signed(true);
         request
     }
@@ -661,7 +661,7 @@ mod tests {
 
     /// SESSION_SETUP requests set SIGNING_ENABLED when the build can sign, and
     /// SIGNING_REQUIRED only for [`SigningMode::Required`] (MS-SMB2 3.2.4.2.3), as NEGOTIATE
-    /// does. A binding request is always signed (3.2.5.3.1).
+    /// does. A binding request is always signed (3.3.5.5).
     #[test]
     fn setup_request_signing_by_mode() {
         use SigningMode::*;

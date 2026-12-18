@@ -100,6 +100,11 @@ pub enum SigningPolicyError {
     /// A guest or anonymous session cannot be bound to another channel (MS-SMB2 3.3.5.5).
     #[error("guest or anonymous session cannot be bound to another channel")]
     GuestChannelBinding,
+    /// Binding a session to another channel (multichannel) needs a signed request
+    /// (MS-SMB2 3.3.5.5), but
+    /// [`SigningMode::Disabled`][crate::connection::SigningMode::Disabled] is configured.
+    #[error("session binding (multichannel) must be signed, but signing is disabled")]
+    BindingRequiresSigning,
 }
 
 #[derive(Error, Debug)]

@@ -94,7 +94,8 @@ impl From<CliRpcSyntax> for NdrSyntaxes {
 /// Describes the message signing policy to use. See [`SigningMode`].
 #[derive(ValueEnum, Copy, Clone, Debug, Default)]
 pub enum CliSigningMode {
-    /// Never sign; fail if the server requires signing.
+    /// Never require signing: fail if the server requires it, and refuse multichannel.
+    /// SMB 3.1.1 still signs what the protocol always signs.
     Disabled,
     /// Sign only when the server requires it. Allows guest and anonymous sessions.
     Enabled,
