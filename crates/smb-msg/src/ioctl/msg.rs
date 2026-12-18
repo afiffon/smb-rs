@@ -214,7 +214,7 @@ pub struct IoctlResponse {
 
     /// Input data buffer (typically empty for responses except pass-through operations)
     #[br(seek_before = SeekFrom::Start(input_offset.value.into()))]
-    #[br(count = input_count)]
+    #[br(parse_with = read_bytes_exact, args(u64::from(input_count)))]
     #[bw(write_with = PosMarker::write_aoff, args(&input_offset))]
     pub in_buffer: Vec<u8>,
 
