@@ -165,8 +165,10 @@ parallel mode, each call registers a new waiter for the same `msg_id`.
 
 - State: `transport: Mutex<OnceLock<Box<dyn SmbTransport>>>`, `transformer`,
   `timeout` (`:16-23`).
-- `start` (`:26-33`): `transport.set_read_timeout(timeout)`, so the connection
-  timeout **is** the socket read timeout. It does not split the transport and
+- `start` (`:26-33`): `transport.set_read_timeout(..)` with the connection
+  timeout, so the connection timeout **is** the socket read timeout.
+  `socket_read_timeout` maps `Duration::ZERO` and `Duration::MAX` to `None`
+  (no timeout); a receive with its own timeout maps it the same way. It does not split the transport and
   starts no threads.
 - `send` (`:43-61`): transforms, locks the transport, and calls
   `transport.send()` inline.
@@ -419,12 +421,15 @@ The traits:
 - `SmbTransportWrite`: the required methods are `send_raw(&[u8])` and
   `shutdown()`. The provided `send(&IoVec)` writes a 4-byte
   `SmbTcpMessageHeader` (`stream_protocol_length = data.total_size()`), then
-  each iovec buffer.
+  each iovec buffer. A message larger than `SmbTcpMessageHeader::MAX_LENGTH`
+  (16 MiB - 1, the 24-bit field) is `TransportError::MessageTooLarge`.
 - `SmbTransportRead`: the required method is `receive_exact(&mut [u8])`.
   The provided `receive()` reads the 4-byte header with `receive_exact`,
-  allocates `stream_protocol_length` bytes, and `receive_exact`s the body.
-  The sync-only required method is `set_read_timeout(Duration)`, after the
-  shared methods.
+  then `receive_exact`s the body into a buffer that starts at 4 KiB
+  (`PREALLOC_LIMIT`) and at most doubles per read, so a bogus length doesn't
+  allocate 16 MiB up front. The sync-only required method is
+  `set_read_timeout(Option<Duration>)`, after the shared methods: `None` is no
+  timeout and `Some(Duration::ZERO)` an error, as for `std::net::TcpStream`.
 - `SmbTransportReadExt` provides `receive` on `dyn SmbTransportRead` and
   `dyn SmbTransport` objects. `SmbTransportWriteExt` declares
   `send(&[u8])`, which sends a message with its transport header.
@@ -478,7 +483,7 @@ length, and all later messages are misparsed.
   register with tokio: it only calls `shutdown`, and tokio's reactor then
   wakes the pending read and write. NetBIOS delegates to it.
 - `set_read_timeout` (sync) calls
-  `reader.set_read_timeout(Some(timeout))` on the read half. Because of
+  `reader.set_read_timeout(timeout)` on the read half. Because of
   `try_clone`, this is the same socket as the write half.
 - `split` moves `reader` and `writer` into two new
   `TcpTransport`s.
@@ -517,12 +522,14 @@ is dropped. `receive_exact` and `send_raw` are
 | Timeout | Source | Where it applies |
 | --- | --- | --- |
 | Connection timeout | `ConnectionConfig.timeout`, default `DEFAULT_TIMEOUT = 10 s` (`crates/smb/src/connection/config.rs:107-111`, `:181`, `:223-225`). `0` means wait forever. | (1) TCP/QUIC connect (`make_transport(..., timeout)`). (2) Worker default per-receive wait: `ParallelWorker.timeout` (`base.rs:225`, used at `:306-308`). (3) `single_threaded`: the socket read timeout (`single_worker.rs:27`). |
-| Per-receive timeout | `ReceiveOptions.timeout` (`crates/smb/src/msg_handler.rs:224-226`) | Overrides (2) in parallel mode. `unimplemented!` in `SingleWorker`. `Directory::watch*` sets it, sometimes to `Duration::MAX`. |
+| Per-receive timeout | `ReceiveOptions.timeout` (`crates/smb/src/msg_handler.rs:224-226`) | Overrides (2) in parallel mode. In `SingleWorker` it is the socket read timeout for that receive, and the connection timeout is set back afterwards. `Directory::watch*` sets it, sometimes to `Duration::MAX`. |
 
 Note: `std::net::TcpStream::set_read_timeout(Some(Duration::ZERO))` returns an
-`InvalidInput` error (documented `std` behavior). `SingleWorker::start` passes
-the connection timeout straight through, so a `0` ("forever") timeout looks
-incompatible with `single_threaded` on TCP. This has not been tested.
+`InvalidInput` error (documented `std` behavior). `SingleWorker` maps a `0`
+("forever") or `Duration::MAX` timeout to `None` before it reaches the socket
+(`socket_read_timeout`); `worker.rs`'s
+`receive_with_timeout_overrides_the_connection_timeout` covers both in every
+mode.
 
 ## 9. Shutdown, stop, and Drop
 
