@@ -25,7 +25,7 @@ pub struct SingleWorker {
 
 impl Worker for SingleWorker {
     fn start(transport: Box<dyn SmbTransport>, timeout: Duration) -> crate::Result<Arc<Self>> {
-        transport.set_read_timeout(timeout)?;
+        transport.set_read_timeout(Self::socket_read_timeout(timeout))?;
         Ok(Arc::new(Self {
             transport: Mutex::new(OnceLock::from(transport)),
             transformer: Transformer::default(),
@@ -101,9 +101,9 @@ impl SingleWorker {
         timeout: Duration,
         restore_timeout: Duration,
     ) -> crate::Result<Vec<u8>> {
-        transport.set_read_timeout(timeout)?;
+        transport.set_read_timeout(Self::socket_read_timeout(timeout))?;
         let msg = transport.receive().map_err(Error::from);
-        let restored = transport.set_read_timeout(restore_timeout);
+        let restored = transport.set_read_timeout(Self::socket_read_timeout(restore_timeout));
         match msg {
             Ok(msg) => restored.map(|()| msg).map_err(Error::from),
             Err(e) => {
@@ -115,6 +115,13 @@ impl SingleWorker {
                 Err(e)
             }
         }
+    }
+
+    /// The socket read timeout for a connection or receive timeout. Zero is no timeout, as in
+    /// [`ConnectionConfig::timeout`](crate::ConnectionConfig), and so is [`Duration::MAX`],
+    /// which [`Directory::watch`](crate::Directory::watch) uses to wait without a deadline.
+    fn socket_read_timeout(timeout: Duration) -> Option<Duration> {
+        (!timeout.is_zero() && timeout != Duration::MAX).then_some(timeout)
     }
 
     /// Drops the transport once the connection is gone, so later calls fail at once.

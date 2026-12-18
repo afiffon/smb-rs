@@ -142,6 +142,8 @@ pub(crate) mod tests {
             Step::Write(echo_response(1)),
             Step::Pause(Duration::from_millis(800)),
             Step::Write(echo_response(2)),
+            Step::Pause(Duration::from_millis(800)),
+            Step::Write(echo_response(3)),
             Step::Pause(Duration::from_secs(10)),
         ]);
         let mut transport = TcpTransport::new(TIMEOUT);
@@ -176,8 +178,15 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.message.header.message_id, 2);
 
+        // So is `Duration::MAX`, which `Directory::watch` uses.
+        let response = worker
+            .receive_next(&with_timeout(3, Duration::MAX))
+            .await
+            .unwrap();
+        assert_eq!(response.message.header.message_id, 3);
+
         // Without one, the connection's timeout applies again.
-        let result = worker.receive_next(&receive_options(3)).await;
+        let result = worker.receive_next(&receive_options(4)).await;
         assert!(
             matches!(result, Err(Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, d)) if d == connection_timeout),
             "{result:?}"

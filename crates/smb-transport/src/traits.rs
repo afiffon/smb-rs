@@ -122,11 +122,12 @@ pub trait SmbTransportRead: Send {
         Ok(data)
     }
 
-    /// For synchronous implementations, sets the read timeout for the connection.
-    /// This is useful when polling for messages. [`Duration::ZERO`][std::time::Duration::ZERO]
-    /// means no timeout.
+    /// For synchronous implementations, sets the read timeout for the connection, as
+    /// [`std::net::TcpStream::set_read_timeout`] does: `None` means reads block until data
+    /// arrives, and `Some(Duration::ZERO)` is an error. A read that times out fails with
+    /// [`TransportError::ReadTimeout`](crate::TransportError::ReadTimeout).
     #[cfg(not(feature = "async"))]
-    fn set_read_timeout(&self, timeout: std::time::Duration) -> Result<()>;
+    fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> Result<()>;
 }
 
 #[maybe_async::maybe_async]
