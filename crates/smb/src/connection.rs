@@ -917,42 +917,9 @@ impl Drop for ConnectionMessageHandler {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::ConnectionMessageHandler;
     use super::worker::tests::start_worker;
-    use smb_dtyp::Guid;
-    use std::{io::Read, net::TcpListener, sync::mpsc, time::Duration};
-
-    /// Dropping a connected handler on a thread without a Tokio runtime doesn't panic (in
-    /// `async` it spawned the worker's stop, which panics there), and closes the connection.
-    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
-    async fn drop_without_a_runtime_closes_the_connection() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (closed_tx, closed_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            // The client sends nothing, so the read returns once the client closes (EOF).
-            let read = socket.read(&mut [0]);
-            closed_tx.send(read.map_err(|e| e.kind())).unwrap();
-        });
-
-        let handler = ConnectionMessageHandler::new(Guid::default(), None);
-        handler.worker.set(start_worker(addr).await).unwrap();
-
-        let dropped = std::thread::spawn(move || drop(handler)).join();
-        assert!(dropped.is_ok(), "dropping the handler panicked");
-        let read = closed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(read, Ok(0), "the server didn't see the connection close");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ConnectionMessageHandler;
     use super::{Connection, ConnectionConfig};
     use crate::Error;
     use smb_dtyp::Guid;
@@ -961,8 +928,12 @@ mod tests {
     use std::{
         io::{Read, Write},
         net::{SocketAddr, TcpListener, TcpStream},
+        sync::mpsc,
         time::Duration,
     };
+
+    #[cfg(feature = "async")]
+    pub(crate) use helpers::{conn_info_for_test, handler_for_test};
 
     /// The SMB2 NEGOTIATE response a server sends to a multi-protocol (SMB1) negotiate
     /// request, framed with its 4-byte transport header (MS-SMB2 3.3.5.3.1).
@@ -1170,5 +1141,68 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             u16::MAX - 1
         );
+    }
+
+    /// Dropping a connected handler on a thread without a Tokio runtime doesn't panic (in
+    /// `async` it spawned the worker's stop, which panics there), and closes the connection.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn drop_without_a_runtime_closes_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            // The client sends nothing, so the read returns once the client closes (EOF).
+            let read = socket.read(&mut [0]);
+            closed_tx.send(read.map_err(|e| e.kind())).unwrap();
+        });
+
+        let handler = ConnectionMessageHandler::new(Guid::default(), None);
+        handler.worker.set(start_worker(addr).await).unwrap();
+
+        let dropped = std::thread::spawn(move || drop(handler)).join();
+        assert!(dropped.is_ok(), "dropping the handler panicked");
+        let read = closed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(read, Ok(0), "the server didn't see the connection close");
+    }
+
+    /// Handlers for tests that never send (async only).
+    #[cfg(feature = "async")]
+    mod helpers {
+        use super::super::*;
+
+        /// A connection handler with no worker, for tests that never send.
+        pub(crate) fn handler_for_test() -> HandlerReference<ConnectionMessageHandler> {
+            HandlerReference::new(ConnectionMessageHandler::new(Guid::ZERO, None))
+        }
+
+        /// Connection info for an SMB 3.1.1 connection, for tests that never send.
+        pub(crate) fn conn_info_for_test() -> Arc<ConnectionInfo> {
+            Arc::new(ConnectionInfo {
+                server_name: "localhost".into(),
+                server_address: SocketAddr::from(([127, 0, 0, 1], 445)),
+                negotiation: NegotiatedProperties {
+                    server_guid: Guid::ZERO,
+                    caps: Default::default(),
+                    max_transact_size: 0x10000,
+                    max_read_size: 0x10000,
+                    max_write_size: 0x10000,
+                    auth_buffer: vec![],
+                    signing_algo: None,
+                    encryption_cipher: None,
+                    compression: None,
+                    #[cfg(feature = "posix")]
+                    posix_version: Default::default(),
+                    dialect_rev: Dialect::Smb0311,
+                },
+                dialect: DialectImpl::new(Dialect::Smb0311),
+                config: Default::default(),
+                preauth_hash: PreauthHashState::unsupported(),
+                client_guid: Guid::ZERO,
+            })
+        }
     }
 }

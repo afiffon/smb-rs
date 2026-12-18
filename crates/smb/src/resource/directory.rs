@@ -277,6 +277,10 @@ impl Directory {
     ///
     /// # Notes
     /// Error handling in this stream is done by returning `Result<FileNotifyInformation>`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidState`] if called outside a Tokio runtime, since the stream
+    /// is driven by tasks spawned on the current runtime.
     pub fn watch_stream(
         this: &Arc<Self>,
         filter: NotifyFilter,
@@ -286,6 +290,10 @@ impl Directory {
     }
 
     #[cfg(feature = "async")]
+    /// Like [`watch_stream`][Self::watch_stream], but the watch stops when `cancel` is cancelled.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidState`] if called outside a Tokio runtime.
     pub fn watch_stream_cancellable(
         this: &Arc<Self>,
         filter: NotifyFilter,
@@ -299,6 +307,13 @@ impl Directory {
         use tokio::select;
         use tokio_stream::wrappers::ReceiverStream;
 
+        // `tokio::spawn` panics outside a runtime; this is a plain fn, so callers may be anywhere.
+        let runtime = tokio::runtime::Handle::try_current().map_err(|e| {
+            Error::InvalidState(format!(
+                "watch_stream must be called within a Tokio runtime: {e}"
+            ))
+        })?;
+
         let (sender, receiver) = tokio::sync::mpsc::channel(1024);
         let (watch_tx, mut watch_rx) = tokio::sync::mpsc::channel(1024);
 
@@ -310,7 +325,7 @@ impl Directory {
         // if the receive task is aborted, we might miss a cancellation message.
         // so cancelling a running watch should only be by cleanup/cancel ack messages,
         // or stream drop.
-        tokio::spawn({
+        runtime.spawn({
             let receive_options = receive_options.clone();
 
             let directory = this.clone();
@@ -337,7 +352,7 @@ impl Directory {
             }
         });
 
-        tokio::spawn({
+        runtime.spawn({
             let directory = this.clone();
             async move {
                 let mut cancel_called = false;
@@ -1071,5 +1086,61 @@ mod tests {
             Directory::clamp_buffer_size(Directory::QUERY_DIRECTORY_DEFAULT_BUFFER_SIZE, 0),
             0
         );
+    }
+
+    #[cfg(feature = "async")]
+    mod watch_stream {
+        use super::super::*;
+        use crate::msg_handler::HandlerReference;
+        use crate::resource::ResourceMessageHandle;
+        use crate::session::{
+            ChannelMessageHandler, SessionAndChannel, SessionInfo, SessionMessageHandler,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        /// A closed directory on an unconnected chain of handlers: enough for calls that fail
+        /// before sending anything.
+        async fn directory_for_test() -> Arc<Directory> {
+            let connection = crate::connection::tests::handler_for_test();
+            let session_info = Arc::new(RwLock::new(SessionInfo::new(1)));
+            let setup = Arc::new(RwLock::new(SessionAndChannel::new(1, session_info)));
+            let channel = ChannelMessageHandler::make_for_setup(&setup, &connection)
+                .await
+                .expect("session info is readable");
+            let session =
+                HandlerReference::new(SessionMessageHandler::new(HandlerReference::new(channel)));
+            let tree = crate::tree::tests::handler_for_test(&session);
+            let handle = ResourceHandle {
+                name: "dir".into(),
+                handler: ResourceMessageHandle::new(&tree),
+                open: AtomicBool::new(false),
+                _file_id: FileId::EMPTY,
+                created: time::PrimitiveDateTime::MIN,
+                modified: time::PrimitiveDateTime::MIN,
+                share_type: ShareType::Disk,
+                access: FileAccessMask::new(),
+                conn_info: crate::connection::tests::conn_info_for_test(),
+                #[cfg(feature = "posix")]
+                posix_info: None,
+            };
+            Arc::new(Directory::new(handle))
+        }
+
+        /// `watch_stream` is a plain fn, so it can be called outside a runtime: that must be an
+        /// error, not the panic of `tokio::spawn` (#215).
+        #[tokio::test]
+        async fn test_watch_stream_outside_runtime_is_error() {
+            let directory = directory_for_test().await;
+            let (directory, result) = std::thread::spawn(move || {
+                let result =
+                    Directory::watch_stream(&directory, NotifyFilter::new(), false).map(|_| ());
+                (directory, result)
+            })
+            .join()
+            .expect("watch_stream must not panic outside a Tokio runtime");
+            assert!(matches!(result, Err(Error::InvalidState(_))), "{result:?}");
+            // Dropped here, inside the runtime.
+            drop(directory);
+        }
     }
 }

@@ -406,3 +406,21 @@ impl Drop for TreeMessageHandler {
         });
     }
 }
+
+#[cfg(all(test, feature = "async"))]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A disk tree handler that is already disconnected, so dropping it sends nothing.
+    pub(crate) fn handler_for_test(upstream: &Upstream) -> HandlerReference<TreeMessageHandler> {
+        TreeMessageHandler::new(
+            upstream,
+            TreeMessageHandler::INVALID_TREE_ID,
+            "test".into(),
+            TreeConnectInfo {
+                share_type: ShareType::Disk,
+                share_flags: ShareFlags::new(),
+            },
+        )
+    }
+}
