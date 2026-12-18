@@ -9,7 +9,7 @@ use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::{PreauthHashState, PreauthHashValue};
 use crate::connection::worker::Worker;
 use crate::{
-    Error, SecurityViolation, SigningPolicyError,
+    Error, SecurityPolicyError, SecurityViolation,
     connection::ConnectionMessageHandler,
     crypto::KeyToDerive,
     msg_handler::{
@@ -107,7 +107,7 @@ impl Session {
         }
         // A binding request is always signed; `SigningMode::Disabled` never signs it.
         if conn_info.config.signing_mode == SigningMode::Disabled {
-            return Err(SigningPolicyError::BindingRequiresSigning.into());
+            return Err(SecurityPolicyError::BindingRequiresSigning.into());
         }
 
         {
@@ -120,7 +120,7 @@ impl Session {
             }
             // MS-SMB2 3.3.5.5: the server rejects binding a guest or anonymous session.
             if session.is_guest_or_null()? {
-                return Err(SigningPolicyError::GuestChannelBinding.into());
+                return Err(SecurityPolicyError::GuestChannelBinding.into());
             }
         }
 

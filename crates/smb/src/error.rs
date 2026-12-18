@@ -22,7 +22,7 @@ pub enum TimedOutTask {
 /// MS-SMB2 requires it, the encrypted-message checks of 3.2.5.1.1.1. Other violations
 /// discard the message and fail only the request it answers (3.2.5.1.3).
 ///
-/// A refusal by the client's own configuration is a [`SigningPolicyError`] instead.
+/// A refusal by the client's own configuration is a [`SecurityPolicyError`] instead.
 #[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SecurityViolation {
@@ -69,13 +69,14 @@ impl SecurityViolation {
     }
 }
 
-/// The client refused a session or operation because of its
-/// [`SigningMode`][crate::connection::SigningMode], or because this build can't sign: the
-/// server did nothing wrong, but what it offers doesn't meet the configured policy. The
-/// connection stays usable.
+/// The client refused a connection, session or operation because of its
+/// [`SigningMode`][crate::connection::SigningMode] or
+/// [`EncryptionMode`][crate::connection::EncryptionMode], or because this build can't sign
+/// or encrypt: the server did nothing wrong, but what it offers doesn't meet the configured
+/// policy. The client never drops the connection for these.
 #[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum SigningPolicyError {
+pub enum SecurityPolicyError {
     /// Signing is needed, but the signing algorithm isn't compiled in: enable the matching
     /// `sign_*` feature. `algorithm` is the one the connection signs with, or `None` when
     /// the configuration needs signing and the build has no signing algorithm at all.
@@ -105,6 +106,31 @@ pub enum SigningPolicyError {
     /// [`SigningMode::Disabled`][crate::connection::SigningMode::Disabled] is configured.
     #[error("session binding (multichannel) must be signed, but signing is disabled")]
     BindingRequiresSigning,
+    /// [`EncryptionMode::Required`][crate::connection::EncryptionMode::Required] is
+    /// configured, but the server negotiated no encryption: no cipher in its SMB 3.1.1
+    /// NEGOTIATE response, or no `SMB2_GLOBAL_CAP_ENCRYPTION` on SMB 3.0 and 3.0.2
+    /// (MS-SMB2 3.2.5.2).
+    #[error("encryption is required, but the server negotiated no encryption")]
+    ServerCannotEncrypt,
+    /// The share requires encryption (`SMB2_SHAREFLAG_ENCRYPT_DATA`), but
+    /// [`EncryptionMode::Disabled`][crate::connection::EncryptionMode::Disabled] is
+    /// configured.
+    #[error("the share requires encryption, but encryption is disabled")]
+    ServerRequiresEncryption,
+    /// A session must be encrypted, because the server requires it (`ENCRYPT_DATA`) or
+    /// the config does
+    /// ([`EncryptionMode::Required`][crate::connection::EncryptionMode::Required]), but
+    /// the client can't encrypt it: it is a guest or anonymous session, which is never
+    /// encrypted (MS-SMB2 3.2.4.1.8), or the client has no cipher for it (none was
+    /// negotiated, none is compiled in, or the config disables encryption). The client
+    /// fails instead of sending plaintext.
+    #[error(
+        "session must be encrypted (server requires it: {server_requires}, config requires it: {config_requires}), but it can't be: a guest or anonymous session, or no cipher available"
+    )]
+    EncryptionUnavailable {
+        server_requires: bool,
+        config_requires: bool,
+    },
 }
 
 #[derive(Error, Debug)]
@@ -148,23 +174,10 @@ pub enum Error {
     /// when this drops the connection.
     #[error("Security violation: {0}")]
     SecurityViolation(#[from] SecurityViolation),
-    /// The client's signing policy refused a session or operation.
-    #[error("Signing policy: {0}")]
-    SigningPolicy(#[from] SigningPolicyError),
-    /// A session must be encrypted, because the server requires it (`ENCRYPT_DATA`) or
-    /// the config does ([`EncryptionMode::Required`]), but the client can't encrypt it:
-    /// it is a guest or anonymous session, which is never encrypted (MS-SMB2 3.2.4.1.8),
-    /// or the client has no cipher for it (none was negotiated, none is compiled in, or
-    /// the config disables encryption). The client fails instead of sending plaintext.
-    ///
-    /// [`EncryptionMode::Required`]: crate::connection::EncryptionMode::Required
-    #[error(
-        "session must be encrypted (server requires it: {server_requires}, config requires it: {config_requires}), but it can't be: a guest or anonymous session, or no cipher available"
-    )]
-    EncryptionUnavailable {
-        server_requires: bool,
-        config_requires: bool,
-    },
+    /// The client's signing or encryption policy refused a connection, session or
+    /// operation. See [`SecurityPolicyError`].
+    #[error("Security policy: {0}")]
+    SecurityPolicy(#[from] SecurityPolicyError),
     #[error("Unexpected message status: {}.", Status::try_display_as_status(*.0))]
     UnexpectedMessageStatus(u32),
     // TODO: This vs UnexpectedMessageStatus?!

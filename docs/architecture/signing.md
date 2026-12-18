@@ -19,7 +19,7 @@ The modes are ordered from least to most strict (`SigningMode` derives `Ord`),
 so code can compare with `>=`.
 
 `Disabled` means "never require signing". It behaves as `Enabled`, except
-where `Enabled` would sign, `Disabled` refuses with a `SigningPolicyError`:
+where `Enabled` would sign, `Disabled` refuses with a `SecurityPolicyError`:
 when the server requires signing (`ServerRequiresSigning`, before any
 credentials are sent), and for session binding (`BindingRequiresSigning`).
 On SMB 2.x and 3.0.x the client signs nothing. On SMB 3.1.1, the messages
@@ -53,7 +53,7 @@ A session is encrypted when the server sets `ENCRYPT_DATA` on an SMB 3.x
 dialect, or when the config sets `EncryptionMode::Required`. Other dialects
 have no encryption, so the flag means nothing there. `Encrypted` needs an
 encryptor and a decryptor: without them, `ready()` fails
-(`Error::EncryptionUnavailable`) instead of sending plaintext. A guest or
+(`SecurityPolicyError::EncryptionUnavailable`) instead of sending plaintext. A guest or
 anonymous session that must be encrypted fails the same way: MS-SMB2
 3.2.4.1.8 never encrypts a guest session (and should not encrypt an
 anonymous one), and the server derives no encryption keys for either
@@ -64,8 +64,14 @@ The checks run in this order: a guest or null session under `Required`
 fails first, then encryption (it already protects every message; a guest or
 null session that must be encrypted fails), then guest or null (no keys, so
 never signed), then the mode. Policy errors are
-`SigningPolicyError` variants (`crates/smb/src/error.rs`): the client's
+`SecurityPolicyError` variants (`crates/smb/src/error.rs`): the client's
 policy refuses what the server offers, and the connection stays usable.
+The encryption refusals are policy errors too: `EncryptionUnavailable`
+above, `ServerCannotEncrypt` when `EncryptionMode::Required` meets a server
+that negotiated no encryption (`dialects.rs`), and `ServerRequiresEncryption`
+when a share sets `ENCRYPT_DATA` under `EncryptionMode::Disabled`
+(`tree.rs`). A server that picks an algorithm the build lacks is still a
+`NegotiationError`: it broke negotiation, not a policy.
 
 `Disabled` with a server that requires signing also fails earlier, in
 `SessionSetup::_check_signing` (`session/setup.rs`), before any credentials
@@ -125,7 +131,7 @@ Request-specific checks belong with that request, not in the shared pipeline
 - **Session binding is always signed.** `SmbSessionBind::_make_binding_request`
   (`session/setup.rs`) sets `SIGNED` whatever the mode: the server fails an
   unsigned binding request (MS-SMB2 3.3.5.5). `Disabled` refuses binding
-  instead (`SigningPolicyError::BindingRequiresSigning`), in
+  instead (`SecurityPolicyError::BindingRequiresSigning`), in
   `ConnectionConfig::validate()` when multichannel is enabled, and in
   `Session::bind`.
 - **Binding responses are signed, not encrypted.** The binding setup's
@@ -210,7 +216,7 @@ feature enables all three. Two checks keep a build from failing late:
   (3.2.5.3.1). Without this check, setup would fail after sending
   credentials.
 
-Both refusals are `SigningPolicyError::SigningUnavailable`, with the missing
+Both refusals are `SecurityPolicyError::SigningUnavailable`, with the missing
 algorithm, or `None` when the build has none.
 
 | Build | `Disabled`, `Enabled` | `RequiredUnlessGuest`, `Required` |
@@ -223,7 +229,7 @@ algorithm, or `None` when the build has none.
 
 A `SecurityViolation` (`crates/smb/src/error.rs`) means the server broke a
 signing or encryption rule. A refusal by the client's own policy is a
-`SigningPolicyError` instead, and never drops the connection.
+`SecurityPolicyError` instead, and never drops the connection.
 
 | Violation | Found by | MS-SMB2 |
 | --- | --- | --- |

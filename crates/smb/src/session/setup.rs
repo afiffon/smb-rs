@@ -100,10 +100,10 @@ where
         if conn_info.negotiation.server_requires_signing
             && conn_info.config.signing_mode == SigningMode::Disabled
         {
-            return Err(SigningPolicyError::ServerRequiresSigning.into());
+            return Err(SecurityPolicyError::ServerRequiresSigning.into());
         }
         if !conn_info.can_sign() {
-            return Err(SigningPolicyError::SigningUnavailable {
+            return Err(SecurityPolicyError::SigningUnavailable {
                 algorithm: Some(conn_info.signing_algorithm()),
             }
             .into());
@@ -609,7 +609,7 @@ impl SessionSetupProperties for SmbSessionNew {
 mod tests {
     use super::{SessionSetup, SessionSetupProperties, SmbSessionBind, SmbSessionNew};
     use crate::{
-        Error, SigningPolicyError,
+        Error, SecurityPolicyError,
         connection::{ConnectionConfig, SigningMode, connection_info::tests::conn_info_for_test},
         crypto::SIGNING_ALGOS,
     };
@@ -644,9 +644,9 @@ mod tests {
 
             let actual = SessionSetup::<SmbSessionNew>::_check_signing(&info);
             let expected = if mode == Disabled && server_requires_signing {
-                Some(SigningPolicyError::ServerRequiresSigning)
+                Some(SecurityPolicyError::ServerRequiresSigning)
             } else if !SIGNING_ALGOS.contains(&algorithm) {
-                Some(SigningPolicyError::SigningUnavailable {
+                Some(SecurityPolicyError::SigningUnavailable {
                     algorithm: Some(algorithm),
                 })
             } else {
@@ -654,7 +654,7 @@ mod tests {
             };
             match (actual, expected) {
                 (Ok(()), None) => {}
-                (Err(Error::SigningPolicy(actual)), Some(expected)) => {
+                (Err(Error::SecurityPolicy(actual)), Some(expected)) => {
                     assert_eq!(actual, expected, "{mode:?}, {dialect:?}")
                 }
                 (actual, expected) => panic!("{mode:?}, {dialect:?}: {actual:?}, {expected:?}"),

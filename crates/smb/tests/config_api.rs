@@ -55,6 +55,11 @@ fn connection_config_api() {
     assert_eq!(c.min_dialect(), None);
     assert_eq!(c.max_dialect(), None);
     assert_eq!(c.encryption_mode(), EncryptionMode::Allowed);
+    // Both modes are ordered from least to most strict.
+    assert!(EncryptionMode::Disabled < EncryptionMode::Allowed);
+    assert!(EncryptionMode::Allowed < EncryptionMode::Required);
+    assert!(SigningMode::Disabled < SigningMode::Enabled);
+    assert!(SigningMode::RequiredUnlessGuest < SigningMode::Required);
     assert_eq!(c.signing_mode(), SigningMode::Required);
     assert!(!c.compression());
     #[cfg(feature = "posix")]

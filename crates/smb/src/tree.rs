@@ -14,7 +14,7 @@ use smb_msg::{
 };
 
 use crate::{
-    Error, Resource,
+    Error, Resource, SecurityPolicyError,
     msg_handler::{HandlerReference, MessageHandler},
     session::{SessionInfo, SessionMessageHandler},
 };
@@ -98,9 +98,7 @@ impl Tree {
 
         // If encryption is required, make sure it is available.
         if content.share_flags.encrypt_data() && conn_info.config.encryption_mode.is_disabled() {
-            return Err(Error::InvalidMessage(
-                "Server requires encryption, but client does not support it".to_string(),
-            ));
+            return Err(SecurityPolicyError::ServerRequiresEncryption.into());
         }
 
         let tree_id = response

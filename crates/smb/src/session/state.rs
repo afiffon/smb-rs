@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::dialects::DialectImpl;
-use crate::{SigningPolicyError, connection::SigningMode};
+use crate::{SecurityPolicyError, connection::SigningMode};
 
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
@@ -110,10 +110,11 @@ impl SessionAlgosFactory {
                 // There's no matching algorithm, so no encryption/decryption.
                 // if the encryption is required, then we should fail ASAP.
                 if info.config.encryption_mode.is_required() {
-                    return Err(crate::Error::EncryptionUnavailable {
+                    return Err(SecurityPolicyError::EncryptionUnavailable {
                         server_requires: false,
                         config_requires: true,
-                    });
+                    }
+                    .into());
                 };
                 (None, None)
             };
@@ -395,7 +396,7 @@ impl SessionInfo {
         let server_requires_signing = conn_info.negotiation.server_requires_signing;
         let guest = flags.is_guest_or_null_session();
         if guest && mode == SigningMode::Required {
-            return Err(SigningPolicyError::GuestSessionRejected.into());
+            return Err(SecurityPolicyError::GuestSessionRejected.into());
         }
 
         let server_encrypts = flags.encrypt_data() && conn_info.dialect.supports_encryption();
@@ -405,10 +406,11 @@ impl SessionInfo {
             // derives no encryption keys for it (3.3.5.5.3). Rather than silently send
             // plaintext on a session that must be encrypted, fail.
             if guest || !can_encrypt {
-                return Err(crate::Error::EncryptionUnavailable {
+                return Err(SecurityPolicyError::EncryptionUnavailable {
                     server_requires: server_encrypts,
                     config_requires: config_encrypts,
-                });
+                }
+                .into());
             }
             return Ok(SessionProtection::Encrypted);
         }
@@ -418,7 +420,7 @@ impl SessionInfo {
         }
         let signed = match mode {
             SigningMode::Disabled if server_requires_signing => {
-                return Err(SigningPolicyError::ServerRequiresSigning.into());
+                return Err(SecurityPolicyError::ServerRequiresSigning.into());
             }
             SigningMode::Disabled => false,
             _ => server_requires_signing || mode >= SigningMode::RequiredUnlessGuest,
@@ -553,7 +555,7 @@ impl<'a> KeyDeriver<'a> {
 mod tests {
     use super::{KeyDeriver, SessionInfo, SessionProtection};
     use crate::{
-        Error, SigningPolicyError,
+        Error, SecurityPolicyError,
         connection::{EncryptionMode, SigningMode, transformer::tests::conn_info},
         dialects::DialectImpl,
     };
@@ -570,8 +572,8 @@ mod tests {
         let null = SessionFlags::new().with_is_null_session(true);
         let encrypted = SessionFlags::new().with_encrypt_data(true);
         let guest_encrypted = guest.with_encrypt_data(true);
-        let rejected_guest = Err(Some(SigningPolicyError::GuestSessionRejected));
-        let server_requires = Err(Some(SigningPolicyError::ServerRequiresSigning));
+        let rejected_guest = Err(Some(SecurityPolicyError::GuestSessionRejected));
+        let server_requires = Err(Some(SecurityPolicyError::ServerRequiresSigning));
         // Encryption is needed but impossible: not a signing policy refusal.
         let no_cipher = Err(None);
         #[rustfmt::skip]
@@ -609,11 +611,11 @@ mod tests {
             info.negotiation.server_requires_signing = server_requires_signing;
             let actual = match SessionInfo::_determine_protection(&info, flags, can_encrypt) {
                 Ok(protection) => Ok(protection),
-                Err(Error::SigningPolicy(refusal)) => Err(Some(refusal)),
-                Err(Error::EncryptionUnavailable {
+                Err(Error::SecurityPolicy(SecurityPolicyError::EncryptionUnavailable {
                     server_requires: true,
                     config_requires: false,
-                }) => Err(None),
+                })) => Err(None),
+                Err(Error::SecurityPolicy(refusal)) => Err(Some(refusal)),
                 Err(e) => panic!("unexpected error {e} for {mode:?}, {flags:?}"),
             };
             assert_eq!(
@@ -688,10 +690,12 @@ mod tests {
             assert!(
                 matches!(
                     actual,
-                    Err(Error::EncryptionUnavailable {
-                        server_requires: false,
-                        config_requires: true
-                    })
+                    Err(Error::SecurityPolicy(
+                        SecurityPolicyError::EncryptionUnavailable {
+                            server_requires: false,
+                            config_requires: true
+                        }
+                    ))
                 ),
                 "{name}: {actual:?}"
             );

@@ -7,7 +7,7 @@ use std::time::Duration;
 use common::{TestConstants, TestEnv, make_server_connection};
 use serial_test::serial;
 use smb::connection::{EncryptionMode, SigningMode};
-use smb::{Client, ClientConfig, ReadAt, SigningPolicyError, UncPath, WriteAt};
+use smb::{Client, ClientConfig, ReadAt, SecurityPolicyError, UncPath, WriteAt};
 use smb::{ConnectionConfig, FileCreateArgs};
 use smb_fscc::FileDispositionInformation;
 use smb_msg::{Dialect, Status};
@@ -64,7 +64,7 @@ async fn test_basic_guest() -> smb::Result<()> {
         (SigningMode::RequiredUnlessGuest, None),
         (
             SigningMode::Required,
-            Some(SigningPolicyError::GuestSessionRejected),
+            Some(SecurityPolicyError::GuestSessionRejected),
         ),
     ] {
         log::info!("Guest session with {signing_mode:?}");
@@ -82,7 +82,7 @@ async fn test_basic_guest() -> smb::Result<()> {
         );
         match (result, expected) {
             (Ok(()), None) => {}
-            (Err(smb::Error::SigningPolicy(refusal)), Some(expected)) if refusal == expected => {}
+            (Err(smb::Error::SecurityPolicy(refusal)), Some(expected)) if refusal == expected => {}
             (result, expected) => {
                 panic!("{signing_mode:?}: expected {expected:?}, got {result:?}")
             }

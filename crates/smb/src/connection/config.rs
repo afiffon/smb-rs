@@ -5,19 +5,21 @@ use std::time::Duration;
 use smb_msg::Dialect;
 use smb_transport::config::*;
 
-use crate::SigningPolicyError;
+use crate::SecurityPolicyError;
 
 /// Specifies the encryption mode for the connection.
 /// Use this as part of the [ConnectionConfig] to specify the encryption mode for the connection.
+///
+/// The modes are ordered from least to most strict, like [`SigningMode`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EncryptionMode {
+    /// Encryption is disabled, server might fail the connection if it requires encryption.
+    Disabled,
     /// Encryption is allowed but not required, it's up to the server to decide.
     #[default]
     Allowed,
     /// Encryption is required, and connection will fail if the server does not support it.
     Required,
-    /// Encryption is disabled, server might fail the connection if it requires encryption.
-    Disabled,
 }
 
 /// Specifies the signing policy for sessions on the connection.
@@ -41,9 +43,9 @@ pub enum SigningMode {
     /// Never require signing: like [`SigningMode::Enabled`], except that where `Enabled`
     /// would sign, the client refuses instead:
     /// - session setup fails, before any credentials are sent, if the server requires
-    ///   signing ([`SigningPolicyError::ServerRequiresSigning`]);
+    ///   signing ([`SecurityPolicyError::ServerRequiresSigning`]);
     /// - session binding and multichannel are refused
-    ///   ([`SigningPolicyError::BindingRequiresSigning`]), in
+    ///   ([`SecurityPolicyError::BindingRequiresSigning`]), in
     ///   [`ConnectionConfig::validate`] and when binding.
     ///
     /// On SMB 2.x and 3.0.x, nothing is signed. On SMB 3.1.1, the spec-mandated
@@ -362,10 +364,10 @@ impl ConnectionConfig {
     fn _validate_signing(&self, can_sign: bool) -> crate::Result<()> {
         // A session binding request is always signed, so multichannel needs signing too.
         if self.multichannel.is_enabled() && self.signing_mode == SigningMode::Disabled {
-            return Err(SigningPolicyError::BindingRequiresSigning.into());
+            return Err(SecurityPolicyError::BindingRequiresSigning.into());
         }
         if (self.signing_mode.always_signs() || self.multichannel.is_enabled()) && !can_sign {
-            return Err(SigningPolicyError::SigningUnavailable { algorithm: None }.into());
+            return Err(SecurityPolicyError::SigningUnavailable { algorithm: None }.into());
         }
         Ok(())
     }
@@ -491,16 +493,17 @@ mod tests {
         let refusal = |config: &ConnectionConfig, can_sign| match config._validate_signing(can_sign)
         {
             Ok(()) => None,
-            Err(crate::Error::SigningPolicy(refusal)) => Some(refusal),
+            Err(crate::Error::SecurityPolicy(refusal)) => Some(refusal),
             Err(e) => panic!("unexpected error {e}"),
         };
         for mode in [Disabled, Enabled, RequiredUnlessGuest, Required] {
             let config = ConnectionConfig::default()
                 .with_signing_mode(mode)
                 .with_multichannel(MultiChannelConfig::Always);
-            let expected = (mode == Disabled).then_some(SigningPolicyError::BindingRequiresSigning);
+            let expected =
+                (mode == Disabled).then_some(SecurityPolicyError::BindingRequiresSigning);
             assert_eq!(refusal(&config, true), expected, "{mode:?}");
-            let expected = expected.or(Some(SigningPolicyError::SigningUnavailable {
+            let expected = expected.or(Some(SecurityPolicyError::SigningUnavailable {
                 algorithm: None,
             }));
             assert_eq!(refusal(&config, false), expected, "{mode:?}");
@@ -526,8 +529,8 @@ mod tests {
                 assert!(
                     matches!(
                         actual,
-                        Err(crate::Error::SigningPolicy(
-                            SigningPolicyError::SigningUnavailable { algorithm: None }
+                        Err(crate::Error::SecurityPolicy(
+                            SecurityPolicyError::SigningUnavailable { algorithm: None }
                         ))
                     ),
                     "{mode:?}: {actual:?}"
