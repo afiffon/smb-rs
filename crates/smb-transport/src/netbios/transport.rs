@@ -42,23 +42,31 @@ impl NetBiosTransport {
         log::debug!("Waiting for NetBIOS session response");
         let header = self.netbios_receive_header().await?;
         // The server answers a session request with a positive, negative or
-        // retarget response (RFC 1002 4.3.3-4.3.5). Retargeting is not supported.
-        if !matches!(
-            header.ptype,
-            NBSSPacketType::PositiveSessionResponse | NBSSPacketType::NegativeSessionResponse
-        ) {
+        // retarget response (RFC 1002 4.3.3-4.3.5), whose trailers have fixed sizes:
+        // none for a positive response, the error code for a negative one.
+        // Retargeting is not supported.
+        let trailer_size = match header.ptype {
+            NBSSPacketType::PositiveSessionResponse => 0,
+            NBSSPacketType::NegativeSessionResponse => 1,
+            ptype => {
+                log::debug!("Expected a NetBIOS session response, got packet type {ptype:?}");
+                return Err(TransportError::InvalidMessage);
+            }
+        };
+        if usize::from(header.length) != trailer_size {
             log::debug!(
-                "Expected a NetBIOS session response, got packet type {:?}",
-                header.ptype
+                "NetBIOS {:?} has a {}-byte trailer, expected {trailer_size}",
+                header.ptype,
+                header.length
             );
             return Err(TransportError::InvalidMessage);
         }
         // Read the whole trailer, so the next read starts at the next packet.
-        let mut result_packet = vec![0; header.length as usize];
-        self.tcp.receive_exact(&mut result_packet).await?;
+        let mut trailer = [0u8; 1];
+        let trailer = &mut trailer[..trailer_size];
+        self.tcp.receive_exact(trailer).await?;
 
-        let nbss_packet =
-            NBSSTrailer::read_args(&mut Cursor::new(&result_packet), (header.ptype,))?;
+        let nbss_packet = NBSSTrailer::read_args(&mut Cursor::new(trailer), (header.ptype,))?;
 
         match nbss_packet {
             NBSSTrailer::PositiveSessionResponse(_) => {
