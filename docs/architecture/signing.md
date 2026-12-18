@@ -133,7 +133,7 @@ Request-specific checks belong with that request, not in the shared pipeline
   (`SigningMode::Required`), so an unsigned failure reply, such as a forged
   `STATUS_LOGON_FAILURE`, is rejected rather than trusted.
 - **Server-to-client notifications** go through
-  `ChannelMessageHandler::notify` → `_verify_notification`. It checks that the
+  `ChannelMessageHandler::notify`, which checks that the
   message really is a notification (MessageId `0xFFFFFFFFFFFFFFFF`,
   `SERVER_TO_REDIR`, `ServerToClientNotification` content) for a ready session,
   then calls `_verify_protection(.., check_signing: false)`. Signing is exempt

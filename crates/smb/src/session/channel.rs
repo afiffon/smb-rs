@@ -104,44 +104,6 @@ impl ChannelMessageHandler {
         self._verify_protection(incoming, true).await
     }
 
-    /// (Internal)
-    ///
-    /// Verifies an unsolicited SERVER_TO_CLIENT_NOTIFICATION for the current session.
-    ///
-    /// Like [`Self::_verify_incoming`], except that the message need not be signed:
-    /// MS-SMB2 3.2.5.1.3 skips signature verification for MessageId 0xFFFFFFFFFFFFFFFF,
-    /// and servers send notifications unsigned (MS-SMB2 4.11). The session ID and, when
-    /// the session encrypts, encryption are still required. The transformer has already
-    /// checked that an encrypted notification belongs to the session whose keys
-    /// decrypted it (MS-SMB2 3.2.5.1.1.1).
-    #[maybe_async]
-    async fn _verify_notification(&self, incoming: &IncomingMessage) -> crate::Result<()> {
-        let header = &incoming.message.header;
-        if header.message_id != u64::MAX
-            || !header.flags.server_to_redir()
-            || !matches!(
-                incoming.message.content,
-                ResponseContent::ServerToClientNotification(_)
-            )
-        {
-            return Err(Error::InvalidMessage(format!(
-                "Expected a server-to-client notification with message ID {:#x}, got {} with message ID {:#x}",
-                u64::MAX,
-                header.command,
-                header.message_id
-            )));
-        }
-        {
-            let session = self.session_state.read().await?;
-            if !session.session.read().await?.is_ready() {
-                return Err(Error::InvalidState(
-                    "Notification for a session that is not ready".to_string(),
-                ));
-            }
-        }
-        self._verify_protection(incoming, false).await
-    }
-
     /// Checks the session ID, and that the message is encrypted if the session encrypts,
     /// and (if `check_signing`) signed or encrypted if the session requires signing.
     #[maybe_async]
@@ -347,8 +309,39 @@ impl MessageHandler for ChannelMessageHandler {
         incoming.check_status(&options)
     }
 
+    /// Handles an unsolicited SERVER_TO_CLIENT_NOTIFICATION for the current session.
+    ///
+    /// It is verified like a response, except that it need not be signed: MS-SMB2
+    /// 3.2.5.1.3 skips signature verification for MessageId 0xFFFFFFFFFFFFFFFF, and
+    /// servers send notifications unsigned (MS-SMB2 4.11). The session ID and, when the
+    /// session encrypts, encryption are still required. The transformer has already
+    /// checked that an encrypted notification belongs to the session whose keys
+    /// decrypted it (MS-SMB2 3.2.5.1.1.1).
     async fn notify(&self, msg: IncomingMessage) -> crate::Result<()> {
-        self._verify_notification(&msg).await?;
+        let header = &msg.message.header;
+        if header.message_id != u64::MAX
+            || !header.flags.server_to_redir()
+            || !matches!(
+                msg.message.content,
+                ResponseContent::ServerToClientNotification(_)
+            )
+        {
+            return Err(Error::InvalidMessage(format!(
+                "Expected a server-to-client notification with message ID {:#x}, got {} with message ID {:#x}",
+                u64::MAX,
+                header.command,
+                header.message_id
+            )));
+        }
+        {
+            let session = self.session_state.read().await?;
+            if !session.session.read().await?.is_ready() {
+                return Err(Error::InvalidState(
+                    "Notification for a session that is not ready".to_string(),
+                ));
+            }
+        }
+        self._verify_protection(&msg, false).await?;
 
         match &msg.message.content {
             ResponseContent::ServerToClientNotification(s2c_notification) => {
