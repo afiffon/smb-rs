@@ -116,22 +116,33 @@ impl ChannelMessageHandler {
         // sessions, so it expects keys) also rejects an unsigned failure reply, such as a
         // forged STATUS_LOGON_FAILURE. A success reply is checked by session setup, which
         // knows whether the server made it a guest session.
+        let command = incoming.message.header.command;
         let (signing_required, encryption_required) = {
             let session = self.session_state.read().await?;
             let session = session.session.read().await?;
             let ready = session.is_ready();
-            let signing_required = if ready {
+            // A SESSION_SETUP response on a ready session answers a binding request:
+            // smb-rs doesn't reauthenticate. That request is signed and never encrypted
+            // (MS-SMB2 3.2.4.1.8), so the server doesn't encrypt its reply (3.3.4.1.4) and
+            // signs it instead (3.3.4.1.1; the final one MUST be signed, 3.3.5.5.3). The
+            // transformer verifies it with the setup's channel: the primary channel's key,
+            // which is `Session.SigningKey`, until the final exchange installs the new
+            // channel's key for the STATUS_SUCCESS reply (3.2.5.1.3).
+            let binding_response = ready && command == Command::SessionSetup;
+            let signing_required = if binding_response {
+                true
+            } else if ready {
                 session.signing_required()?
             } else {
                 session.is_setting_up()
                     && session.should_sign()?
                     && incoming.message.header.status != Status::Success as u32
             };
-            (signing_required, ready && session.should_encrypt()?)
+            let encryption_required = ready && !binding_response && session.should_encrypt()?;
+            (signing_required, encryption_required)
         };
 
         self._verify_session_id(incoming)?;
-        let command = incoming.message.header.command;
         // Make sure encryption is used when required,
         let violation = if !incoming.form.encrypted && encryption_required {
             Some(SecurityViolation::UnencryptedMessage { command })
@@ -536,6 +547,76 @@ mod tests {
         assert_ne!(&raw[48..64], &[0; 16], "no signature");
 
         assert_disconnected_by(&worker, None).await;
+    }
+
+    /// The server answers a binding request signed, not encrypted (MS-SMB2 3.3.4.1.1,
+    /// 3.3.4.1.4), even on a session that encrypts everything else. The setup handler
+    /// accepts a signed reply, interim or final, and rejects an unsigned one. It used to
+    /// require encryption, so binding to an encrypted session always failed.
+    #[cfg(all(feature = "encrypt_aes128ccm", feature = "sign_cmac"))]
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn binding_response_on_an_encrypting_session_must_be_signed() {
+        use crate::connection::{
+            transformer::tests::session_with_channel,
+            worker::tests::{message, response_header},
+        };
+        use smb_msg::Status;
+        use smb_transport::IoVec;
+        const SESSION: u64 = 0x32;
+        // An SMB2 SESSION_SETUP response body (MS-SMB2 2.2.6): StructureSize 9, no flags,
+        // a one-byte security buffer at offset 72.
+        const SETUP_BODY: [u8; 9] = [9, 0, 0, 0, 72, 0, 1, 0, 0xaa];
+        let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
+        let info = conn_info(SigningMode::Required);
+        worker.negotaite_complete(&info).await;
+        let session =
+            session_with_channel(SESSION, SessionFlags::new().with_encrypt_data(true), &info);
+        worker.session_started(&session).await.unwrap();
+        let upstream = handler_for_test(worker.clone());
+        let channel = ChannelMessageHandler::make_for_setup(&session, &upstream)
+            .await
+            .unwrap();
+        // A signer signs one message; each reply gets a clone.
+        let signer = {
+            let state = session.read().await.unwrap();
+            state.channel.as_ref().unwrap().signer().unwrap().clone()
+        };
+        let more = Status::MoreProcessingRequired as u32;
+        let success = Status::Success as u32;
+
+        #[rustfmt::skip]
+        let cases = [
+            // name, status, signed, expected
+            ("signed interim reply", more, true, Outcome::Accepted),
+            ("signed final reply", success, true, Outcome::Accepted),
+            // Last: by default, the violation drops the connection.
+            ("unsigned interim reply", more, false, Outcome::Unsigned(Command::SessionSetup)),
+        ];
+        for (message_id, (name, status, signed, expected)) in (1..).zip(cases) {
+            let mut header = response_header(Command::SessionSetup, message_id, SESSION);
+            header.status = status;
+            header.flags.set_signed(signed);
+            let mut raw = IoVec::from(message(&header, &SETUP_BODY));
+            if signed {
+                let mut signer = signer.clone();
+                signer.sign_message(&mut header, &mut raw).unwrap();
+            }
+            let reply = worker
+                .transformer()
+                .transform_incoming(raw.consolidate().clone())
+                .await
+                .unwrap();
+            assert_eq!(reply.form.signed, signed, "{name}");
+
+            let result = channel._verify_incoming(&reply).await;
+            let actual =
+                outcome(result).unwrap_or_else(|e| panic!("{name}: unexpected error {e:?}"));
+            assert_eq!(actual, expected, "{name}");
+        }
+        let first = SecurityViolation::UnsignedMessage {
+            command: Command::SessionSetup,
+        };
+        assert_disconnected_by(&worker, Some(first)).await;
     }
 
     /// An explicitly signed request that a lower layer also asks to encrypt is refused,
