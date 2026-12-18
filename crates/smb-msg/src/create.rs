@@ -948,18 +948,6 @@ mod tests {
         }.into()]) => "0000000010001000000020003800000093ad25509cb411e7b42383de968bcd7c0100000000000000ff1100000105000000000005150000001168a2ca7efe7f0182882f30b80b0000010200000000001602000000e8030000"
     }
 
-    /// A create context name longer than its u16 length field
-    /// (MS-SMB2 2.2.13.2) must fail to serialize instead of panicking.
-    #[test]
-    #[cfg(feature = "client")]
-    fn test_create_context_oversized_name() {
-        let mut context: CreateContextRequest = QueryMaximalAccessRequest::default().into();
-        context.name = vec![b'a'; u16::MAX as usize + 1];
-        let contexts = ChainedItemList::<CreateContextRequest, 8>::from(vec![context]);
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        assert!(contexts.write_le(&mut cursor).is_err());
-    }
-
     test_request! {
         Create {
             requested_oplock_level: OplockLevel::None,

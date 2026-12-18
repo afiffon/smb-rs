@@ -241,6 +241,12 @@ The `smb` crate builds in exactly one of three modes: `async`,
   nothing the code doesn't already guarantee. Reuse an existing test (for
   example the regular directory iteration) instead of adding a near-copy
   (#197, #199, #206).
+- **Test a shared helper where it is defined.** Edge cases of a binrw
+  parser or writer (for example `read_bytes_exact`, `PosMarker::write_size`),
+  a derive macro or another shared helper get their tests next to the
+  helper. Don't add the same edge-case test to every message that adopts
+  it. Add a per-message test only for logic specific to that message, such
+  as an offset check that only it does (#251).
 - **Keep tests readable.** Use helpers and table-style cases so a test reads
   as data, and add cases where they cover real variation, such as other
   configurations or both POSIX and non-POSIX opens (#197, #205, #206).

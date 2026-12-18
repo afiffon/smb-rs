@@ -161,25 +161,6 @@ mod tests {
         struct SetInfoResponse {} => "0200"
     }
 
-    /// EA names and values that overflow their length fields (u8 and u16,
-    /// MS-FSCC 2.4.16) must fail to serialize instead of panicking or
-    /// writing a truncated length.
-    #[test]
-    fn test_set_ea_info_oversized() {
-        let ea = |ea_name: &str, ea_value: Vec<u8>| {
-            RawSetInfoData::new(SetFileInfo::FullEaInformation(FileFullEaInformation::from(
-                vec![FileFullEaInformationInner {
-                    flags: EaFlags::new(),
-                    ea_name: ea_name.into(),
-                    ea_value,
-                }],
-            )))
-        };
-        assert!(ea(&"a".repeat(u8::MAX as usize + 1), vec![]).is_err());
-        assert!(ea("a", vec![0; u16::MAX as usize + 1]).is_err());
-        assert!(ea(&"a".repeat(u8::MAX as usize), vec![0; u16::MAX as usize]).is_ok());
-    }
-
     #[test]
     fn to_req_mismatched_class_and_data_is_error() {
         let data = SetInfoData::from(ChainedItemList::<FileQuotaInformation>::default());

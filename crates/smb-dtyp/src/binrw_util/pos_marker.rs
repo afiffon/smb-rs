@@ -656,3 +656,41 @@ where
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use binrw::{BinWriterExt, binwrite, io::Cursor};
+
+    use super::*;
+
+    /// A u16 size followed by the data it measures, the way messages use
+    /// [`PosMarker::write_size`] for their length fields.
+    #[binwrite]
+    #[bw(little)]
+    struct SizedData {
+        #[bw(calc = PosMarker::default())]
+        size: PosMarker<u16>,
+        #[bw(write_with = PosMarker::write_size, args(&size))]
+        data: Vec<u8>,
+    }
+
+    fn write(len: usize) -> BinResult<Vec<u8>> {
+        let mut cursor = Cursor::new(Vec::new());
+        cursor.write_le(&SizedData { data: vec![0; len] })?;
+        Ok(cursor.into_inner())
+    }
+
+    #[test]
+    fn length_at_field_max_is_written() {
+        let bytes = write(u16::MAX as usize).unwrap();
+        assert_eq!(bytes[..2], [0xff, 0xff]);
+    }
+
+    /// A size one past the field's range is an error, not a truncated
+    /// value or a panic (#215). Messages rely on this instead of testing
+    /// it per message (#251).
+    #[test]
+    fn length_past_field_max_is_error() {
+        assert!(write(u16::MAX as usize + 1).is_err());
+    }
+}
