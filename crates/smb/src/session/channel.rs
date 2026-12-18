@@ -275,6 +275,15 @@ impl MessageHandler for ChannelMessageHandler {
                 return Err(Error::InvalidState("Session is invalid".to_string()));
             }
 
+            // A session binding request is signed (MS-SMB2 3.3.5.5 fails an unsigned one) and
+            // never encrypted (3.2.4.1.8), whoever built it.
+            let binding = matches!(
+                &msg.message.content,
+                RequestContent::SessionSetup(request) if request.flags.binding()
+            );
+            if binding {
+                msg.message.header.flags.set_signed(true);
+            }
             // A `SIGNED` flag set by the request's own code is a MUST-sign (session binding,
             // a 3.1.1 TREE_CONNECT): it is never dropped, nor combined with encryption.
             let must_sign = msg.message.header.flags.signed();
@@ -295,11 +304,9 @@ impl MessageHandler for ChannelMessageHandler {
             }
             // Otherwise, we should check the session's configuration.
             else if !must_sign && (session.is_ready() || session.is_setting_up()) {
-                // Encrypt if configured for the session, except SESSION_SETUP: MS-SMB2
-                // 3.2.4.1.8 never encrypts a binding request, which is the only one sent on
-                // a ready session.
-                let is_setup = matches!(msg.message.content, RequestContent::SessionSetup(_));
-                if session.is_ready() && session.should_encrypt()? && !is_setup {
+                // Encrypt if configured for the session. A binding request, the one
+                // SESSION_SETUP that 3.2.4.1.8 exempts, is a MUST-sign and doesn't get here.
+                if session.is_ready() && session.should_encrypt()? {
                     msg.encrypt = true;
                 }
                 // Sign
@@ -547,6 +554,57 @@ mod tests {
         assert_ne!(&raw[48..64], &[0; 16], "no signature");
 
         assert_disconnected_by(&worker, None).await;
+    }
+
+    /// MS-SMB2 3.2.4.1.8 exempts only a binding SESSION_SETUP from encryption. Any other
+    /// SESSION_SETUP on a session that encrypts is encrypted, and a binding request is
+    /// signed even if its builder didn't set `SIGNED`. The handler used to exempt every
+    /// SESSION_SETUP, and sent both of these in plaintext, unsigned.
+    #[cfg(all(feature = "encrypt_aes128ccm", feature = "sign_cmac"))]
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn only_binding_setup_requests_skip_encryption() {
+        use crate::{
+            connection::transformer::tests::session_with_channel,
+            session::setup::{SessionSetupProperties, SmbSessionBind, SmbSessionNew},
+        };
+        const SESSION: u64 = 0x33;
+        let info = conn_info(SigningMode::Required);
+        let mut unflagged_binding = SmbSessionBind::_make_binding_request(vec![1], &info);
+        unflagged_binding.message.header.flags.set_signed(false);
+
+        #[rustfmt::skip]
+        let cases = [
+            // name, request, sent encrypted
+            ("non-binding setup", SmbSessionNew::_make_default_request(vec![1], &info), true),
+            ("binding without SIGNED", unflagged_binding, false),
+        ];
+        for (name, request, encrypted) in cases {
+            // A connection per request: the handler starts with one credit, and the test
+            // server grants none.
+            let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
+            worker.negotaite_complete(&info).await;
+            let session =
+                session_with_channel(SESSION, SessionFlags::new().with_encrypt_data(true), &info);
+            worker.session_started(&session).await.unwrap();
+            let upstream = handler_for_test(worker.clone());
+            let channel = ChannelMessageHandler::make_for_setup(&session, &upstream)
+                .await
+                .unwrap();
+
+            let sent = channel.sendo(request).await.unwrap();
+            let mut raw = sent.raw.unwrap();
+            let raw = raw.consolidate();
+            if encrypted {
+                assert_eq!(&raw[..4], b"\xfdSMB", "{name}: not encrypted");
+            } else {
+                assert_eq!(&raw[..4], b"\xfeSMB", "{name}: not a plain SMB2 message");
+                const SIGNED: u32 = 8;
+                let flags = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+                assert_ne!(flags & SIGNED, 0, "{name}: not signed: flags {flags:#x}");
+                assert_ne!(&raw[48..64], &[0; 16], "{name}: no signature");
+            }
+            assert_disconnected_by(&worker, None).await;
+        }
     }
 
     /// The server answers a binding request signed, not encrypted (MS-SMB2 3.3.4.1.1,
