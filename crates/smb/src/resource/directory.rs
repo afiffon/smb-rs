@@ -103,20 +103,7 @@ impl Directory {
             .read_output()?)
     }
 
-    const QUERY_DIRECTORY_DEFAULT_BUFFER_SIZE: u32 = 0x10000;
-
-    /// Returns the query buffer size to use: `buffer_size`, or the server's
-    /// `max_transact_size` if that is smaller (MS-SMB2 3.3.5.18: the server
-    /// fails a query whose OutputBufferLength exceeds MaxTransactSize).
-    /// Logs a warning when the size is reduced.
-    fn clamp_buffer_size(buffer_size: u32, max_transact_size: u32) -> u32 {
-        if buffer_size > max_transact_size {
-            log::warn!(
-                "Buffer size {buffer_size} is larger than max transact size {max_transact_size}. Using minimum."
-            );
-        }
-        buffer_size.min(max_transact_size)
-    }
+    pub(crate) const QUERY_DIRECTORY_DEFAULT_BUFFER_SIZE: u32 = 0x10000;
 
     /// Asynchronously iterates over the directory contents, using the provided pattern and information type.
     /// # Arguments
@@ -171,8 +158,7 @@ impl Directory {
     where
         T: QueryDirectoryInfoValue + for<'b> binrw::prelude::BinWrite<Args<'b> = ()> + Send,
     {
-        let buffer_size =
-            Self::clamp_buffer_size(buffer_size, this.conn_info.negotiation.max_transact_size);
+        let buffer_size = this.conn_info.negotiation.clamp_transact_size(buffer_size);
         iter_stream::QueryDirectoryStream::new(this, pattern.to_string(), buffer_size).await
     }
 
@@ -217,8 +203,7 @@ impl Directory {
     where
         T: QueryDirectoryInfoValue,
     {
-        let buffer_size =
-            Self::clamp_buffer_size(buffer_size, self.conn_info.negotiation.max_transact_size);
+        let buffer_size = self.conn_info.negotiation.clamp_transact_size(buffer_size);
         iter_sync::QueryDirectoryIterator::new(self, pattern.to_string(), buffer_size)
     }
 
@@ -1071,24 +1056,6 @@ pub use iter_mtd::{NotifyDirectoryIteratorCancellable, NotifyDirectoryIteratorCa
 
 #[cfg(test)]
 mod tests {
-    use super::Directory;
-
-    /// A server may negotiate a MaxTransactSize below the default query
-    /// buffer size. The default size must be clamped to it, in every mode,
-    /// instead of reaching `send_query` too large.
-    #[test]
-    fn test_default_buffer_size_clamped_to_max_transact_size() {
-        assert_eq!(
-            Directory::clamp_buffer_size(Directory::QUERY_DIRECTORY_DEFAULT_BUFFER_SIZE, 0x1000),
-            0x1000
-        );
-        assert_eq!(Directory::clamp_buffer_size(0x800, 0x1000), 0x800);
-        assert_eq!(
-            Directory::clamp_buffer_size(Directory::QUERY_DIRECTORY_DEFAULT_BUFFER_SIZE, 0),
-            0
-        );
-    }
-
     #[cfg(feature = "async")]
     mod watch_stream {
         use super::super::*;

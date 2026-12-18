@@ -468,18 +468,16 @@ impl ResourceHandle {
     /// considering both the requested size (if any), the max transaction size,
     /// and the default transaction size.
     ///
-    /// Prints a warning if the requested size exceeds the max transaction size.
+    /// Prints a warning if the requested size exceeds the max transaction size
+    /// (see [`NegotiatedProperties::clamp_transact_size`](crate::connection::connection_info::NegotiatedProperties::clamp_transact_size)).
     fn calc_transact_size(&self, requested: Option<usize>) -> u32 {
-        let max_transact_size = self.conn_info.negotiation.max_transact_size;
+        let negotiation = &self.conn_info.negotiation;
         match requested {
-            Some(requested_length) if requested_length > max_transact_size as usize => {
-                log::warn!(
-                    "Requested transaction size (0x{requested_length:x}) exceeds max transaction size, clamping to 0x{max_transact_size:x}",
-                );
-                max_transact_size
-            }
-            Some(len) => len as u32,
-            None => max_transact_size.min(self.conn_info.config.default_transaction_size()),
+            // A request above u32::MAX is above any max_transact_size too.
+            Some(len) => negotiation.clamp_transact_size(u32::try_from(len).unwrap_or(u32::MAX)),
+            None => negotiation
+                .max_transact_size
+                .min(self.conn_info.config.default_transaction_size()),
         }
     }
 
