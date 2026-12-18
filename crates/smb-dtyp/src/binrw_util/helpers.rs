@@ -42,13 +42,19 @@ where
     }
 }
 
+/// The most bytes a parser preallocates for a length read from the wire
+/// (one page). Past that, buffers grow only as the data arrives.
+pub const PREALLOC_LIMIT: usize = 4096;
+
 /// Reads exactly `n` bytes into a [`Vec<u8>`].
 ///
 /// Use it instead of `#[br(count = n)]` on a `Vec<u8>` whose length comes
-/// from the wire. binrw's `count` reserves `n` bytes before it reads, so a
-/// bogus `u32` length allocates up to 4 GiB before the read fails, which
-/// aborts the process. This parser allocates only as the bytes arrive, then
-/// fails if fewer than `n` were there.
+/// from the wire. binrw's `count` reserves all `n` bytes before it reads, so
+/// a bogus `u32` length reserves up to 4 GiB before the read fails. That can
+/// abort the process when the allocation is refused (for example on 32-bit
+/// targets or under memory limits). This parser preallocates at most
+/// [`PREALLOC_LIMIT`] bytes and grows the buffer only as the bytes arrive,
+/// then fails if fewer than `n` were there.
 ///
 /// ```ignore
 /// #[br(parse_with = read_bytes_exact, args(u64::from(data_length)))]
@@ -57,7 +63,8 @@ where
 #[binrw::parser(reader)]
 pub fn read_bytes_exact(n: u64) -> BinResult<Vec<u8>> {
     let pos = reader.stream_position()?;
-    let mut data = Vec::new();
+    let initial = usize::try_from(n).map_or(PREALLOC_LIMIT, |n| n.min(PREALLOC_LIMIT));
+    let mut data = Vec::with_capacity(initial);
     let read = reader.take(n).read_to_end(&mut data)?;
     if read as u64 != n {
         return Err(binrw::Error::AssertFail {

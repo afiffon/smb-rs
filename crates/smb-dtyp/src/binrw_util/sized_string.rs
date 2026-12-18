@@ -5,6 +5,8 @@ use binrw::{Endian, NamedArgs, prelude::*};
 use core::fmt::{self, Write as _};
 use std::{io::prelude::*, string::FromUtf16Error};
 
+use super::helpers::PREALLOC_LIMIT;
+
 /// Based on binrw::strings::NullWideString, but terminated by provided size rather than null char.
 #[derive(Clone, Eq, PartialEq, Default)]
 pub struct BaseSizedString<T> {
@@ -100,10 +102,11 @@ where
 
         let size_chars = size_to_use / Self::CHAR_WIDTH;
 
-        // Don't preallocate `size_chars`: it comes from the wire, and a bogus
-        // u32 length would reserve gigabytes before the read fails. The
-        // vector grows only as characters are actually read.
-        let mut values = Vec::new();
+        // `size_chars` comes from the wire, and a bogus u32 length would
+        // reserve gigabytes before the read fails. Preallocate at most one
+        // page; past that, the vector grows only as characters are read.
+        let max_prealloc_chars = PREALLOC_LIMIT as u64 / Self::CHAR_WIDTH;
+        let mut values = Vec::with_capacity(size_chars.min(max_prealloc_chars) as usize);
 
         for _ in 0..size_chars {
             let val = <T>::read_options(reader, endian, Default::default())?;
