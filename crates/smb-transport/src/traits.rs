@@ -9,6 +9,11 @@ use std::{io::Cursor, net::SocketAddr};
 
 use crate::{IoVec, SmbTcpMessageHeader, error::Result};
 
+/// The most a read allocates before any of the bytes it counts on have arrived: one page.
+/// A length read from the wire can be anything up to its field's maximum, so buffers sized
+/// by one start at this and grow as data comes in.
+const PREALLOC_LIMIT: usize = 4096;
+
 #[maybe_async::maybe_async]
 pub trait SmbTransport: Send + SmbTransportRead + SmbTransportWrite {
     async fn connect(&mut self, server_name: &str, address: SocketAddr) -> Result<()>;
@@ -90,9 +95,17 @@ pub trait SmbTransportRead: Send {
         self.receive_exact(&mut header_data).await?;
         let header = SmbTcpMessageHeader::read(&mut Cursor::new(header_data))?;
 
-        // Content - final response.
-        let mut data = vec![0; header.stream_protocol_length as usize];
-        self.receive_exact(&mut data).await?;
+        // Content - final response. The length comes from the wire, so the buffer grows as
+        // bytes arrive instead of being allocated from the length up front: it starts at
+        // `PREALLOC_LIMIT` and at most doubles per read.
+        let length = header.stream_protocol_length as usize;
+        let mut data = Vec::with_capacity(length.min(PREALLOC_LIMIT));
+        while data.len() < length {
+            let start = data.len();
+            let end = length.min(start + start.max(PREALLOC_LIMIT));
+            data.resize(end, 0);
+            self.receive_exact(&mut data[start..]).await?;
+        }
 
         log::trace!(
             "Received SMB message of {} bytes from server: {:?}",
