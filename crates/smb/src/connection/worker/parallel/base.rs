@@ -317,7 +317,10 @@ where
         Ok(SendMessageResult::new(id, raw_message_copy))
     }
 
-    async fn receive_next(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
+    async fn receive_next<'a>(
+        &self,
+        options: &'a ReceiveOptions<'a>,
+    ) -> crate::Result<IncomingMessage> {
         let wait_for_receive = {
             let mut state = self.state.lock().await?;
             // A response that arrived before the connection stopped is still returned.

@@ -8,7 +8,7 @@ use super::*;
 /// This is an internal structure.
 /// Internal state relies on the invariants of the in-crate implementations of T.
 /// Responses from the server must be validated before they update that state.
-pub(crate) struct SessionSetup<'a, T>
+pub(crate) struct SessionSetup<T>
 where
     T: SessionSetupProperties,
 {
@@ -25,8 +25,8 @@ where
     session_state: Option<Arc<RwLock<SessionAndChannel>>>,
 
     authenticator: Authenticator,
-    upstream: &'a ChannelUpstream,
-    conn_info: &'a Arc<ConnectionInfo>,
+    upstream: ChannelUpstream,
+    conn_info: Arc<ConnectionInfo>,
 
     // A place to store the current setup channel, until it is set into the info.
     channel: Option<ChannelInfo>,
@@ -36,14 +36,14 @@ where
 }
 
 #[maybe_async]
-impl<'a, T> SessionSetup<'a, T>
+impl<T> SessionSetup<T>
 where
     T: SessionSetupProperties,
 {
     pub async fn new(
         identity: sspi::AuthIdentity,
-        upstream: &'a ChannelUpstream,
-        conn_info: &'a Arc<ConnectionInfo>,
+        upstream: &ChannelUpstream,
+        conn_info: &Arc<ConnectionInfo>,
         new_channel_id: u32,
         primary_session: Option<&Arc<RwLock<SessionAndChannel>>>,
     ) -> crate::Result<Self> {
@@ -57,8 +57,8 @@ where
             handler: None,
             preauth_hash: Some(conn_info.preauth_hash.clone()),
             authenticator,
-            upstream,
-            conn_info,
+            upstream: upstream.clone(),
+            conn_info: conn_info.clone(),
             channel: None,
             new_channel_id,
             _phantom: std::marker::PhantomData,
@@ -285,7 +285,7 @@ where
         let result = SessionAndChannel::new(session_id, session);
         let session = Arc::new(RwLock::new(result));
 
-        let setup_handler = ChannelMessageHandler::make_for_setup(&session, self.upstream).await?;
+        let setup_handler = ChannelMessageHandler::make_for_setup(&session, &self.upstream).await?;
         self.handler = Some(setup_handler);
 
         self.upstream
@@ -365,7 +365,7 @@ where
             self.new_channel_id,
             &self.session_key()?,
             &self.preauth_hash_value(),
-            self.conn_info,
+            &self.conn_info,
         )?;
 
         self.channel = Some(channel_info);
@@ -396,19 +396,19 @@ where
         self.preauth_hash.as_ref().unwrap()
     }
 
-    pub fn upstream(&self) -> &'a ChannelUpstream {
-        self.upstream
+    pub fn upstream(&self) -> &ChannelUpstream {
+        &self.upstream
     }
 
-    pub fn conn_info(&self) -> &'a Arc<ConnectionInfo> {
-        self.conn_info
+    pub fn conn_info(&self) -> &Arc<ConnectionInfo> {
+        &self.conn_info
     }
 }
 
 #[maybe_async(AFIT)]
 pub(crate) trait SessionSetupProperties {
     /// This function is called when setup error is encountered, to perform any necessary cleanup.
-    async fn error_cleanup<T>(setup: &mut SessionSetup<'_, T>) -> crate::Result<()>
+    async fn error_cleanup<T>(setup: &mut SessionSetup<T>) -> crate::Result<()>
     where
         T: SessionSetupProperties;
 
@@ -434,7 +434,7 @@ pub(crate) trait SessionSetupProperties {
     }
 
     async fn make_request<T>(
-        _setup: &mut SessionSetup<'_, T>,
+        _setup: &mut SessionSetup<T>,
         buffer: Vec<u8>,
     ) -> crate::Result<OutgoingMessage>
     where
@@ -444,13 +444,13 @@ pub(crate) trait SessionSetupProperties {
     }
 
     async fn init_session<T>(
-        _setup: &'_ SessionSetup<'_, T>,
+        _setup: &'_ SessionSetup<T>,
         _session_id: u64,
     ) -> crate::Result<Arc<RwLock<SessionInfo>>>
     where
         T: SessionSetupProperties;
 
-    async fn on_session_key_exchanged<T>(_setup: &mut SessionSetup<'_, T>) -> crate::Result<()>
+    async fn on_session_key_exchanged<T>(_setup: &mut SessionSetup<T>) -> crate::Result<()>
     where
         T: SessionSetupProperties,
     {
@@ -458,7 +458,7 @@ pub(crate) trait SessionSetupProperties {
         Ok(())
     }
 
-    async fn on_setup_success<T>(_setup: &mut SessionSetup<'_, T>) -> crate::Result<()>
+    async fn on_setup_success<T>(_setup: &mut SessionSetup<T>) -> crate::Result<()>
     where
         T: SessionSetupProperties;
 }
@@ -487,7 +487,7 @@ impl SmbSessionBind {
 #[maybe_async(AFIT)]
 impl SessionSetupProperties for SmbSessionBind {
     async fn make_request<T>(
-        _setup: &mut SessionSetup<'_, T>,
+        _setup: &mut SessionSetup<T>,
         buffer: Vec<u8>,
     ) -> crate::Result<OutgoingMessage>
     where
@@ -497,7 +497,7 @@ impl SessionSetupProperties for SmbSessionBind {
         Ok(Self::_make_binding_request(buffer, _setup.conn_info()))
     }
 
-    async fn error_cleanup<T>(setup: &mut SessionSetup<'_, T>) -> crate::Result<()>
+    async fn error_cleanup<T>(setup: &mut SessionSetup<T>) -> crate::Result<()>
     where
         T: SessionSetupProperties,
     {
@@ -514,7 +514,7 @@ impl SessionSetupProperties for SmbSessionBind {
     }
 
     async fn init_session<T>(
-        _setup: &SessionSetup<'_, T>,
+        _setup: &SessionSetup<T>,
         _session_id: u64,
     ) -> crate::Result<Arc<RwLock<SessionInfo>>>
     where
@@ -523,7 +523,7 @@ impl SessionSetupProperties for SmbSessionBind {
         panic!("(Primary) Session should be provided in construction, rather than during setup!");
     }
 
-    async fn on_setup_success<T>(_setup: &mut SessionSetup<'_, T>) -> crate::Result<()>
+    async fn on_setup_success<T>(_setup: &mut SessionSetup<T>) -> crate::Result<()>
     where
         T: SessionSetupProperties,
     {
@@ -535,7 +535,7 @@ pub(crate) struct SmbSessionNew;
 
 #[maybe_async(AFIT)]
 impl SessionSetupProperties for SmbSessionNew {
-    async fn error_cleanup<T>(setup: &mut SessionSetup<'_, T>) -> crate::Result<()>
+    async fn error_cleanup<T>(setup: &mut SessionSetup<T>) -> crate::Result<()>
     where
         T: SessionSetupProperties,
     {
@@ -559,7 +559,7 @@ impl SessionSetupProperties for SmbSessionNew {
             .await
     }
 
-    async fn on_session_key_exchanged<T>(setup: &mut SessionSetup<'_, T>) -> crate::Result<()>
+    async fn on_session_key_exchanged<T>(setup: &mut SessionSetup<T>) -> crate::Result<()>
     where
         T: SessionSetupProperties,
     {
@@ -577,22 +577,22 @@ impl SessionSetupProperties for SmbSessionNew {
             .setup(
                 &setup.session_key()?,
                 &setup.preauth_hash_value(),
-                setup.conn_info,
+                &setup.conn_info,
             )
     }
 
-    async fn on_setup_success<T>(setup: &mut SessionSetup<'_, T>) -> crate::Result<()>
+    async fn on_setup_success<T>(setup: &mut SessionSetup<T>) -> crate::Result<()>
     where
         T: SessionSetupProperties,
     {
         log::trace!("Session setup successful");
         let result = setup.session_state.as_ref().unwrap().read().await?;
         let mut session = result.session.write().await?;
-        session.ready(setup.flags.unwrap(), setup.conn_info)
+        session.ready(setup.flags.unwrap(), &setup.conn_info)
     }
 
     async fn init_session<T>(
-        _setup: &SessionSetup<'_, T>,
+        _setup: &SessionSetup<T>,
         session_id: u64,
     ) -> crate::Result<Arc<RwLock<SessionInfo>>>
     where

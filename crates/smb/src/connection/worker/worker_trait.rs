@@ -52,12 +52,21 @@ pub trait Worker: Sized + std::fmt::Debug {
     /// is received.
     /// # Returns
     /// * The message received from the server, matching the filters.
-    async fn receive_next(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage>;
+    ///
+    /// The receive methods take `&'a ReceiveOptions<'a>`, not `&ReceiveOptions<'_>`.
+    /// With two independent lifetimes, a provided method that awaits another trait method
+    /// makes rustc nightly-2026-12-18 fail to prove the caller's future `Send`
+    /// ("lifetime bound not satisfied", rust-lang/rust#100013), which breaks every
+    /// `tokio::spawn` that receives. Callers are unaffected: `ReceiveOptions` is covariant.
+    async fn receive_next<'a>(
+        &self,
+        options: &'a ReceiveOptions<'a>,
+    ) -> crate::Result<IncomingMessage>;
 
     #[cfg(feature = "async")]
-    async fn receive_next_cancellable(
+    async fn receive_next_cancellable<'a>(
         &self,
-        options: &ReceiveOptions<'_>,
+        options: &'a ReceiveOptions<'a>,
     ) -> crate::Result<IncomingMessage> {
         if options.async_cancel.is_none() {
             return self.receive_next(options).await;
@@ -75,9 +84,9 @@ pub trait Worker: Sized + std::fmt::Debug {
     }
 
     #[cfg(not(feature = "async"))]
-    async fn receive_next_cancellable(
+    async fn receive_next_cancellable<'a>(
         &self,
-        options: &ReceiveOptions<'_>,
+        options: &'a ReceiveOptions<'a>,
     ) -> crate::Result<IncomingMessage> {
         // There's no actual async cancellation, so we do our best effort.
         // If the request is already running, cancellation must be performed by sending a
@@ -95,7 +104,7 @@ pub trait Worker: Sized + std::fmt::Debug {
 
     /// Receive a message from the server.
     /// This is a user function that will wait for the message to be received.
-    async fn receive(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
+    async fn receive<'a>(&self, options: &'a ReceiveOptions<'a>) -> crate::Result<IncomingMessage> {
         if options.msg_id == u64::MAX {
             return Err(Error::InvalidArgument(
                 "Message ID -1 is not valid for receive()".to_string(),

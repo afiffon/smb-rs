@@ -69,7 +69,7 @@ impl Worker for SingleWorker {
         Ok(SendMessageResult::new(msg_id, raw_msg))
     }
 
-    fn receive_next(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
+    fn receive_next<'a>(&self, options: &'a ReceiveOptions<'a>) -> crate::Result<IncomingMessage> {
         // Receive next message
         let mut t = self.transport.lock()?;
         let transport = t.get_mut().ok_or_else(|| self.disconnect.error())?;

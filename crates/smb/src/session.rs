@@ -154,7 +154,7 @@ impl Session {
         Ok(new_channel_id)
     }
 
-    async fn _common_setup<T>(mut session_setup: SessionSetup<'_, T>) -> crate::Result<Channel>
+    async fn _common_setup<T>(mut session_setup: SessionSetup<T>) -> crate::Result<Channel>
     where
         T: SessionSetupProperties,
     {
