@@ -36,8 +36,9 @@ policy from the config.
 
 The checks run in this order: guest or null first (they have no keys, so they
 are never signed), then `ENCRYPT_DATA` (encryption already protects every
-message), then the mode. Errors are `SecurityViolation` variants
-(`crates/smb/src/error.rs`).
+message), then the mode. Errors are `SigningPolicyError` variants
+(`crates/smb/src/error.rs`): the client's policy refuses what the server
+offers, and the connection stays usable.
 
 `Disabled` with a server that requires signing also fails earlier, in
 `SessionSetup::new` (`session/setup.rs`), before any credentials are sent.
@@ -72,8 +73,10 @@ Accessors on `SessionInfo`:
 Reason for the split: the transformer has the keys but not the policy, and the
 session has the policy but not the keys. The transformer marks
 `form.signed`/`form.encrypted`, and the session judges them. A message that
-fails the policy is `SecurityViolation::UnsignedMessage`; it fails that
-request only.
+fails the policy is `SecurityViolation::UnsignedMessage` (or
+`UnencryptedMessage` on a session that encrypts), and a bad signature is
+`SecurityViolation::InvalidSignature`. See section 6 for what a violation does
+to the connection.
 
 ## 4. Exceptions, kept with their request
 
@@ -90,7 +93,8 @@ Request-specific checks belong with that request, not in the shared pipeline
   is. Samba answers an unsigned one with `STATUS_ACCESS_DENIED`.
 - **Session setup responses** are checked by the setup itself, in
   `SessionSetup::validate_setup_response`: status, session ID, and that a
-  successful non-guest response is signed or encrypted. While setting up,
+  successful non-guest response is signed or encrypted
+  (`SecurityViolation::UnsignedMessage`, MS-SMB2 3.2.5.3.1). While setting up,
   `_verify_protection` requires signing only if the setup requests are signed
   (`SigningMode::Required`), so an unsigned failure reply, such as a forged
   `STATUS_LOGON_FAILURE`, is rejected rather than trusted.
@@ -121,26 +125,54 @@ The client sets `SIGNING_REQUIRED` in NEGOTIATE (MS-SMB2 3.2.4.2.2.2,
   rejects guest when `RequireMessageSigning` is TRUE unless insecure guest
   access is allowed. A mode that accepts guests must not ask for that.
 
-## 6. Encrypted messages and disconnect
+## 6. Security violations and disconnect
 
-`Transformer::transform_incoming` applies the MS-SMB2 3.2.5.1.1.1 checks on a
-transform header:
+A `SecurityViolation` (`crates/smb/src/error.rs`) means the server broke a
+signing or encryption rule. A refusal by the client's own policy is a
+`SigningPolicyError` instead, and never drops the connection.
 
-| Failure | Error |
-| --- | --- |
-| No session with the header's SessionId | `SecurityViolation::UnknownEncryptedSession` |
-| Decryption or authentication fails | `SecurityViolation::DecryptionFailed` |
-| Decrypted header's SessionId differs from the transform header's | `SecurityViolation::EncryptedSessionIdMismatch` |
+| Violation | Found by | MS-SMB2 |
+| --- | --- | --- |
+| `UnknownEncryptedSession`: no session with the transform header's SessionId | `Transformer::transform_incoming` | 3.2.5.1.1.1 |
+| `DecryptionFailed`: decryption or authentication fails | `Transformer::transform_incoming` | 3.2.5.1.1.1 |
+| `EncryptedSessionIdMismatch`: decrypted header's SessionId differs from the transform header's | `Transformer::transform_incoming` | 3.2.5.1.1.1 |
+| `InvalidSignature` | `MessageSigner::verify_signature`, from the transformer | 3.2.5.1.3 |
+| `UnsignedMessage` | `ChannelMessageHandler::_verify_protection`, `SessionSetup::validate_setup_response` | 3.2.5.1.3, 3.2.5.3.1 |
+| `UnencryptedMessage` | `ChannelMessageHandler::_verify_protection` | `Session.EncryptData` (set in 3.2.5.3.1) |
 
-3.2.5.1.1.1 requires a disconnect for each. `SecurityViolation::requires_disconnect`
-names these three, and `Error::disconnect_if_required` turns them into
-`Error::ConnectionStopped`. Every worker calls it on a transform error:
-`ParallelWorker::incoming_data_callback` (`worker/parallel/base.rs`, both
-backends) and `SingleWorker::receive_next` (`single_worker.rs`, which then
-drops the transport through `drop_if_closed`). Reason: the worker loops end on
-`ConnectionStopped` only, so this reuses the path a server-closed connection
-takes, the same way in all three modes (see "Errors" in the conventions).
-Other violations fail only the operation they concern.
+**Default: every violation drops the connection.** The request that saw it,
+every pending request, and every later call on the connection fail with
+`Error::SecurityViolation(v)`. Reason: once the server breaks a protection
+rule, nothing else on the connection can be trusted.
+
+**`minimal-security-checks` feature (off by default):** only the three
+3.2.5.1.1.1 violations drop the connection, as the spec requires. The others
+discard the message and fail only the request it answers (3.2.5.1.3). CI's
+feature list does not include it.
+
+`SecurityViolation::requires_disconnect` is the one place that decides, for
+both behaviors. How the connection is dropped:
+
+- **Violations the worker finds** (the transformer's): the worker records the
+  violation in its `DisconnectReason` (`worker/worker_trait.rs`), then ends
+  the connection the way a server close does. `ParallelWorker::incoming_data_callback`
+  (`worker/parallel/base.rs`, both backends) returns `Error::ConnectionStopped`
+  to end the receive loop, whose cleanup fails every waiter.
+  `SingleWorker::_on_error` (`single_worker.rs`) drops the transport.
+  Reason: the worker loops end on `ConnectionStopped` only (see "Errors" in
+  the conventions), so this reuses one path in all three modes.
+- **Violations a session finds** (above the worker): the session reports them
+  through `ConnectionMessageHandler::security_violation`, which calls
+  `Worker::disconnect_on`. `ParallelWorker` fails its waiters and closes the
+  connection through `MultiWorkerBackend::disconnect`, without waiting for
+  the loops; `SingleWorker` drops the transport.
+- **What callers see:** `DisconnectReason::error` turns the stopped
+  connection's `ConnectionStopped` into `Error::SecurityViolation(v)` wherever
+  an error leaves the worker: waiters, `send`, `receive_next`, and
+  `SingleWorker::stop`. A response that arrived before the violation is still
+  returned.
+- Under `minimal-security-checks`, an `InvalidSignature` names its message
+  ID, so `ParallelWorker` passes it to the one waiting request only.
 
 ## 7. ksmbd compatibility
 

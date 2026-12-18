@@ -54,6 +54,10 @@ happen in `smb` (`crates/smb/src/connection/transformer.rs`).
     `smb-transport/is_sync`, and `reqwest?/blocking`.
 - Security: `sign` (`sign_gmac`, `sign_cmac`, `sign_hmac`) and `encrypt`
   (AES-CCM/GCM 128/256), both on by default.
+- `minimal-security-checks` (off by default): drop the connection only on the
+  security violations MS-SMB2 3.2.5.1.1.1 requires a disconnect for, not on
+  every one. CI's feature list does not include it. See
+  [signing.md](signing.md#6-security-violations-and-disconnect).
 - `compress` (`compress_pattern_v1`, `compress_lz4`), on by default.
 - Transports: `netbios-transport` (default), `quic`, and `rdma`. `quic` and
   `rdma` need `async`.

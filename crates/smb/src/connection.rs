@@ -9,7 +9,7 @@ use crate::connection::preauth_hash::PreauthHashState;
 use crate::dialects::DialectImpl;
 use crate::session::ChannelMessageHandler;
 use crate::sync_helpers::*;
-use crate::{Error, crypto, msg_handler::*, session::Session};
+use crate::{Error, SecurityViolation, crypto, msg_handler::*, session::Session};
 use binrw::prelude::*;
 pub use config::*;
 use connection_info::{ConnectionInfo, NegotiatedProperties};
@@ -602,6 +602,20 @@ impl ConnectionMessageHandler {
 
     pub fn worker(&self) -> Option<&Arc<WorkerImpl>> {
         self.worker.get()
+    }
+
+    /// Reports a [`SecurityViolation`] that a session found in a message from this
+    /// connection, dropping the connection first if the violation requires it (see
+    /// [`SecurityViolation`]). Returns the error for the caller.
+    #[maybe_async]
+    pub(crate) async fn security_violation(&self, violation: SecurityViolation) -> Error {
+        if violation.requires_disconnect() {
+            match self.worker() {
+                Some(worker) => worker.disconnect_on(violation).await,
+                None => log::debug!("No worker to disconnect for: {violation}"),
+            }
+        }
+        violation.into()
     }
 
     const SET_CREDIT_CHARGE_CMDS: &'static [Command] = &[

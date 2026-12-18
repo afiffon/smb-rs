@@ -51,7 +51,7 @@ where
         if conn_info.negotiation.server_requires_signing
             && conn_info.config.signing_mode == SigningMode::Disabled
         {
-            return Err(SecurityViolation::ServerRequiresSigning.into());
+            return Err(SigningPolicyError::ServerRequiresSigning.into());
         }
         let authenticator = Authenticator::build(identity, conn_info)?;
 
@@ -158,7 +158,7 @@ where
             }
 
             let response = self.receive_setup_response(request.msg_id).await?;
-            self.validate_setup_response(&response)?;
+            self.validate_setup_response(&response).await?;
             self.last_setup_response = Some(response.message.content.to_sessionsetup()?);
 
             if !expecting_final_exchange {
@@ -197,7 +197,7 @@ where
         }
     }
 
-    fn validate_setup_response(&self, response: &IncomingMessage) -> crate::Result<()> {
+    async fn validate_setup_response(&self, response: &IncomingMessage) -> crate::Result<()> {
         if response.message.header.status != self.expected_setup_status()? as u32 {
             return Err(Error::UnexpectedMessageStatus(
                 response.message.header.status,
@@ -221,11 +221,15 @@ where
         }
 
         let setup_response = response.message.content.as_sessionsetup()?;
+        // MS-SMB2 3.2.5.3.1: the final response of an authenticated session is signed.
         if response.message.header.status == Status::Success as u32
             && !setup_response.session_flags.is_guest_or_null_session()
             && !response.form.signed_or_encrypted()
         {
-            return Err(Error::InvalidMessage("Expected a signed message!".into()));
+            let violation = SecurityViolation::UnsignedMessage {
+                command: Command::SessionSetup,
+            };
+            return Err(self.upstream.security_violation(violation).await);
         }
         Ok(())
     }

@@ -11,25 +11,30 @@ pub enum TimedOutTask {
     ReceiveNextMessage,
 }
 
-/// A message or session that breaks the SMB signing or encryption rules,
-/// either the protocol's or the ones the client was configured with.
+/// The server broke an SMB signing or encryption rule: a message that should be
+/// protected isn't, or its protection doesn't check out.
+///
+/// The connection can no longer be trusted, so by default the client drops it on every
+/// violation: the request that saw it, every pending request, and every later call on the
+/// connection fail with [`Error::SecurityViolation`].
+///
+/// With the `minimal-security-checks` feature, the client drops the connection only where
+/// MS-SMB2 requires it, the encrypted-message checks of 3.2.5.1.1.1. Other violations
+/// discard the message and fail only the request it answers (3.2.5.1.3).
+///
+/// A refusal by the client's own configuration is a [`SigningPolicyError`] instead.
 #[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SecurityViolation {
-    /// The server requires signing, but [`SigningMode::Disabled`][crate::connection::SigningMode::Disabled]
-    /// is configured.
-    #[error("the server requires signing, but signing is disabled")]
-    ServerRequiresSigning,
-    /// The server set up a guest or anonymous session, which cannot be signed, but
-    /// [`SigningMode::Required`][crate::connection::SigningMode::Required] is configured.
-    #[error("guest or anonymous session cannot satisfy the required signing")]
-    GuestSessionRejected,
-    /// A guest or anonymous session cannot be bound to another channel (MS-SMB2 3.3.5.5).
-    #[error("guest or anonymous session cannot be bound to another channel")]
-    GuestChannelBinding,
-    /// A message that must be signed or encrypted was neither.
+    /// A message that must be signed or encrypted was neither (MS-SMB2 3.2.5.1.3).
     #[error("{command} message is neither signed nor encrypted, but must be")]
     UnsignedMessage { command: Command },
+    /// A plaintext message arrived on a session that encrypts (`Session.EncryptData`).
+    #[error("{command} message is not encrypted, but the session encrypts")]
+    UnencryptedMessage { command: Command },
+    /// A signed message's signature doesn't match its contents (MS-SMB2 3.2.5.1.3).
+    #[error("{command} message {message_id} has an invalid signature")]
+    InvalidSignature { command: Command, message_id: u64 },
     /// An encrypted message names a session this connection doesn't have (MS-SMB2 3.2.5.1.1.1).
     #[error("encrypted message for unknown session {session_id:#x}")]
     UnknownEncryptedSession { session_id: u64 },
@@ -44,9 +49,17 @@ pub enum SecurityViolation {
 }
 
 impl SecurityViolation {
-    /// Whether MS-SMB2 requires the client to disconnect on this violation (3.2.5.1.1.1).
-    /// Other violations fail only the message or operation they concern.
+    /// Whether the client drops the connection on this violation.
+    ///
+    /// Always, unless the `minimal-security-checks` feature is enabled. Then only for the
+    /// violations MS-SMB2 3.2.5.1.1.1 requires a disconnect for; the others fail only
+    /// the message or operation they concern.
     pub(crate) fn requires_disconnect(&self) -> bool {
+        !cfg!(feature = "minimal-security-checks") || self.spec_requires_disconnect()
+    }
+
+    /// Whether MS-SMB2 requires the client to disconnect on this violation (3.2.5.1.1.1).
+    fn spec_requires_disconnect(&self) -> bool {
         matches!(
             self,
             Self::UnknownEncryptedSession { .. }
@@ -54,6 +67,25 @@ impl SecurityViolation {
                 | Self::EncryptedSessionIdMismatch { .. }
         )
     }
+}
+
+/// The client refused a session or operation because of its
+/// [`SigningMode`][crate::connection::SigningMode]: the server did nothing wrong, but what
+/// it offers doesn't meet the configured policy. The connection stays usable.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SigningPolicyError {
+    /// The server requires signing, but [`SigningMode::Disabled`][crate::connection::SigningMode::Disabled]
+    /// is configured.
+    #[error("the server requires signing, but signing is disabled")]
+    ServerRequiresSigning,
+    /// The server set up a guest or anonymous session, which cannot be signed, but
+    /// [`SigningMode::Required`][crate::connection::SigningMode::Required] is configured.
+    #[error("guest or anonymous session cannot satisfy the required signing")]
+    GuestSessionRejected,
+    /// A guest or anonymous session cannot be bound to another channel (MS-SMB2 3.3.5.5).
+    #[error("guest or anonymous session cannot be bound to another channel")]
+    GuestChannelBinding,
 }
 
 #[derive(Error, Debug)]
@@ -93,10 +125,13 @@ pub enum Error {
     #[error("Negotiation error: {0}")]
     NegotiationError(String),
 
-    #[error("Signature verification failed!")]
-    SignatureVerificationFailed,
+    /// The server broke a signing or encryption rule. See [`SecurityViolation`] for
+    /// when this drops the connection.
     #[error("Security violation: {0}")]
     SecurityViolation(#[from] SecurityViolation),
+    /// The client's signing policy refused a session or operation.
+    #[error("Signing policy: {0}")]
+    SigningPolicy(#[from] SigningPolicyError),
     #[error("Unexpected message status: {}.", Status::try_display_as_status(*.0))]
     UnexpectedMessageStatus(u32),
     // TODO: This vs UnexpectedMessageStatus?!
@@ -209,21 +244,6 @@ impl From<smb_rpc::SmbRpcError> for Error {
     }
 }
 
-impl Error {
-    /// Turns an error that requires the client to disconnect (see
-    /// [`SecurityViolation::requires_disconnect`]) into [`Error::ConnectionStopped`], so every
-    /// worker ends the connection the same way it does when the server closes it.
-    pub(crate) fn disconnect_if_required(self) -> Self {
-        match self {
-            Error::SecurityViolation(violation) if violation.requires_disconnect() => {
-                log::error!("Disconnecting: {violation}");
-                Error::ConnectionStopped
-            }
-            error => error,
-        }
-    }
-}
-
 impl<T> From<PoisonError<T>> for Error {
     fn from(_: PoisonError<T>) -> Self {
         Error::LockError
@@ -256,7 +276,6 @@ impl From<Error> for std::io::Error {
             | Error::BinRWError(_)
             | Error::SmbMessageError(_)
             | Error::UnexpectedMessageCommand(_)
-            | Error::SignatureVerificationFailed
             | Error::SecurityViolation(_)
             | Error::TransportError(
                 TransportError::InvalidMessage | TransportError::ParseError(_),

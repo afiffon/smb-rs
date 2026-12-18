@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use super::Worker;
+use super::{DisconnectReason, Worker};
 
 /// Single-threaded worker.
 pub struct SingleWorker {
@@ -19,6 +19,7 @@ pub struct SingleWorker {
     // which is useful in the async worker.
     transport: Mutex<OnceLock<Box<dyn SmbTransport>>>,
     transformer: Transformer,
+    disconnect: DisconnectReason,
 }
 
 impl Worker for SingleWorker {
@@ -27,6 +28,7 @@ impl Worker for SingleWorker {
         Ok(Arc::new(Self {
             transport: Mutex::new(OnceLock::from(transport)),
             transformer: Transformer::default(),
+            disconnect: DisconnectReason::default(),
         }))
     }
 
@@ -34,8 +36,16 @@ impl Worker for SingleWorker {
         self.transport
             .lock()?
             .take()
-            .ok_or(crate::Error::ConnectionStopped)?;
+            .ok_or_else(|| self.disconnect.error())?;
         Ok(())
+    }
+
+    fn disconnect_on(&self, violation: SecurityViolation) {
+        self.disconnect.set(violation);
+        match self.transport.lock() {
+            Ok(mut transport) => drop(transport.take()),
+            Err(e) => log::debug!("Transport lock poisoned while disconnecting: {e}"),
+        }
     }
 
     fn send(&self, msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
@@ -45,9 +55,10 @@ impl Worker for SingleWorker {
         let msg_to_send = self.transformer.transform_outgoing(msg)?;
 
         let mut t = self.transport.lock()?;
-        let transport = t.get_mut().ok_or(crate::Error::ConnectionStopped)?;
-        let result = transport.send(&msg_to_send).map_err(Error::from);
-        Self::drop_if_closed(&mut t, result)?;
+        let transport = t.get_mut().ok_or_else(|| self.disconnect.error())?;
+        if let Err(e) = transport.send(&msg_to_send) {
+            return Err(self._on_error(&mut t, e.into()));
+        }
 
         let raw_msg = if return_raw_data {
             Some(msg_to_send)
@@ -60,22 +71,19 @@ impl Worker for SingleWorker {
 
     fn receive_next(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
         // Receive next message
-        let mut self_mut = self.transport.lock()?;
-        let transport = self_mut.get_mut().ok_or(crate::Error::ConnectionStopped)?;
+        let mut t = self.transport.lock()?;
+        let transport = t.get_mut().ok_or_else(|| self.disconnect.error())?;
 
         if options.timeout.is_some() {
             // TODO: implement receive with timeout in options.
             unimplemented!("Receive with timeout is not supported in SingleWorker");
         }
 
-        let msg = transport.receive().map_err(Error::from);
-        let msg = Self::drop_if_closed(&mut self_mut, msg)?;
-        // Transform the message
-        let im = self
-            .transformer
-            .transform_incoming(msg)
-            .map_err(Error::disconnect_if_required);
-        let im = Self::drop_if_closed(&mut self_mut, im)?;
+        let im = match transport.receive() {
+            Ok(msg) => self.transformer.transform_incoming(msg),
+            Err(e) => Err(e.into()),
+        };
+        let im = im.map_err(|e| self._on_error(&mut t, e))?;
         // Make sure this is our message.
         // In async clients, this is no issue, but here, we can't deal with unordered/unexpected message IDs.
         if im.message.header.message_id != options.msg_id {
@@ -93,16 +101,24 @@ impl Worker for SingleWorker {
 }
 
 impl SingleWorker {
-    /// Drops the transport once the connection is gone, so later calls fail at once.
-    fn drop_if_closed<T>(
-        transport: &mut OnceLock<Box<dyn SmbTransport>>,
-        result: crate::Result<T>,
-    ) -> crate::Result<T> {
-        if let Err(Error::ConnectionStopped) = result {
-            log::error!("Connection closed.");
-            transport.take();
+    /// Drops the transport if `error` ends the connection, so later calls fail at once,
+    /// and returns the error for the caller.
+    ///
+    /// The connection ends when the server closed it, or on a [`SecurityViolation`] that
+    /// requires a disconnect; later calls then report that violation.
+    fn _on_error(&self, transport: &mut OnceLock<Box<dyn SmbTransport>>, error: Error) -> Error {
+        match error {
+            Error::ConnectionStopped => {
+                log::error!("Connection closed.");
+                transport.take();
+            }
+            Error::SecurityViolation(violation) if violation.requires_disconnect() => {
+                self.disconnect.set(violation);
+                transport.take();
+            }
+            _ => {}
         }
-        result
+        error
     }
 }
 

@@ -266,8 +266,8 @@ impl Transformer {
 
         let mut form = MessageForm::default();
 
-        // 3. Decrypt. MS-SMB2 3.2.5.1.1.1 requires a disconnect when any step fails,
-        // which the `SecurityViolation`s returned here tell the worker to do.
+        // 3. Decrypt. MS-SMB2 3.2.5.1.1.1 requires a disconnect when any step fails; the
+        // worker drops the connection on the `SecurityViolation`s returned here.
         let mut transform_session_id = None;
         let (message, raw) = if let Response::Encrypted(encrypted_message) = message {
             let session_id = encrypted_message.header.session_id;
@@ -339,13 +339,15 @@ impl Transformer {
         }
 
         let iovec = IoVec::from(raw);
-        // If fails, return TranformFailed, with message id.
-        // this allows to notify the error to the task that was waiting for this message.
+        // A bad signature is a `SecurityViolation` that names the message, for the worker
+        // to act on. Other failures return TranformFailed with the message id, which
+        // notifies the task that was waiting for this message.
         match self
             .verify_plain_incoming(&mut message, &iovec, &mut form)
             .await
         {
             Ok(_) => {}
+            Err(e @ crate::Error::SecurityViolation(_)) => return Err(e),
             Err(e) => {
                 log::error!("Failed to verify incoming message: {e:?}",);
                 return Err(crate::Error::TranformFailed(TransformError {
@@ -507,7 +509,7 @@ pub(crate) mod tests {
         },
         crypto::{KeyToDerive, kbkdf_hmacsha256, make_encrypting_algo},
         dialects::DialectImpl,
-        session::{MessageEncryptor, SessionAndChannel, SessionInfo},
+        session::{ChannelInfo, MessageEncryptor, SessionAndChannel, SessionInfo},
         sync_helpers::RwLock,
     };
     use binrw::prelude::*;
@@ -544,6 +546,20 @@ pub(crate) mod tests {
             session_id,
             Arc::new(RwLock::new(session)),
         )))
+    }
+
+    /// A signed [`ready_session`] with its channel, so the transformer can verify the
+    /// signatures of its messages.
+    pub(crate) fn signing_session(
+        session_id: u64,
+        info: &ConnectionInfo,
+    ) -> Arc<RwLock<SessionAndChannel>> {
+        let mut session = SessionInfo::new(session_id);
+        session.setup(&SESSION_KEY, &None, info).unwrap();
+        session.ready(SessionFlags::new(), info).unwrap();
+        let mut session = SessionAndChannel::new(session_id, Arc::new(RwLock::new(session)));
+        session.set_channel(ChannelInfo::new(1, &SESSION_KEY, &None, info).unwrap());
+        Arc::new(RwLock::new(session))
     }
 
     /// Encrypts the SMB2 message `plain` as the server of a [`ready_session`] would, with a
@@ -632,6 +648,7 @@ pub(crate) mod tests {
                 }
                 (Err(Error::SecurityViolation(actual)), Err(expected)) => {
                     assert_eq!(actual, expected, "{name}");
+                    // MS-SMB2 3.2.5.1.1.1 cases disconnect whatever the features.
                     assert!(actual.requires_disconnect(), "{name}");
                 }
                 (result, expected) => panic!("{name}: got {result:?}, expected {expected:?}"),

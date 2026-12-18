@@ -17,7 +17,7 @@ pub(crate) mod tests {
     //! loopback server: slow responses, a server that closes the connection, and stop.
     use super::*;
     use crate::{
-        Error,
+        Error, SecurityViolation,
         msg_handler::{OutgoingMessage, ReceiveOptions},
     };
     use smb_transport::{SmbTransport, TcpTransport};
@@ -80,6 +80,16 @@ pub(crate) mod tests {
         body.extend_from_slice(&0u32.to_le_bytes()); // NotificationType: SmbNotifySessionClosed
         body.extend_from_slice(&0u32.to_le_bytes()); // SMB2_NOTIFY_SESSION_CLOSED.Reserved
         plain_response(0x0013, u64::MAX, session_id, &body)
+    }
+
+    /// Marks a plain SMB2 message from [`plain_response`] as signed (SMB2_FLAGS_SIGNED,
+    /// MS-SMB2 2.2.1) with a garbage signature, which no key verifies.
+    pub(crate) fn badly_signed(mut smb: Vec<u8>) -> Vec<u8> {
+        const FLAGS: usize = 16;
+        const SIGNATURE: usize = 48;
+        smb[FLAGS..FLAGS + 4].copy_from_slice(&(1u32 | 8).to_le_bytes()); // SERVER_TO_REDIR | SIGNED
+        smb[SIGNATURE..SIGNATURE + 16].copy_from_slice(&[0x55; 16]);
+        smb
     }
 
     /// A framed SMB2 TRANSFORM_HEADER message (MS-SMB2 2.2.41) for `session_id`, whose
@@ -226,9 +236,9 @@ pub(crate) mod tests {
     }
 
     /// MS-SMB2 3.2.5.1.1.1: an encrypted message for a session the connection doesn't have
-    /// makes the client disconnect. The server keeps the connection open, so only the
-    /// worker can end it: the waiting request fails at once with `ConnectionStopped`, and
-    /// so does the next one.
+    /// makes the client disconnect, whatever the features. The server keeps the connection
+    /// open, so only the worker can end it: the waiting request fails at once with the
+    /// violation, and so do the following ones.
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn encrypted_message_for_unknown_session_disconnects() {
         let addr = serve(vec![
@@ -236,34 +246,88 @@ pub(crate) mod tests {
             Step::Pause(Duration::from_secs(10)),
         ]);
         let worker = start_worker(addr).await;
+        let is_violation = |result: &crate::Result<()>| {
+            matches!(
+                result,
+                Err(Error::SecurityViolation(
+                    SecurityViolation::UnknownEncryptedSession { session_id: 0x1234 }
+                ))
+            )
+        };
 
         let start = Instant::now();
-        let result = worker.receive_next(&receive_options(1)).await;
+        let result = worker.receive_next(&receive_options(1)).await.map(|_| ());
         assert!(start.elapsed() < Duration::from_secs(5));
-        assert!(
-            matches!(result, Err(Error::ConnectionStopped)),
-            "{result:?}"
-        );
+        assert!(is_violation(&result), "{result:?}");
 
         let start = Instant::now();
-        let result = worker.receive_next(&receive_options(2)).await;
+        let result = worker.receive_next(&receive_options(2)).await.map(|_| ());
         assert!(start.elapsed() < Duration::from_secs(1));
-        assert!(
-            matches!(result, Err(Error::ConnectionStopped)),
-            "{result:?}"
-        );
+        assert!(is_violation(&result), "{result:?}");
         let result = worker
             .send(OutgoingMessage::new(smb_msg::EchoRequest::default().into()))
-            .await;
-        assert!(
-            matches!(result, Err(Error::ConnectionStopped)),
-            "{result:?}"
-        );
-        // As in `closed_connection_fails_fast_and_stops_cleanly`.
+            .await
+            .map(|_| ());
+        assert!(is_violation(&result), "{result:?}");
+        // `SingleWorker` already released the connection, and reports why.
         let stop = worker.stop().await;
-        assert!(
-            matches!(stop, Ok(()) | Err(Error::ConnectionStopped)),
-            "{stop:?}"
-        );
+        assert!(stop.is_ok() || is_violation(&stop), "{stop:?}");
+    }
+
+    /// A response with a bad signature (MS-SMB2 3.2.5.1.3). By default it drops the
+    /// connection: the request it answers, and every later one, fail with the violation.
+    /// With `minimal-security-checks`, only that request fails, and the next response is
+    /// still delivered.
+    #[cfg(feature = "sign_cmac")]
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn bad_signature_drops_the_connection_by_default() {
+        use crate::connection::{
+            SigningMode,
+            transformer::tests::{conn_info, signing_session},
+        };
+        const SESSION: u64 = 0x10;
+        let echo = |message_id| plain_response(0x000d, message_id, SESSION, &ECHO_BODY);
+        let addr = serve(vec![
+            // Lets the test register the session before the worker reads.
+            Step::Pause(Duration::from_millis(500)),
+            Step::Write(frame(badly_signed(echo(1)))),
+            Step::Write(frame(echo(2))),
+            Step::Pause(Duration::from_secs(10)),
+        ]);
+        let worker = start_worker(addr).await;
+        let info = conn_info(SigningMode::Required);
+        worker.negotaite_complete(&info).await;
+        worker
+            .session_started(&signing_session(SESSION, &info))
+            .await
+            .unwrap();
+        let is_violation = |result: &crate::Result<()>| {
+            matches!(
+                result,
+                Err(Error::SecurityViolation(
+                    SecurityViolation::InvalidSignature {
+                        command: smb_msg::Command::Echo,
+                        message_id: 1,
+                    }
+                ))
+            )
+        };
+
+        let result = worker.receive_next(&receive_options(1)).await.map(|_| ());
+        assert!(is_violation(&result), "{result:?}");
+
+        let next = worker.receive_next(&receive_options(2)).await;
+        let send = worker
+            .send(OutgoingMessage::new(smb_msg::EchoRequest::default().into()))
+            .await;
+        if cfg!(feature = "minimal-security-checks") {
+            assert_eq!(next.unwrap().message.header.message_id, 2);
+            assert!(send.is_ok(), "{send:?}");
+        } else {
+            assert!(is_violation(&next.map(|_| ())));
+            assert!(is_violation(&send.map(|_| ())));
+        }
+        let stop = worker.stop().await;
+        assert!(stop.is_ok() || is_violation(&stop), "{stop:?}");
     }
 }

@@ -169,21 +169,21 @@ impl ChannelMessageHandler {
         };
 
         self._verify_session_id(incoming)?;
-        // Make sure encryption is used when required.
-        if !incoming.form.encrypted && encryption_required {
-            return Err(Error::InvalidMessage(
-                "Message not encrypted, but encryption is required for the session!".to_string(),
-            ));
+        let command = incoming.message.header.command;
+        // Make sure encryption is used when required,
+        let violation = if !incoming.form.encrypted && encryption_required {
+            Some(SecurityViolation::UnencryptedMessage { command })
         }
         // and signed, if the session requires it (MS-SMB2 3.2.5.1.3).
-        if check_signing && !incoming.form.signed_or_encrypted() && signing_required {
-            return Err(SecurityViolation::UnsignedMessage {
-                command: incoming.message.header.command,
-            }
-            .into());
+        else if check_signing && !incoming.form.signed_or_encrypted() && signing_required {
+            Some(SecurityViolation::UnsignedMessage { command })
+        } else {
+            None
+        };
+        match violation {
+            Some(violation) => Err(self.upstream.security_violation(violation).await),
+            None => Ok(()),
         }
-
-        Ok(())
     }
 
     fn _verify_session_id(&self, incoming: &IncomingMessage) -> crate::Result<()> {
@@ -369,11 +369,11 @@ mod tests {
                 tests::{conn_info, has_session, ready_session},
             },
             worker::{
-                Worker,
+                Worker, WorkerImpl,
                 tests::{Step, plain_response, serve, session_closed_notification, start_worker},
             },
         },
-        msg_handler::{IncomingMessage, MessageHandler},
+        msg_handler::{IncomingMessage, MessageHandler, OutgoingMessage},
     };
     use smb_msg::{Command, SessionFlags};
     use std::time::Duration;
@@ -390,7 +390,45 @@ mod tests {
     enum Outcome {
         Accepted,
         Unsigned(Command),
-        Rejected,
+        Unencrypted(Command),
+    }
+
+    /// The outcome of a check, or the unexpected error.
+    fn outcome(result: crate::Result<()>) -> Result<Outcome, Error> {
+        match result {
+            Ok(()) => Ok(Outcome::Accepted),
+            Err(Error::SecurityViolation(SecurityViolation::UnsignedMessage { command })) => {
+                Ok(Outcome::Unsigned(command))
+            }
+            Err(Error::SecurityViolation(SecurityViolation::UnencryptedMessage { command })) => {
+                Ok(Outcome::Unencrypted(command))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the worker still takes requests, after the checks in a test.
+    ///
+    /// By default the first violation drops the connection, and later calls report it.
+    /// With `minimal-security-checks`, a violation fails only its message.
+    #[maybe_async::maybe_async]
+    async fn assert_disconnected_by(worker: &WorkerImpl, violation: Option<SecurityViolation>) {
+        let send = worker
+            .send(OutgoingMessage::new(smb_msg::EchoRequest::default().into()))
+            .await;
+        match violation {
+            Some(expected) if !cfg!(feature = "minimal-security-checks") => assert!(
+                matches!(send, Err(Error::SecurityViolation(actual)) if actual == expected),
+                "{send:?}"
+            ),
+            _ => assert!(send.is_ok(), "{send:?}"),
+        }
+        let stop = worker.stop().await;
+        // `SingleWorker` already released a dropped connection, and reports why.
+        assert!(
+            matches!(stop, Ok(()) | Err(Error::SecurityViolation(_))),
+            "{stop:?}"
+        );
     }
 
     /// MS-SMB2 3.2.5.1.3: an unsolicited SERVER_TO_CLIENT_NOTIFICATION is accepted unsigned
@@ -415,7 +453,8 @@ mod tests {
             ("response, signing required", 0x11, signed,
                 echo(0x11), false, Outcome::Unsigned(Command::Echo)),
             ("plaintext notification, session encrypts", 0x12, encrypted,
-                session_closed_notification(0x12), true, Outcome::Rejected),
+                session_closed_notification(0x12), true,
+                Outcome::Unencrypted(Command::ServerToClientNotification)),
         ];
         for (name, session_id, flags, message, is_notification, expected) in cases {
             let session = ready_session(session_id, flags, &info);
@@ -428,22 +467,18 @@ mod tests {
             } else {
                 channel._verify_incoming(&message).await
             };
-            let actual = match result {
-                Ok(()) => Outcome::Accepted,
-                Err(Error::SecurityViolation(SecurityViolation::UnsignedMessage { command })) => {
-                    Outcome::Unsigned(command)
-                }
-                Err(Error::InvalidMessage(_)) => Outcome::Rejected,
-                Err(e) => panic!("{name}: unexpected error {e:?}"),
-            };
+            let actual =
+                outcome(result).unwrap_or_else(|e| panic!("{name}: unexpected error {e:?}"));
             assert_eq!(actual, expected, "{name}");
             // Only an accepted SmbNotifySessionClosed ends the session.
             let ended = is_notification && expected == Outcome::Accepted;
             let registered = has_session(worker.transformer(), session_id).await;
             assert_eq!(registered, !ended, "{name}");
         }
-        let stop = worker.stop().await;
-        assert!(stop.is_ok(), "{stop:?}");
+        let first = SecurityViolation::UnsignedMessage {
+            command: Command::Echo,
+        };
+        assert_disconnected_by(&worker, Some(first)).await;
     }
 
     /// #202: a named session accepts an unsigned response when neither side requires
@@ -478,19 +513,17 @@ mod tests {
             let channel = ChannelMessageHandler::new(session_id, 1, &upstream, &session);
             let message = incoming(echo(session_id)).await;
 
-            let actual = match channel._verify_incoming(&message).await {
-                Ok(()) => Outcome::Accepted,
-                Err(Error::SecurityViolation(SecurityViolation::UnsignedMessage { command })) => {
-                    Outcome::Unsigned(command)
-                }
-                Err(e) => panic!("{mode:?}: unexpected error {e:?}"),
-            };
+            let result = channel._verify_incoming(&message).await;
+            let actual =
+                outcome(result).unwrap_or_else(|e| panic!("{mode:?}: unexpected error {e:?}"));
             assert_eq!(
                 actual, expected,
                 "{mode:?}, server requires signing: {server_requires_signing}"
             );
         }
-        let stop = worker.stop().await;
-        assert!(stop.is_ok(), "{stop:?}");
+        let first = SecurityViolation::UnsignedMessage {
+            command: Command::Echo,
+        };
+        assert_disconnected_by(&worker, Some(first)).await;
     }
 }

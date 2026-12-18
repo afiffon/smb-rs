@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::dialects::DialectImpl;
-use crate::{SecurityViolation, connection::SigningMode};
+use crate::{SigningPolicyError, connection::SigningMode};
 
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
@@ -501,7 +501,7 @@ pub(crate) fn session_signing_required(
 ) -> crate::Result<bool> {
     if flags.is_guest_or_null_session() {
         return match mode {
-            SigningMode::Required => Err(SecurityViolation::GuestSessionRejected.into()),
+            SigningMode::Required => Err(SigningPolicyError::GuestSessionRejected.into()),
             _ => Ok(false),
         };
     }
@@ -510,7 +510,7 @@ pub(crate) fn session_signing_required(
     }
     if mode == SigningMode::Disabled {
         if server_requires_signing {
-            return Err(SecurityViolation::ServerRequiresSigning.into());
+            return Err(SigningPolicyError::ServerRequiresSigning.into());
         }
         return Ok(false);
     }
@@ -540,7 +540,7 @@ impl<'a> KeyDeriver<'a> {
 mod tests {
     use super::KeyDeriver;
     use super::session_signing_required;
-    use crate::{Error, SecurityViolation, connection::SigningMode};
+    use crate::{Error, SigningPolicyError, connection::SigningMode};
     use smb_msg::SessionFlags;
 
     /// MS-SMB2 3.2.5.3.1, per mode: (session flags, server requires signing) -> SigningRequired.
@@ -551,8 +551,8 @@ mod tests {
         let guest = SessionFlags::new().with_is_guest(true);
         let null = SessionFlags::new().with_is_null_session(true);
         let encrypted = SessionFlags::new().with_encrypt_data(true);
-        let rejected_guest = Err(SecurityViolation::GuestSessionRejected);
-        let server_requires = Err(SecurityViolation::ServerRequiresSigning);
+        let rejected_guest = Err(SigningPolicyError::GuestSessionRejected);
+        let server_requires = Err(SigningPolicyError::ServerRequiresSigning);
         #[rustfmt::skip]
         let cases = [
             // mode, flags, server requires signing, expected
@@ -578,7 +578,7 @@ mod tests {
         for (mode, flags, server_requires_signing, expected) in cases {
             let actual = match session_signing_required(mode, server_requires_signing, flags) {
                 Ok(required) => Ok(required),
-                Err(Error::SecurityViolation(violation)) => Err(violation),
+                Err(Error::SigningPolicy(refusal)) => Err(refusal),
                 Err(e) => panic!("unexpected error {e} for {mode:?}, {flags:?}"),
             };
             assert_eq!(

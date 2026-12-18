@@ -1,8 +1,11 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use crate::{
-    Error, connection::connection_info::ConnectionInfo, msg_handler::ReceiveOptions,
-    session::SessionAndChannel, sync_helpers::*,
+    Error, SecurityViolation, connection::connection_info::ConnectionInfo,
+    msg_handler::ReceiveOptions, session::SessionAndChannel, sync_helpers::*,
 };
 use smb_transport::SmbTransport;
 
@@ -29,6 +32,15 @@ pub trait Worker: Sized + std::fmt::Debug {
     async fn stop(&self) -> crate::Result<()>;
 
     async fn send(&self, msg: OutgoingMessage) -> crate::Result<SendMessageResult>;
+
+    /// Drops the connection because the server broke a security rule, found above the
+    /// worker (for example an unsigned message on a session that requires signing).
+    ///
+    /// Pending and later calls fail with [`Error::SecurityViolation`] carrying `violation`.
+    /// Unlike [`Worker::stop`], it doesn't wait for the worker's loops; `stop` still has to
+    /// be called to release them. Violations the worker finds itself, in the transformer,
+    /// take the same path without this call.
+    async fn disconnect_on(&self, violation: SecurityViolation);
 
     /// (Internal)
     ///
@@ -190,5 +202,31 @@ pub trait Worker: Sized + std::fmt::Debug {
     #[maybe_async]
     async fn session_ended(&self, info: &Arc<RwLock<SessionAndChannel>>) -> crate::Result<()> {
         self.transformer().session_ended(info).await
+    }
+}
+
+/// Why a worker dropped its connection, if it was a [`SecurityViolation`].
+///
+/// Each worker keeps one, so that every call failing on the dropped connection reports
+/// the violation rather than a bare [`Error::ConnectionStopped`]. The worker loops still
+/// end on `ConnectionStopped`; it is replaced only where an error leaves the worker.
+#[derive(Debug, Default)]
+pub(crate) struct DisconnectReason(OnceLock<SecurityViolation>);
+
+impl DisconnectReason {
+    /// Records the violation the connection is dropped for. The first one wins.
+    pub(crate) fn set(&self, violation: SecurityViolation) {
+        log::error!("Disconnecting: {violation}");
+        if let Err(later) = self.0.set(violation) {
+            log::debug!("Connection already dropped for an earlier violation; also saw: {later}");
+        }
+    }
+
+    /// The error for a call on the stopped connection.
+    pub(crate) fn error(&self) -> Error {
+        match self.0.get() {
+            Some(violation) => Error::SecurityViolation(*violation),
+            None => Error::ConnectionStopped,
+        }
     }
 }
