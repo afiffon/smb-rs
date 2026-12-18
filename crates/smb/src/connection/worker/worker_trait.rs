@@ -11,7 +11,7 @@ use smb_msg::Status;
 
 use crate::{
     connection::transformer::Transformer,
-    msg_handler::{IncomingMessage, OutgoingMessage, SendMessageResult},
+    msg_handler::{AsyncIds, IncomingMessage, OutgoingMessage, SendMessageResult},
 };
 
 /// SMB2 connection worker.
@@ -126,7 +126,10 @@ pub trait Worker: Sized + std::fmt::Debug {
         }
 
         if let Some(async_msg_ids) = &options.async_msg_ids {
-            async_msg_ids.set(options.msg_id, async_id);
+            async_msg_ids.set(AsyncIds {
+                msg_id: options.msg_id,
+                async_id,
+            });
         }
 
         // The server grants credits on the interim (STATUS_PENDING) response

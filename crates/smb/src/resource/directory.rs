@@ -350,8 +350,7 @@ impl Directory {
                             _ = cancel.cancelled(), if !cancel_called => {
                                 // Cancellation step 1: send cancel request to server.
                                 log::debug!("Watch cancelled by user");
-                                let (msg_id, async_id) = async_msg_ids.get();
-                                directory.send_cancel(msg_id, async_id).await.ok();
+                                directory.send_cancel(async_msg_ids.get()).await.ok();
                                 cancel_called = true;
                                 // Now, wait for the server to confirm cancellation.
                             }
@@ -897,9 +896,8 @@ mod iter_mtd {
             let directory = self.directory.clone();
             let async_msg_ids = self.async_msg_ids.clone();
             std::thread::spawn(move || {
-                let (msg_id, async_id) = async_msg_ids.get();
                 directory
-                    .send_cancel(msg_id, async_id)
+                    .send_cancel(async_msg_ids.get())
                     .map_err(|e| {
                         log::error!("Error sending cancel request: {e}");
                         e
