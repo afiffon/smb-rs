@@ -301,11 +301,10 @@ impl SessionMessageHandler {
         channel_id: Option<u32>,
         t: T,
     ) -> crate::Result<T::Result> {
-        if channel_id.is_none() || channel_id.unwrap() == self.primary_channel_id {
-            return t.work(&self.primary_channel).await;
-        }
-
-        let channel_id = channel_id.unwrap();
+        let channel_id = match channel_id {
+            Some(id) if id != self.primary_channel_id => id,
+            _ => return t.work(&self.primary_channel).await,
+        };
 
         let handlers = self.channel_handlers.read().await?;
         if let Some(handler) = handlers.get(&channel_id) {

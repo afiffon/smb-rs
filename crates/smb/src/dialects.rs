@@ -125,7 +125,7 @@ impl DialectImpl {
         match self.dialect {
             Dialect::Smb0311 => Smb311::SIGNING_KEY_LABEL,
             Dialect::Smb0302 | Dialect::Smb030 => Smb30X::SIGNING_KEY_LABEL,
-            _ => unimplemented!(),
+            _ => panic!("Signing key derivation is not supported for this dialect!"),
         }
     }
 
@@ -240,7 +240,7 @@ impl DialectMethods for Smb311 {
             let posix_contexts = response
                 .negotiate_context_list
                 .as_ref()
-                .unwrap()
+                .expect("checked to be Some at the top of process_negotiate_request")
                 .iter()
                 .filter(|ctx| ctx.context_type == NegotiateContextType::PosixExtensionsAvailable)
                 .count();

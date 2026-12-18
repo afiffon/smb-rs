@@ -317,9 +317,10 @@ impl Directory {
         let (sender, receiver) = tokio::sync::mpsc::channel(1024);
         let (watch_tx, mut watch_rx) = tokio::sync::mpsc::channel(1024);
 
+        let async_msg_ids: Arc<crate::msg_handler::AsyncMessageIds> = Default::default();
         let receive_options = ReceiveOptions::default()
             .with_timeout(Some(Duration::MAX))
-            .with_async_msg_ids(Some(Default::default()));
+            .with_async_msg_ids(Some(async_msg_ids.clone()));
 
         // Receive task is required to avoid race conditions.
         // if the receive task is aborted, we might miss a cancellation message.
@@ -369,7 +370,7 @@ impl Directory {
                         _ = cancel.cancelled(), if !cancel_called => {
                             // Cancellation step 1: send cancel request to server.
                             log::debug!("Watch cancelled by user");
-                            directory.send_cancel(receive_options.async_msg_ids.as_ref().unwrap()).await.ok();
+                            directory.send_cancel(&async_msg_ids).await.ok();
                             cancel_called = true;
                             // Now, wait for the server to confirm cancellation.
                         }
@@ -569,11 +570,13 @@ impl Directory {
         info: QueryQuotaInfo,
         output_buffer_length: Option<usize>,
     ) -> crate::Result<Vec<FileQuotaInformation>> {
-        if output_buffer_length.is_some_and(|x| x < FileQuotaInformation::MIN_SIZE) {
+        if let Some(provided) = output_buffer_length
+            && provided < FileQuotaInformation::MIN_SIZE
+        {
             return Err(Error::BufferTooSmall {
                 data_type: "FileQuotaInformation",
                 required: FileQuotaInformation::MIN_SIZE.into(),
-                provided: output_buffer_length.unwrap(),
+                provided,
             });
         }
 
@@ -993,7 +996,7 @@ mod iter_mtd {
                             recursive,
                             receive_options.clone(),
                         );
-                        receive_options.async_msg_ids.as_ref().unwrap().reset();
+                        async_msg_ids.reset();
 
                         use DirectoryWatchResult::*;
                         match watch_result {

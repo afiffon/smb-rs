@@ -159,11 +159,11 @@ impl ChannelMessageHandler {
         options: ReceiveOptions<'_>,
         skip_security_validation: bool,
     ) -> crate::Result<IncomingMessage> {
-        assert_eq!(
-            options.cmd,
-            Some(smb_msg::Command::SessionSetup),
-            "Session setup receive requires a SESSION_SETUP command filter"
-        );
+        if options.cmd != Some(smb_msg::Command::SessionSetup) {
+            return Err(Error::InvalidState(
+                "Session setup receive requires a SESSION_SETUP command filter".into(),
+            ));
+        }
         let incoming = self._recv_upstream(&options).await?;
 
         if !skip_security_validation {
@@ -174,10 +174,12 @@ impl ChannelMessageHandler {
             // the caller to explicitly state that it is okay to skip security validation.
             let session = self.session_state.read().await?;
             let session = session.session.read().await?;
-            assert!(
-                session.is_initial(),
-                "Incorrect internal state: security checks are never skipped, unless the session is still being set up!"
-            );
+            if !session.is_initial() {
+                return Err(Error::InvalidState(
+                    "Security checks are only skipped while the session is still being set up"
+                        .into(),
+                ));
+            }
         }
 
         incoming.check_status(&options)

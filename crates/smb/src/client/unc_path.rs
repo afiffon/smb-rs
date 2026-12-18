@@ -41,7 +41,7 @@ impl UncPath {
     /// Creates a new [UncPath] with the IPC$ share,
     /// and with no path set.
     pub fn ipc_share(server: &str) -> crate::Result<Self> {
-        Ok(Self::new(server)?.with_share(Self::SMB_IPC_SHARE).unwrap())
+        Self::new(server)?.with_share(Self::SMB_IPC_SHARE)
     }
 
     pub fn is_ipc_share(&self) -> bool {
@@ -92,15 +92,14 @@ impl UncPath {
     pub fn with_add_path(mut self, add_path: &str) -> Self {
         let add_path = Self::normalize_directory_separators(add_path);
 
-        if self.path.is_none() || self.path.as_ref().unwrap().is_empty() {
-            self.path = Some(add_path);
-            return self;
-        }
-
-        let path = self.path.as_ref().unwrap().trim_end_matches('\\');
-        let add_path = add_path.trim_start_matches('\\');
-
-        self.path = Some(format!("{}\\{}", path, add_path));
+        self.path = Some(match self.path.as_deref() {
+            Some(path) if !path.is_empty() => format!(
+                "{}\\{}",
+                path.trim_end_matches('\\'),
+                add_path.trim_start_matches('\\')
+            ),
+            _ => add_path,
+        });
         self
     }
 

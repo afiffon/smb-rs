@@ -345,8 +345,9 @@ impl MessageHandler for TreeMessageHandler {
     ) -> crate::Result<crate::msg_handler::IncomingMessage> {
         let msg = self.upstream.recvo(options).await?;
 
-        if !msg.message.header.flags.async_command()
-            && msg.message.header.tree_id.unwrap() != self.tree_id.load(Ordering::SeqCst)
+        // A sync header always carries a TreeId; an async one has an AsyncId instead.
+        if let Some(tree_id) = msg.message.header.tree_id
+            && tree_id != self.tree_id.load(Ordering::SeqCst)
         {
             return Err(Error::InvalidMessage(
                 "Received message for different tree, or tree disconnecting.".to_string(),

@@ -316,10 +316,7 @@ impl Client {
             .await?
             .insert(target.clone(), connect_share_info);
 
-        log::debug!(
-            "Successfully connected to share: {}",
-            target.share().unwrap()
-        );
+        log::debug!("Successfully connected to share: {target}");
 
         Ok(())
     }
@@ -487,15 +484,12 @@ impl Client {
         let address = TransportUtils::parse_socket_address(path.server())?;
         let channels = self
             ._with_connection(address.ip(), |c| {
-                let session_info = c.sessions.get(&session.session_id());
-                session_info.ok_or_else(|| {
+                let session_info = c.sessions.get(&session.session_id()).ok_or_else(|| {
                     Error::NotFound(format!(
                         "No session found for session ID: {}",
                         session.session_id()
                     ))
                 })?;
-
-                let session_info = session_info.unwrap();
 
                 let mut alt_channels = session_info
                     .session_alt_channels
@@ -896,11 +890,9 @@ impl MultiChannelUtils {
             .iter()
             .find(|iface| iface.sockaddr.socket_addr().ip() == current_server_address);
 
-        if current_primary_interface.is_none() {
+        let Some(current_primary_interface) = current_primary_interface else {
             return Ok(HashMap::new());
-        }
-
-        let current_primary_interface = current_primary_interface.unwrap();
+        };
 
         let index_to_address = network_interfaces
             .iter()

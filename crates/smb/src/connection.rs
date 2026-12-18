@@ -324,7 +324,7 @@ impl Connection {
                 .next(
                     &request_status
                         .raw
-                        .expect("Preauth hash must be calculated for supported dialect!"),
+                        .expect("the negotiate request is sent with return_raw_data, so its raw bytes are returned"),
                 )
                 .next(&response.raw)
         } else {
@@ -728,7 +728,10 @@ impl ConnectionMessageHandler {
 
     #[cfg(feature = "async")]
     async fn start_notify(self: &Arc<Self>) -> crate::Result<()> {
-        let worker = self.worker.get().unwrap();
+        let worker = self
+            .worker
+            .get()
+            .expect("start_notify is only called by _negotiate, after it set the worker");
         let worker = worker.clone();
         const CHANNEL_BUFFER_SIZE: usize = 10;
         let (tx, mut rx) = tokio::sync::mpsc::channel(CHANNEL_BUFFER_SIZE);
@@ -759,7 +762,10 @@ impl ConnectionMessageHandler {
     #[cfg(feature = "multi_threaded")]
     fn start_notify(self: &Arc<Self>) -> crate::Result<()> {
         let (tx, rx) = mpsc::channel();
-        let worker = self.worker.get().unwrap();
+        let worker = self
+            .worker
+            .get()
+            .expect("start_notify is only called by _negotiate, after it set the worker");
         worker.start_notify_channel(tx)?;
 
         const POLLING_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -822,7 +828,12 @@ impl MessageHandler for ConnectionMessageHandler {
 
     #[maybe_async]
     async fn recvo(&self, options: ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
-        let msg = self.worker.get().unwrap().receive(&options).await?;
+        let msg = self
+            .worker
+            .get()
+            .ok_or(Error::InvalidState("Worker is uninitialized".into()))?
+            .receive(&options)
+            .await?;
 
         // Command matching (if needed).
         if let Some(cmd) = options.cmd
@@ -853,17 +864,15 @@ impl MessageHandler for ConnectionMessageHandler {
         // Avoid holding the lock while notifying the session further.
         let session = {
             let sessions = self.sessions.lock().await?;
-            let session = sessions.get(&msg.message.header.session_id);
-
-            if session.is_none() {
+            let Some(session) = sessions.get(&msg.message.header.session_id) else {
                 log::warn!(
                     "Received notification for unknown session ID {}: {msg:?}",
                     msg.message.header.session_id
                 );
                 return Ok(());
-            }
+            };
 
-            session.unwrap().upgrade().ok_or_else(|| {
+            session.upgrade().ok_or_else(|| {
                 Error::InvalidState(format!(
                     "Session {} is no longer available",
                     msg.message.header.session_id

@@ -47,13 +47,13 @@ pub trait Worker: Sized + std::fmt::Debug {
         &self,
         options: &ReceiveOptions<'_>,
     ) -> crate::Result<IncomingMessage> {
-        if options.async_cancel.is_none() {
+        let Some(async_cancel) = options.async_cancel.as_ref() else {
             return self.receive_next(options).await;
-        }
+        };
         let recv_fut = self.receive_next(options);
         tokio::select! {
             biased;
-            _ = options.async_cancel.as_ref().unwrap().cancelled() => {
+            _ = async_cancel.cancelled() => {
                 Err(Error::Cancelled("receive_next"))
             }
             res = recv_fut => {
@@ -115,9 +115,10 @@ pub trait Worker: Sized + std::fmt::Debug {
             curr.message.header.status
         );
 
-        let async_id = match curr.message.header.async_id {
-            Some(async_id) => async_id,
-            None => panic!("Async ID is None, but async command is set. This should not happen."),
+        let Some(async_id) = curr.message.header.async_id else {
+            return Err(Error::InvalidMessage(
+                "Async command flag is set, but the header has no AsyncId".to_string(),
+            ));
         };
 
         if async_id == 0 {
