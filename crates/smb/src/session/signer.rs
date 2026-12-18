@@ -38,17 +38,30 @@ impl MessageSigner {
         header.signature = self._calculate_signature(header, all_data)?;
 
         // Update raw data to include the signature.
-        let header_buffer = all_data.get_mut(0).unwrap();
-        debug_assert!(
-            header_buffer.len() >= Header::STRUCT_SIZE,
-            "First buffer must contain the entire header."
-        );
+        let header_buffer = all_data
+            .first_mut()
+            .expect("_calculate_signature checked the header buffer");
         let mut header_writer = Cursor::new(&mut header_buffer[0..Header::STRUCT_SIZE]);
         header.write(&mut header_writer)?;
         Ok(())
     }
 
+    /// Checks that the first buffer of `data` holds the entire SMB2 header.
+    fn _check_header_buffer(data: &IoVec) -> crate::Result<()> {
+        let provided = data.first().map_or(0, |buf| buf.len());
+        if provided < Header::STRUCT_SIZE {
+            return Err(Error::BufferTooSmall {
+                data_type: "SMB2 header in the first buffer",
+                required: Some(Header::STRUCT_SIZE),
+                provided,
+            });
+        }
+        Ok(())
+    }
+
     fn _calculate_signature(&mut self, header: &mut Header, data: &IoVec) -> crate::Result<u128> {
+        Self::_check_header_buffer(data)?;
+
         // Write header with signature set to 0.
         let signature_backup = header.signature;
         header.signature = 0;
@@ -60,11 +73,12 @@ impl MessageSigner {
         self.signing_algo.start(header);
         self.signing_algo.update(&header_bytes.into_inner());
 
-        if data.first().unwrap().len() >= Header::STRUCT_SIZE {
-            // If the first buffer is larger than the header, we need to skip the header part.
-            self.signing_algo
-                .update(&data.first().unwrap()[Header::STRUCT_SIZE..]);
-        }
+        // Skip the header part of the first buffer: it was added above, with signature 0.
+        let first_buffer = data
+            .first()
+            .expect("_check_header_buffer checked it exists");
+        self.signing_algo
+            .update(&first_buffer[Header::STRUCT_SIZE..]);
 
         // It is assumed here, too, that the first buffer is the header.
         for buf in data.iter().skip(1) {
@@ -176,5 +190,59 @@ mod tests {
             algo.finalize(),
             Err(crypto::CryptoError::SigningNotStarted)
         ));
+    }
+
+    /// A caller-supplied IoVec without a whole header in its first buffer is an
+    /// error, not a panic.
+    #[test]
+    fn test_short_header_buffer() {
+        use smb_msg::SigningAlgorithmId;
+        use smb_transport::IoVecBuf;
+
+        let header_data = vec![
+            0xfeu8, 0x53, 0x4d, 0x42, 0x40, 0x0, 0x1, 0x0, 0x0, 0x0, 0x0, 0x0, 0x2, 0x0, 0x1, 0x0,
+            0x18, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x9, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+            0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x53, 0x20, 0xc, 0x21, 0x0, 0x0, 0x0, 0x0, 0x76,
+            0x23, 0x4b, 0x3c, 0x81, 0x2f, 0x51, 0xab, 0x8a, 0x5c, 0xf9, 0xfa, 0x43, 0xd4, 0xeb,
+            0x28,
+        ];
+        let header = Header::read_le(&mut Cursor::new(&header_data)).unwrap();
+        let mut signer = MessageSigner::new(
+            make_signing_algo(SigningAlgorithmId::AesGmac, &TEST_SIGNING_KEY).unwrap(),
+        );
+
+        for (name, first_buffer_len) in [("empty IoVec", None), ("10-byte buffer", Some(10))] {
+            let mut iovec = match first_buffer_len {
+                None => IoVec::default(),
+                Some(len) => IoVec::from(vec![IoVecBuf::from(header_data[..len].to_vec())]),
+            };
+            let provided = first_buffer_len.unwrap_or(0);
+            for result in [
+                signer.sign_message(&mut header.clone(), &mut iovec),
+                signer.verify_signature(&mut header.clone(), &iovec),
+            ] {
+                assert!(
+                    matches!(
+                        result,
+                        Err(Error::BufferTooSmall {
+                            required: Some(Header::STRUCT_SIZE),
+                            provided: p,
+                            ..
+                        }) if p == provided
+                    ),
+                    "{name}: {result:?}"
+                );
+            }
+        }
+
+        // The whole captured message still signs, and the signature lands in the header.
+        let mut iovec = IoVec::from(vec![
+            IoVecBuf::from(header_data.clone()),
+            IoVecBuf::from(vec![0x4, 0x0, 0x0, 0x0]),
+        ]);
+        let mut sign_header = header.clone();
+        signer.sign_message(&mut sign_header, &mut iovec).unwrap();
+        assert_eq!(sign_header.signature, 0x28ebd443faf95c8aab512f813c4b2376);
+        assert_eq!(&iovec.first().unwrap()[..], &header_data[..]);
     }
 }
