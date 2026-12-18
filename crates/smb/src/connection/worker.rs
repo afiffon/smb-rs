@@ -84,6 +84,7 @@ pub(crate) mod tests {
 
     /// Marks a plain SMB2 message from [`plain_response`] as signed (SMB2_FLAGS_SIGNED,
     /// MS-SMB2 2.2.1) with a garbage signature, which no key verifies.
+    #[cfg_attr(not(feature = "sign_cmac"), allow(dead_code))]
     pub(crate) fn badly_signed(mut smb: Vec<u8>) -> Vec<u8> {
         const FLAGS: usize = 16;
         const SIGNATURE: usize = 48;

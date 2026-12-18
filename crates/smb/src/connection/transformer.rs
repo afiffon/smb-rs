@@ -500,12 +500,10 @@ pub(crate) mod tests {
     //! Incoming checks of [`Transformer`], and fixtures for tests that need a ready session.
     use super::Transformer;
     use crate::{
-        Error, SecurityViolation,
         connection::{
             ConnectionConfig, SigningMode,
             connection_info::{ConnectionInfo, tests::conn_info_for_test},
             preauth_hash::PreauthHashState,
-            worker::tests::plain_response,
         },
         crypto::{KeyToDerive, kbkdf_hmacsha256, make_encrypting_algo},
         dialects::DialectImpl,
@@ -550,6 +548,7 @@ pub(crate) mod tests {
 
     /// A signed [`ready_session`] with its channel, so the transformer can verify the
     /// signatures of its messages.
+    #[cfg_attr(not(feature = "sign_cmac"), allow(dead_code))]
     pub(crate) fn signing_session(
         session_id: u64,
         info: &ConnectionInfo,
@@ -564,6 +563,7 @@ pub(crate) mod tests {
 
     /// Encrypts the SMB2 message `plain` as the server of a [`ready_session`] would, with a
     /// transform header for `session_id`. Returns the message without its transport header.
+    #[cfg_attr(not(feature = "encrypt_aes128ccm"), allow(dead_code))]
     pub(crate) fn server_encrypt(
         info: &ConnectionInfo,
         session_id: u64,
@@ -588,6 +588,7 @@ pub(crate) mod tests {
     }
 
     /// A transformer of a negotiated connection with these sessions.
+    #[cfg_attr(not(feature = "encrypt_aes128ccm"), allow(dead_code))]
     #[maybe_async::maybe_async]
     pub(crate) async fn transformer_with(
         info: &ConnectionInfo,
@@ -617,6 +618,7 @@ pub(crate) mod tests {
     #[cfg(feature = "encrypt_aes128ccm")]
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn encrypted_message_session_checks() {
+        use crate::{Error, SecurityViolation, connection::worker::tests::plain_response};
         const SESSION: u64 = 0x10;
         const OTHER: u64 = 0x20;
         let info = conn_info(SigningMode::Enabled);

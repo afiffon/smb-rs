@@ -442,20 +442,27 @@ mod tests {
         worker.negotaite_complete(&info).await;
         let upstream = handler_for_test(worker.clone());
         let signed = SessionFlags::new();
-        let encrypted = SessionFlags::new().with_encrypt_data(true);
         let echo = |session_id| plain_response(0x000d, 1, session_id, &[4, 0, 0, 0]);
 
         #[rustfmt::skip]
-        let cases = [
+        #[cfg_attr(not(feature = "encrypt_aes128ccm"), allow(unused_mut))]
+        let mut cases = vec![
             // name, session ID, session flags, message, is a notification, expected
             ("notification, signing required", 0x10, signed,
                 session_closed_notification(0x10), true, Outcome::Accepted),
             ("response, signing required", 0x11, signed,
                 echo(0x11), false, Outcome::Unsigned(Command::Echo)),
-            ("plaintext notification, session encrypts", 0x12, encrypted,
-                session_closed_notification(0x12), true,
-                Outcome::Unencrypted(Command::ServerToClientNotification)),
         ];
+        // A session can encrypt only with a cipher (SMB 3.0.2 uses AES-128-CCM).
+        #[cfg(feature = "encrypt_aes128ccm")]
+        cases.push((
+            "plaintext notification, session encrypts",
+            0x12,
+            SessionFlags::new().with_encrypt_data(true),
+            session_closed_notification(0x12),
+            true,
+            Outcome::Unencrypted(Command::ServerToClientNotification),
+        ));
         for (name, session_id, flags, message, is_notification, expected) in cases {
             let session = ready_session(session_id, flags, &info);
             worker.session_started(&session).await.unwrap();
