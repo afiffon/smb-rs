@@ -13,8 +13,8 @@ use crate::{
     Error,
     connection::connection_info::ConnectionInfo,
     msg_handler::{
-        AsyncMessageIds, HandlerReference, IncomingMessage, MessageHandler, OutgoingMessage,
-        ReceiveOptions, SendMessageResult,
+        HandlerReference, IncomingMessage, MessageHandler, OutgoingMessage, ReceiveOptions,
+        SendMessageResult,
     },
     tree::TreeMessageHandler,
 };
@@ -997,13 +997,16 @@ impl ResourceHandle {
 
     #[maybe_async]
     #[inline]
-    pub async fn send_cancel(&self, msg_ids: &AsyncMessageIds) -> crate::Result<SendMessageResult> {
+    /// Sends an SMB2 CANCEL for the pending async request `msg_id` / `async_id`
+    /// (MS-SMB2 3.2.4.24).
+    pub async fn send_cancel(
+        &self,
+        msg_id: u64,
+        async_id: u64,
+    ) -> crate::Result<SendMessageResult> {
         let mut outgoing_message = OutgoingMessage::new(CancelRequest {}.into());
-        outgoing_message.message.header.message_id = msg_ids.msg_id.load(Ordering::SeqCst);
-        outgoing_message
-            .message
-            .header
-            .to_async(msg_ids.async_id.load(Ordering::SeqCst));
+        outgoing_message.message.header.message_id = msg_id;
+        outgoing_message.message.header.to_async(async_id);
 
         self.handler.sendo(outgoing_message).await
     }

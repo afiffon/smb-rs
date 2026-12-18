@@ -152,6 +152,13 @@ impl AsyncMessageIds {
         self.async_id
             .store(async_id, std::sync::atomic::Ordering::SeqCst);
     }
+    /// Returns the current `(msg_id, async_id)` pair.
+    pub fn get(&self) -> (u64, u64) {
+        (
+            self.msg_id.load(std::sync::atomic::Ordering::SeqCst),
+            self.async_id.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
 }
 
 impl Default for AsyncMessageIds {
