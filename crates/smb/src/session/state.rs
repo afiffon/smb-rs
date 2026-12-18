@@ -74,7 +74,7 @@ impl SessionAlgosFactory {
         let signer = if info.negotiation.dialect_rev.is_smb3() {
             Self::smb3xx_make_signer(
                 &deriver,
-                info.negotiation.signing_algo,
+                info.signing_algorithm(),
                 &info.dialect,
                 preauth_hash,
             )?
@@ -126,7 +126,7 @@ impl SessionAlgosFactory {
 
     fn smb3xx_make_signer(
         deriver: &KeyDeriver,
-        signing_algo: Option<SigningAlgorithmId>,
+        signing_algo: SigningAlgorithmId,
         dialect: &Arc<DialectImpl>,
         preauth_hash: &Option<PreauthHashValue>,
     ) -> Result<MessageSigner, CryptoError> {
@@ -134,10 +134,6 @@ impl SessionAlgosFactory {
             dialect.get_signing_derive_label(),
             Self::preauth_hash_or(preauth_hash, Self::NO_PREAUTH_HASH_DERIVE_SIGN_CTX),
         )?;
-        let signing_algo = match signing_algo {
-            Some(a) => a,
-            None => dialect.default_signing_algo(),
-        };
         Ok(MessageSigner::new(make_signing_algo(
             signing_algo,
             &signing_key,

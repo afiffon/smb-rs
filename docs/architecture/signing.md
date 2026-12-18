@@ -49,7 +49,8 @@ guest or null (no keys, so never signed), then the mode. Policy errors are
 policy refuses what the server offers, and the connection stays usable.
 
 `Disabled` with a server that requires signing also fails earlier, in
-`SessionSetup::new` (`session/setup.rs`), before any credentials are sent.
+`SessionSetup::_check_signing` (`session/setup.rs`), before any credentials
+are sent.
 
 While a session is setting up, `SessionInfoState::SettingUp { sign_requests }`
 is `mode == Required`. Only a client that rejects guest sessions knows the
@@ -134,6 +135,43 @@ The client sets `SIGNING_REQUIRED` in NEGOTIATE (MS-SMB2 3.2.4.2.2.2,
 - A server that sees required signing may refuse a guest session: 3.2.5.3.1
   rejects guest when `RequireMessageSigning` is TRUE unless insecure guest
   access is allowed. A mode that accepts guests must not ask for that.
+
+Both requests take their bits from one helper,
+`SigningMode::security_mode_bits(can_sign)` (`connection/config.rs`):
+`SIGNING_ENABLED` whenever the build can sign, in every mode (the spec sets it
+whenever `RequireMessageSigning` is FALSE, and `Disabled` still signs what the
+spec always requires), and `SIGNING_REQUIRED` only for `Required`. NEGOTIATE
+asks whether any signing algorithm is compiled in, before a dialect is chosen;
+SESSION_SETUP asks `ConnectionInfo::can_sign()`, for the negotiated dialect.
+
+### What the build can sign
+
+Each dialect signs with one algorithm (MS-SMB2 3.1.4.1):
+`ConnectionInfo::signing_algorithm()` is HMAC-SHA256 on 2.0.2 and 2.1
+(`sign_hmac`), AES-CMAC on 3.0 and 3.0.2 (`sign_cmac`), and the negotiated
+one on 3.1.1, from the algorithms compiled in (`sign_hmac`, `sign_cmac`,
+`sign_gmac`; AES-CMAC if the server sends no signing context). The `sign`
+feature enables all three. Two checks keep a build from failing late:
+
+- **`ConnectionConfig::validate()`**, when the connection is built: a mode
+  that signs every authenticated session (`RequiredUnlessGuest`, `Required`)
+  needs at least one signing algorithm, so the default config is rejected
+  in a build without `sign_*` features.
+- **`SessionSetup::_check_signing`** (`session/setup.rs`), before the first
+  SESSION_SETUP request: the connection's algorithm must be compiled in.
+  Every session that gets keys needs it, in every mode: setup installs it as
+  the channel's signer and checks the server's signed final response with it
+  (3.2.5.3.1). Without this check, setup would fail after sending
+  credentials.
+
+Both refusals are `SigningPolicyError::SigningUnavailable`, with the missing
+algorithm, or `None` when the build has none.
+
+| Build | `Disabled`, `Enabled` | `RequiredUnlessGuest`, `Required` |
+| --- | --- | --- |
+| `sign` (all algorithms) | works on every dialect | works on every dialect |
+| Some `sign_*` features | session setup fails before credentials on dialects whose algorithm is missing | the same |
+| No `sign_*` feature | session setup fails before credentials | `validate()` fails when the connection is built |
 
 ## 6. Security violations and disconnect
 

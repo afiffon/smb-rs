@@ -70,11 +70,25 @@ impl SecurityViolation {
 }
 
 /// The client refused a session or operation because of its
-/// [`SigningMode`][crate::connection::SigningMode]: the server did nothing wrong, but what
-/// it offers doesn't meet the configured policy. The connection stays usable.
+/// [`SigningMode`][crate::connection::SigningMode], or because this build can't sign: the
+/// server did nothing wrong, but what it offers doesn't meet the configured policy. The
+/// connection stays usable.
 #[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SigningPolicyError {
+    /// Signing is needed, but the signing algorithm isn't compiled in: enable the matching
+    /// `sign_*` feature. `algorithm` is the one the connection signs with, or `None` when
+    /// the configuration needs signing and the build has no signing algorithm at all.
+    #[error(
+        "signing is needed, but {} is not compiled in",
+        match algorithm {
+            Some(algorithm) => format!("the {algorithm:?} signing algorithm"),
+            None => "any signing algorithm".to_string(),
+        }
+    )]
+    SigningUnavailable {
+        algorithm: Option<smb_msg::SigningAlgorithmId>,
+    },
     /// The server requires signing, but [`SigningMode::Disabled`][crate::connection::SigningMode::Disabled]
     /// is configured.
     #[error("the server requires signing, but signing is disabled")]

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::{connection::preauth_hash::PreauthHashState, dialects::DialectImpl};
+use crate::{connection::preauth_hash::PreauthHashState, crypto, dialects::DialectImpl};
 use binrw::prelude::*;
 use smb_dtyp::Guid;
 use smb_msg::*;
@@ -72,6 +72,22 @@ pub struct ConnectionInfo {
     pub preauth_hash: PreauthHashState,
     /// The client GUID used for the connection.
     pub client_guid: Guid,
+}
+
+impl ConnectionInfo {
+    /// The algorithm this connection signs with: the one negotiated on SMB 3.1.1, otherwise
+    /// the dialect's (HMAC-SHA256 on 2.x, AES-CMAC on 3.x; MS-SMB2 3.1.4.1).
+    pub(crate) fn signing_algorithm(&self) -> SigningAlgorithmId {
+        self.negotiation
+            .signing_algo
+            .unwrap_or_else(|| self.dialect.default_signing_algo())
+    }
+
+    /// Whether this build can sign on this connection: its [`Self::signing_algorithm`] is
+    /// compiled in.
+    pub(crate) fn can_sign(&self) -> bool {
+        crypto::SIGNING_ALGOS.contains(&self.signing_algorithm())
+    }
 }
 
 #[cfg(test)]

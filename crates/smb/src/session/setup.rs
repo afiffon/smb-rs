@@ -47,12 +47,7 @@ where
         new_channel_id: u32,
         primary_session: Option<&Arc<RwLock<SessionAndChannel>>>,
     ) -> crate::Result<Self> {
-        // Fail before sending any credentials to a server that this client won't sign for.
-        if conn_info.negotiation.server_requires_signing
-            && conn_info.config.signing_mode == SigningMode::Disabled
-        {
-            return Err(SigningPolicyError::ServerRequiresSigning.into());
-        }
+        Self::_check_signing(conn_info)?;
         let authenticator = Authenticator::build(identity, conn_info)?;
 
         let mut setup = Self {
@@ -93,6 +88,27 @@ where
         }
 
         Ok(setup)
+    }
+
+    /// Fails before any credentials are sent to a server that this client won't, or
+    /// can't, sign for.
+    ///
+    /// Every session that gets keys needs the connection's signer: setup installs it as
+    /// the channel's signer (MS-SMB2 3.2.5.3.1), and checks the server's signed final
+    /// response with it. Without it, setup would fail only after sending credentials.
+    fn _check_signing(conn_info: &ConnectionInfo) -> crate::Result<()> {
+        if conn_info.negotiation.server_requires_signing
+            && conn_info.config.signing_mode == SigningMode::Disabled
+        {
+            return Err(SigningPolicyError::ServerRequiresSigning.into());
+        }
+        if !conn_info.can_sign() {
+            return Err(SigningPolicyError::SigningUnavailable {
+                algorithm: Some(conn_info.signing_algorithm()),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     /// Common session setup logic.
@@ -398,10 +414,13 @@ pub(crate) trait SessionSetupProperties {
 
     fn _make_default_request(buffer: Vec<u8>, conn_info: &ConnectionInfo) -> OutgoingMessage {
         let dfs = conn_info.negotiation.caps.dfs();
-        // MS-SMB2 3.2.4.2.3: SIGNING_REQUIRED reflects Client.RequireMessageSigning.
+        let (signing_enabled, signing_required) = conn_info
+            .config
+            .signing_mode
+            .security_mode_bits(conn_info.can_sign());
         let security_mode = SessionSecurityMode::new()
-            .with_signing_enabled(true)
-            .with_signing_required(conn_info.config.signing_mode == SigningMode::Required);
+            .with_signing_enabled(signing_enabled)
+            .with_signing_required(signing_required);
         OutgoingMessage::new(
             SessionSetupRequest::new(
                 buffer,
@@ -585,13 +604,64 @@ impl SessionSetupProperties for SmbSessionNew {
 
 #[cfg(test)]
 mod tests {
-    use super::{SessionSetupProperties, SmbSessionBind, SmbSessionNew};
-    use crate::connection::{
-        ConnectionConfig, SigningMode, connection_info::tests::conn_info_for_test,
+    use super::{SessionSetup, SessionSetupProperties, SmbSessionBind, SmbSessionNew};
+    use crate::{
+        Error, SigningPolicyError,
+        connection::{ConnectionConfig, SigningMode, connection_info::tests::conn_info_for_test},
+        crypto::SIGNING_ALGOS,
     };
+    use smb_msg::{Dialect, SigningAlgorithmId};
 
-    /// SESSION_SETUP requests advertise SIGNING_REQUIRED only for [`SigningMode::Required`]
-    /// (MS-SMB2 3.2.4.2.3), and a binding request is always signed (3.2.5.3.1).
+    /// Session setup fails before sending credentials if the server requires signing and
+    /// the mode is `Disabled`, or if the build lacks the algorithm the connection signs with:
+    /// HMAC-SHA256 on SMB 2.x, AES-CMAC on 3.0.x, the negotiated one on 3.1.1.
+    #[test]
+    fn setup_checks_signing_before_credentials() {
+        use SigningMode::*;
+        #[rustfmt::skip]
+        let cases = [
+            // mode, dialect, negotiated algorithm, server requires signing
+            (Disabled, Dialect::Smb0311, None, true),
+            (Disabled, Dialect::Smb021, None, false),
+            (Enabled, Dialect::Smb021, None, true),
+            (Required, Dialect::Smb0302, None, false),
+            (Required, Dialect::Smb0311, Some(SigningAlgorithmId::AesGmac), false),
+            (Required, Dialect::Smb0311, Some(SigningAlgorithmId::HmacSha256), false),
+        ];
+        for (mode, dialect, negotiated, server_requires_signing) in cases {
+            let mut info = conn_info_for_test(ConnectionConfig {
+                signing_mode: mode,
+                ..Default::default()
+            });
+            info.negotiation.dialect_rev = dialect;
+            info.dialect = crate::dialects::DialectImpl::new(dialect);
+            info.negotiation.signing_algo = negotiated;
+            info.negotiation.server_requires_signing = server_requires_signing;
+            let algorithm = negotiated.unwrap_or(info.dialect.default_signing_algo());
+
+            let actual = SessionSetup::<SmbSessionNew>::_check_signing(&info);
+            let expected = if mode == Disabled && server_requires_signing {
+                Some(SigningPolicyError::ServerRequiresSigning)
+            } else if !SIGNING_ALGOS.contains(&algorithm) {
+                Some(SigningPolicyError::SigningUnavailable {
+                    algorithm: Some(algorithm),
+                })
+            } else {
+                None
+            };
+            match (actual, expected) {
+                (Ok(()), None) => {}
+                (Err(Error::SigningPolicy(actual)), Some(expected)) => {
+                    assert_eq!(actual, expected, "{mode:?}, {dialect:?}")
+                }
+                (actual, expected) => panic!("{mode:?}, {dialect:?}: {actual:?}, {expected:?}"),
+            }
+        }
+    }
+
+    /// SESSION_SETUP requests set SIGNING_ENABLED when the build can sign, and
+    /// SIGNING_REQUIRED only for [`SigningMode::Required`] (MS-SMB2 3.2.4.2.3), as NEGOTIATE
+    /// does. A binding request is always signed (3.2.5.3.1).
     #[test]
     fn setup_request_signing_by_mode() {
         use SigningMode::*;
@@ -600,15 +670,16 @@ mod tests {
                 signing_mode: mode,
                 ..Default::default()
             });
+            let can_sign = info.can_sign();
             let new = SmbSessionNew::_make_default_request(vec![1], &info);
             let bind = SmbSessionBind::_make_binding_request(vec![1], &info);
             for (request, signed) in [(&new, false), (&bind, true)] {
                 let content = request.message.content.as_sessionsetup().unwrap();
-                assert_eq!(
+                let actual = (
+                    content.security_mode.signing_enabled(),
                     content.security_mode.signing_required(),
-                    mode == Required,
-                    "{mode:?}"
                 );
+                assert_eq!(actual, (can_sign, can_sign && mode == Required), "{mode:?}");
                 assert_eq!(request.message.header.flags.signed(), signed, "{mode:?}");
             }
             assert!(

@@ -5,6 +5,8 @@ use std::time::Duration;
 use smb_msg::Dialect;
 use smb_transport::config::*;
 
+use crate::SigningPolicyError;
+
 /// Specifies the encryption mode for the connection.
 /// Use this as part of the [ConnectionConfig] to specify the encryption mode for the connection.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,6 +42,25 @@ pub enum SigningMode {
     /// The client also tells the server that it requires signing (`SIGNING_REQUIRED`).
     #[default]
     Required,
+}
+
+impl SigningMode {
+    /// The `SecurityMode` bits the client sends in NEGOTIATE (MS-SMB2 3.2.4.2.2.2) and
+    /// SESSION_SETUP (3.2.4.2.3) requests: `(SIGNING_ENABLED, SIGNING_REQUIRED)`.
+    ///
+    /// `SIGNING_REQUIRED` is `RequireMessageSigning`, which only [`SigningMode::Required`]
+    /// sets. Otherwise the spec sets `SIGNING_ENABLED`, in every mode: even
+    /// [`SigningMode::Disabled`] signs what MS-SMB2 always requires to be signed. `can_sign`
+    /// is whether this build has a signer; without one, the client claims neither bit.
+    pub(crate) fn security_mode_bits(self, can_sign: bool) -> (bool, bool) {
+        (can_sign, can_sign && self == SigningMode::Required)
+    }
+
+    /// Whether this mode signs every authenticated session, whatever the server requires,
+    /// so the build must have a signer.
+    fn always_signs(self) -> bool {
+        self >= SigningMode::RequiredUnlessGuest
+    }
 }
 
 /// Controls POSIX extension negotiation. Individual opens still opt in through their arguments.
@@ -315,6 +336,16 @@ impl ConnectionConfig {
                 "Default transaction size cannot be zero".to_string(),
             ));
         }
+        self._validate_signing(!crate::crypto::SIGNING_ALGOS.is_empty())
+    }
+
+    /// Validates the signing mode against what the build can sign (`can_sign`: whether any
+    /// signing algorithm is compiled in). Whether the negotiated dialect's algorithm is
+    /// compiled in is checked before session setup, once the dialect is known.
+    fn _validate_signing(&self, can_sign: bool) -> crate::Result<()> {
+        if self.signing_mode.always_signs() && !can_sign {
+            return Err(SigningPolicyError::SigningUnavailable { algorithm: None }.into());
+        }
         Ok(())
     }
 
@@ -425,10 +456,41 @@ impl ConnectionConfig {
     }
 }
 
-#[cfg(all(test, feature = "posix"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A mode that signs every authenticated session needs a signing algorithm in the
+    /// build; the others are checked against the negotiated dialect at session setup.
+    #[test]
+    fn validate_rejects_signing_modes_the_build_cannot_sign() {
+        use SigningMode::*;
+        for (mode, needs_signing) in [
+            (Disabled, false),
+            (Enabled, false),
+            (RequiredUnlessGuest, true),
+            (Required, true),
+        ] {
+            let config = ConnectionConfig::default().with_signing_mode(mode);
+            assert!(config._validate_signing(true).is_ok(), "{mode:?}");
+            let actual = config._validate_signing(false);
+            if needs_signing {
+                assert!(
+                    matches!(
+                        actual,
+                        Err(crate::Error::SigningPolicy(
+                            SigningPolicyError::SigningUnavailable { algorithm: None }
+                        ))
+                    ),
+                    "{mode:?}: {actual:?}"
+                );
+            } else {
+                assert!(actual.is_ok(), "{mode:?}: {actual:?}");
+            }
+        }
+    }
+
+    #[cfg(feature = "posix")]
     #[test]
     fn required_posix_checks_dialect() {
         let mut config = ConnectionConfig {

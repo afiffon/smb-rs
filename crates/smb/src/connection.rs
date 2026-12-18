@@ -368,7 +368,10 @@ impl Connection {
             .client_name
             .clone()
             .unwrap_or_else(|| "smb-client".to_string());
-        let has_signing = !signing_algorithms.is_empty();
+        let (signing_enabled, signing_required) = self
+            .config
+            .signing_mode
+            .security_mode_bits(!signing_algorithms.is_empty());
         let has_encryption = !encrypting_algorithms.is_empty();
 
         // Context list supported on SMB3.1.1+
@@ -458,12 +461,9 @@ impl Connection {
             capabilities
         };
 
-        // MS-SMB2 3.2.4.2.2.2: SIGNING_REQUIRED reflects Client.RequireMessageSigning.
         let security_mode = NegotiateSecurityMode::new()
-            .with_signing_enabled(has_signing)
-            .with_signing_required(
-                has_signing && self.config.signing_mode == SigningMode::Required,
-            );
+            .with_signing_enabled(signing_enabled)
+            .with_signing_required(signing_required);
 
         NegotiateRequest {
             security_mode,
@@ -933,20 +933,23 @@ pub(crate) mod tests {
             (Enabled, signing.clone(), (true, false)),
             (RequiredUnlessGuest, signing.clone(), (true, false)),
             (Required, signing.clone(), (true, true)),
+            (Disabled, vec![], (false, false)),
             (Required, vec![], (false, false)),
         ];
         for (mode, signing_algorithms, expected) in cases {
-            let config = ConnectionConfig {
-                signing_mode: mode,
-                ..Default::default()
+            // Built without `validate()`, which rejects `Required` in builds that can't sign.
+            let connection = Connection {
+                handler: HandlerReference::new(ConnectionMessageHandler::new(
+                    Guid::default(),
+                    None,
+                )),
+                config: ConnectionConfig {
+                    signing_mode: mode,
+                    ..Default::default()
+                },
+                server_name: "server".to_string(),
+                server_address: "127.0.0.1:445".parse().unwrap(),
             };
-            let connection = Connection::build(
-                "server",
-                "127.0.0.1:445".parse().unwrap(),
-                Guid::default(),
-                config,
-            )
-            .unwrap();
             let request = connection._make_smb2_neg_request(
                 vec![Dialect::Smb0302, Dialect::Smb0311],
                 signing_algorithms.clone(),
