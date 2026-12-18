@@ -140,28 +140,6 @@ impl RequestContent {
     }
 }
 
-impl ResponseContent {
-    /// Get the command associated with this content.
-    ///
-    /// Returns `None` for [`ResponseContent::Error`]: an error response
-    /// can answer any command (MS-SMB2 2.2.2).
-    pub fn associated_cmd(&self) -> Option<Command> {
-        use ResponseContent::*;
-        Some(match self {
-            $(
-                $cmd(_) => Command::$cmd,
-            )*
-
-            | OplockBreakNotify(_)
-            | OplockBreak(_)
-            | LeaseBreakNotify(_)
-            | LeaseBreak(_) => Command::OplockBreak,
-            ServerToClientNotification(_) => Command::ServerToClientNotification,
-            Error(_) => return None,
-        })
-    }
-}
-
 // Into<RequestContent> and Into<ResponseContent> implementations
 // for all the common requests/responses pairs.
 // the other type are a bit problematic, so they are currently
@@ -331,42 +309,5 @@ impl PlainRequest {
     pub fn new(content: RequestContent) -> PlainRequest {
         let cmd = content.associated_cmd();
         Self::new_with_command(content, cmd)
-    }
-}
-
-impl PlainResponse {
-    /// Creates a response whose header command is the one associated with `content`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SmbMsgError::UnexpectedContent`] for [`ResponseContent::Error`],
-    /// which has no associated command: use [`PlainResponse::new_with_command`]
-    /// with the command the error answers.
-    pub fn new(content: ResponseContent) -> crate::Result<PlainResponse> {
-        let cmd = content
-            .associated_cmd()
-            .ok_or(SmbMsgError::UnexpectedContent {
-                actual: content.content_name(),
-                expected: "a response content with an associated command",
-            })?;
-        Ok(Self::new_with_command(content, cmd))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn error_response_has_no_associated_cmd() {
-        let content = ResponseContent::Error(ErrorResponse { error_data: vec![] });
-        assert_eq!(content.associated_cmd(), None);
-        assert!(matches!(
-            PlainResponse::new(content),
-            Err(SmbMsgError::UnexpectedContent {
-                actual: "Error",
-                ..
-            })
-        ));
     }
 }
