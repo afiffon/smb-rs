@@ -42,9 +42,17 @@ where
     }
 }
 
-/// The most bytes a parser preallocates for a length read from the wire
-/// (one page). Past that, buffers grow only as the data arrives.
-pub const PREALLOC_LIMIT: usize = 4096;
+/// The most bytes a reader preallocates for a length read from the wire:
+/// 1 MiB. Past that, buffers grow only as the data arrives.
+///
+/// This is the one limit for the whole workspace: smb-msg re-exports it, and
+/// smb-transport's frame receive uses it too. It lives here because smb-dtyp
+/// is the lowest crate all of them depend on.
+///
+/// A stopgap: one fixed limit for every length field, whatever the field.
+/// Per-field or per-message bounds are tracked in
+/// [#253](https://github.com/afiffon/smb-rs/issues/253).
+pub const PREALLOC_LIMIT: usize = 1 << 20;
 
 /// Reads exactly `n` bytes into a [`Vec<u8>`].
 ///

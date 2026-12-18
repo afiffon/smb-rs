@@ -11,6 +11,7 @@ use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::time::Duration;
 
+use smb_dtyp::binrw_util::helpers::PREALLOC_LIMIT;
 use smb_transport::{SmbTransport, SmbTransportRead, TcpTransport, TransportError};
 
 struct RecordLargest;
@@ -60,7 +61,7 @@ fn serve(bytes: Vec<u8>) -> SocketAddr {
 }
 
 /// A header claiming 16 MiB - 1 followed by 3 bytes and EOF: the receive fails with
-/// `NotConnected`, having allocated one page at most. Runs on the test thread (in async,
+/// `NotConnected`, having allocated `PREALLOC_LIMIT` at most. Runs on the test thread (in async,
 /// on a current-thread runtime), so the thread-local record covers the whole receive.
 #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
 async fn a_bogus_frame_length_is_not_allocated_up_front() {
@@ -76,9 +77,10 @@ async fn a_bogus_frame_length_is_not_allocated_up_front() {
         matches!(result, Err(TransportError::NotConnected)),
         "{result:?}"
     );
-    // One page for the buffer, plus room for the small allocations around it (the error).
+    // `PREALLOC_LIMIT` for the buffer, plus room for the small allocations around it (the
+    // error).
     assert!(
-        largest <= 4096 + 1024,
+        largest <= PREALLOC_LIMIT + 1024,
         "largest allocation: {largest} bytes"
     );
 }
@@ -86,7 +88,8 @@ async fn a_bogus_frame_length_is_not_allocated_up_front() {
 /// A frame bigger than the first allocation arrives whole as the buffer grows.
 #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
 async fn a_large_frame_arrives_whole() {
-    let body = (0..100_000u32).map(|i| i as u8).collect::<Vec<_>>();
+    let size = 3 * PREALLOC_LIMIT + 5;
+    let body = (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>();
     let mut framed = vec![0x00];
     framed.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
     framed.extend_from_slice(&body);

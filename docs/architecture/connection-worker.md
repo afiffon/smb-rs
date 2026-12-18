@@ -425,9 +425,9 @@ The traits:
   (16 MiB - 1, the 24-bit field) is `TransportError::MessageTooLarge`.
 - `SmbTransportRead`: the required method is `receive_exact(&mut [u8])`.
   The provided `receive()` reads the 4-byte header with `receive_exact`,
-  then `receive_exact`s the body into a buffer that starts at 4 KiB
-  (`PREALLOC_LIMIT`) and at most doubles per read, so a bogus length doesn't
-  allocate 16 MiB up front. The sync-only required method is
+  then `receive_exact`s the body into a buffer that starts at 1 MiB
+  (`PREALLOC_LIMIT`, from smb-dtyp) and at most doubles per read, so a bogus
+  length doesn't allocate 16 MiB up front. The sync-only required method is
   `set_read_timeout(Option<Duration>)`, after the shared methods: `None` is no
   timeout and `Some(Duration::ZERO)` an error, as for `std::net::TcpStream`.
 - `SmbTransportReadExt` provides `receive` on `dyn SmbTransportRead` and
