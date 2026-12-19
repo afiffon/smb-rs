@@ -95,6 +95,11 @@ The `smb` crate builds in exactly one of three modes: `async`,
   errors, not a default fallback (#197, #205).
 - **Say what was wrong.** Include the bad value in the error (a version,
   an offset) and state what was expected (#197).
+- **Return errors where they happen.** Build the error at its
+  `return Err(...)`. Don't write a small function or closure whose only job
+  is to construct an error. If the same error repeats, give it a typed
+  variant, so each site is a one-line struct literal (for example
+  `Error::InvalidReadCount { read, requested }`) (#251).
 - **Adding a variant to a public error enum is a breaking change.** Note it
   in the PR description. `TransportError` is `#[non_exhaustive]`, so adding
   a variant to it no longer breaks callers; renaming or removing one still
@@ -133,7 +138,14 @@ The `smb` crate builds in exactly one of three modes: `async`,
 - **Factor out repeated code and repeated checks.** Use a small helper for
   duplicated flows and a named method for a repeated condition, such as an
   `is_posix()` check, and use it everywhere the condition appears (#197,
-  #199).
+  #199). The helper is a method of the type it serves (see *No floating
+  functions*), and it does not exist only to build an error (see *Return
+  errors where they happen*).
+- **No floating functions.** A helper that serves one type is a private
+  method or associated function of that type. If it has a single caller,
+  inline it instead. Module-level free functions are only for what must be
+  free, such as a binrw `parse_with`/`write_with` function or a
+  `sync_helpers` utility (#251).
 - **Name a function for when it is used.** If a function only applies in one
   flow, say so in its name and assert that precondition (#199).
 - **Prefer one entry point with a richer argument** over several
