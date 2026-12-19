@@ -90,6 +90,7 @@ impl Authenticator {
     }
 
     fn get_context_requirements() -> ClientRequestFlags {
+        // Note: ClientRequestFlags::USE_SESSION_KEY breaks on Kerberos-only samba servers
         ClientRequestFlags::DELEGATE
             | ClientRequestFlags::MUTUAL_AUTH
             | ClientRequestFlags::INTEGRITY
