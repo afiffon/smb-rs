@@ -33,7 +33,7 @@ where
 
     /// The backend implementation of the worker -
     /// multi-threaded or async, depending on the crate configuration.
-    backend_impl: Mutex<Option<Arc<BackendImplT>>>,
+    pub(super) backend_impl: Mutex<Option<Arc<BackendImplT>>>,
 
     transformer: Transformer,
 

@@ -104,6 +104,17 @@ impl AsyncBackend {
         }
     }
 
+    /// Ends both loops and closes the connection, without waiting for the loops. A plain
+    /// method, so it also runs where there is no runtime to await on.
+    fn cancel(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.token.cancel();
+        // The cancelled loops close the connection too, but only once they run again.
+        if let Err(e) = self.connection.shutdown() {
+            log::debug!("Failed to shut down the connection: {e}");
+        }
+    }
+
     /// Handles the next message in the receive loop:
     /// receives a message, transforms it, and sends it to the correct awaiting task.
     ///
@@ -146,6 +157,28 @@ impl AsyncBackend {
                 }
             } => result,
             _ = self.token.cancelled() => Err(Error::ConnectionStopped),
+        }
+    }
+}
+
+impl ParallelWorker<AsyncBackend> {
+    /// Stops the worker where there is no Tokio runtime to run [`Worker::stop`] on, such as
+    /// a `Drop` on a plain thread: ends the loops and closes the connection, without waiting
+    /// for the loops to finish. They finish when their runtime next runs them, or are dropped
+    /// with it. The receive loop fails any waiters as it ends.
+    ///
+    /// [`Worker::stop`]: crate::connection::worker::Worker::stop
+    pub(crate) fn stop_without_runtime(&self) {
+        let backend = match self.backend_impl.try_lock() {
+            Ok(mut backend) => backend.take(),
+            Err(e) => {
+                log::debug!("Worker is being stopped elsewhere, not stopping it: {e}");
+                return;
+            }
+        };
+        match backend {
+            Some(backend) => backend.cancel(),
+            None => log::debug!("Worker is already stopped."),
         }
     }
 }
@@ -193,12 +226,7 @@ impl MultiWorkerBackend for AsyncBackend {
 
     async fn stop(&self) -> crate::Result<()> {
         log::debug!("Stopping worker.");
-        self.stopped.store(true, Ordering::SeqCst);
-        self.token.cancel();
-        // The cancelled loops close the connection too, but only once they run again.
-        if let Err(e) = self.connection.shutdown() {
-            log::debug!("Failed to shut down the connection: {e}");
-        }
+        self.cancel();
         let loop_handles = self
             .loop_handles
             .lock()

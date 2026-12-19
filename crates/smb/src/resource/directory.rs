@@ -55,7 +55,6 @@ impl Directory {
             return Err(Error::MissingPermissions("file_list_directory".to_string()));
         }
 
-        debug_assert!(buffer_size <= self.conn_info.negotiation.max_transact_size);
         if buffer_size > self.conn_info.negotiation.max_transact_size {
             return Err(Error::InvalidArgument(format!(
                 "Buffer size {} exceeds maximum transact size {}",
@@ -159,16 +158,7 @@ impl Directory {
     where
         T: QueryDirectoryInfoValue + for<'b> binrw::prelude::BinWrite<Args<'b> = ()> + Send,
     {
-        let max_allowed_buffer_size = this.conn_info.negotiation.max_transact_size;
-        if buffer_size > max_allowed_buffer_size {
-            log::warn!(
-                "Buffer size {} is larger than max transact size {}. Using minimum.",
-                buffer_size,
-                max_allowed_buffer_size
-            );
-        }
-        let buffer_size = buffer_size.min(max_allowed_buffer_size);
-
+        let buffer_size = this.conn_info.negotiation.clamp_transact_size(buffer_size);
         iter_stream::QueryDirectoryStream::new(this, pattern.to_string(), buffer_size).await
     }
 
@@ -195,12 +185,15 @@ impl Directory {
     /// Synchronously iterates over the directory contents, using the provided pattern and information type.
     /// # Arguments
     /// * `pattern` - The pattern to match against the file names in the directory. Use wildcards like `*` and `?` to match multiple files.
+    /// * `buffer_size` - The size of the query buffer, in bytes.
     /// # Returns
     /// * An iterator over the directory contents, yielding [`QueryDirectoryInfoValue`] objects.
     /// # Notes
     /// * **IMPORTANT**: Calling this method BLOCKS ANY ADDITIONAL CALLS to this method on THIS structure instance.
     ///   Hence, you should not call this method on the same instance from multiple threads. This is for safety,
     ///   since SMB2 does not allow multiple queries on the same handle at the same time.
+    /// * The actual buffer size that may be used depends on the negotiated transact size given by the server.
+    ///   In case of `buffer_size` > `max_transact_size`, the function would use the minimum, and log a warning.
     #[cfg(not(feature = "async"))]
     pub fn query_with_options<'a, T>(
         &'a self,
@@ -210,6 +203,7 @@ impl Directory {
     where
         T: QueryDirectoryInfoValue,
     {
+        let buffer_size = self.conn_info.negotiation.clamp_transact_size(buffer_size);
         iter_sync::QueryDirectoryIterator::new(self, pattern.to_string(), buffer_size)
     }
 
@@ -268,6 +262,10 @@ impl Directory {
     ///
     /// # Notes
     /// Error handling in this stream is done by returning `Result<FileNotifyInformation>`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidState`] if called outside a Tokio runtime, since the stream
+    /// is driven by tasks spawned on the current runtime.
     pub fn watch_stream(
         this: &Arc<Self>,
         filter: NotifyFilter,
@@ -277,6 +275,10 @@ impl Directory {
     }
 
     #[cfg(feature = "async")]
+    /// Like [`watch_stream`][Self::watch_stream], but the watch stops when `cancel` is cancelled.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidState`] if called outside a Tokio runtime.
     pub fn watch_stream_cancellable(
         this: &Arc<Self>,
         filter: NotifyFilter,
@@ -293,112 +295,116 @@ impl Directory {
         let (sender, receiver) = tokio::sync::mpsc::channel(1024);
         let (watch_tx, mut watch_rx) = tokio::sync::mpsc::channel(1024);
 
+        let async_msg_ids: Arc<crate::msg_handler::AsyncMessageIds> = Default::default();
         let receive_options = ReceiveOptions::default()
             .with_timeout(Some(Duration::MAX))
-            .with_async_msg_ids(Some(Default::default()));
+            .with_async_msg_ids(Some(async_msg_ids.clone()));
 
-        // Receive task is required to avoid race conditions.
-        // if the receive task is aborted, we might miss a cancellation message.
-        // so cancelling a running watch should only be by cleanup/cancel ack messages,
-        // or stream drop.
-        tokio::spawn({
-            let receive_options = receive_options.clone();
+        // `tokio::spawn` panics outside a runtime; this is a plain fn, so callers may be anywhere.
+        crate::sync_helpers::with_current_runtime("watch_stream", |runtime| {
+            // Receive task is required to avoid race conditions.
+            // if the receive task is aborted, we might miss a cancellation message.
+            // so cancelling a running watch should only be by cleanup/cancel ack messages,
+            // or stream drop.
+            runtime.spawn({
+                let receive_options = receive_options.clone();
 
-            let directory = this.clone();
-            async move {
-                loop {
-                    select! {
-                        _ = watch_tx.closed() => {
-                            // Receiver dropped, exit the loop.
-                            break;
-                        }
-                        result = directory
-                            ._watch_options(filter, recursive, receive_options.clone())
-                            =>  {
-                            let should_stop = matches!(result, DirectoryWatchResult::Cancelled | DirectoryWatchResult::Cleanup);
-                            if watch_tx.send(result).await.is_err() {
-                                break; // Receiver dropped
-                            }
-                            if should_stop {
+                let directory = this.clone();
+                async move {
+                    loop {
+                        select! {
+                            _ = watch_tx.closed() => {
+                                // Receiver dropped, exit the loop.
                                 break;
                             }
+                            result = directory
+                                ._watch_options(filter, recursive, receive_options.clone())
+                                =>  {
+                                let should_stop = matches!(result, DirectoryWatchResult::Cancelled | DirectoryWatchResult::Cleanup);
+                                if watch_tx.send(result).await.is_err() {
+                                    break; // Receiver dropped
+                                }
+                                if should_stop {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
 
-        tokio::spawn({
-            let directory = this.clone();
-            async move {
-                let mut cancel_called = false;
-                loop {
-                    select! {
-                        biased;
-                        _ = sender.closed(), if sender.is_closed() && !cancel.is_cancelled() => {
-                            // Sender close. request a cancellation. That triggers the branch above.
-                            log::debug!("Watch receiver closed, stopping watch by raising cancellation.");
-                            if !cancel_called {
-                                cancel.cancel();
+            runtime.spawn({
+                let directory = this.clone();
+                async move {
+                    let mut cancel_called = false;
+                    loop {
+                        select! {
+                            biased;
+                            _ = sender.closed(), if sender.is_closed() && !cancel.is_cancelled() => {
+                                // Sender close. request a cancellation. That triggers the branch above.
+                                log::debug!("Watch receiver closed, stopping watch by raising cancellation.");
+                                if !cancel_called {
+                                    cancel.cancel();
+                                }
                             }
-                        }
-                        _ = cancel.cancelled(), if !cancel_called => {
-                            // Cancellation step 1: send cancel request to server.
-                            log::debug!("Watch cancelled by user");
-                            directory.send_cancel(receive_options.async_msg_ids.as_ref().unwrap()).await.ok();
-                            cancel_called = true;
-                            // Now, wait for the server to confirm cancellation.
-                        }
-                        result = watch_rx.recv() => {
-                            match result {
-                                Some(DirectoryWatchResult::Notifications(v)) => {
-                                    for item in v {
-                                        if sender.send(Ok(item)).await.is_err() {
-                                            log::debug!("Watch notifications receiver closed, stop sending, begin cancellation.");
-                                            break;
+                            _ = cancel.cancelled(), if !cancel_called => {
+                                // Cancellation step 1: send cancel request to server.
+                                log::debug!("Watch cancelled by user");
+                                directory.send_cancel(async_msg_ids.get()).await.ok();
+                                cancel_called = true;
+                                // Now, wait for the server to confirm cancellation.
+                            }
+                            result = watch_rx.recv() => {
+                                match result {
+                                    Some(DirectoryWatchResult::Notifications(v)) => {
+                                        for item in v {
+                                            if sender.send(Ok(item)).await.is_err() {
+                                                log::debug!("Watch notifications receiver closed, stop sending, begin cancellation.");
+                                                break;
+                                            }
                                         }
                                     }
-                                }
-                                Some(DirectoryWatchResult::Cancelled) => {
-                                    if sender.is_closed() {
-                                        // Already closed, ignore - cancellation should be complete anyway.
-                                        log::debug!("Watch cancelled after sender closed, ignoring.");
+                                    Some(DirectoryWatchResult::Cancelled) => {
+                                        if sender.is_closed() {
+                                            // Already closed, ignore - cancellation should be complete anyway.
+                                            log::debug!("Watch cancelled after sender closed, ignoring.");
+                                            break;
+                                        }
+
+                                        if !cancel.is_cancelled() {
+                                            sender.send(Err(Error::Cancelled("watch cancelled unexpectedly"))).await.ok();
+                                        }
+
+                                        // Cancellation step 2: exit the loop.
+                                        log::debug!("Watch cancellation complete.");
                                         break;
                                     }
-
-                                    if !cancel.is_cancelled() {
-                                        sender.send(Err(Error::Cancelled("watch cancelled unexpectedly"))).await.ok();
+                                    Some(DirectoryWatchResult::Cleanup) => {
+                                        // Server cleaned up the watch, exit the loop.
+                                        log::debug!("Watch cleaned up by server. Stopping stream.");
+                                        break;
                                     }
-
-                                    // Cancellation step 2: exit the loop.
-                                    log::debug!("Watch cancellation complete.");
-                                    break;
-                                }
-                                Some(DirectoryWatchResult::Cleanup) => {
-                                    // Server cleaned up the watch, exit the loop.
-                                    log::debug!("Watch cleaned up by server. Stopping stream.");
-                                    break;
-                                }
-                                Some(x) => {
-                                    let x: crate::Result<_> = x.into();
-                                    let x = x.unwrap_err();
-                                    log::debug!("Error watching directory: {x}. Stopping stream.");
-                                    sender.send(Err(x)).await.map_err(|e| {
-                                        log::debug!("Error watching directory after sender closed: {e}. Ignoring.");
-                                        e
-                                    }).ok();
-                                    break; // Exit on error
-                                },
-                                None => {
-                                    log::debug!("Watch internal task ended, stopping stream.");
-                                    break; // Internal task ended
+                                    Some(x) => {
+                                        let x: crate::Result<_> = x.into();
+                                        let x = x.unwrap_err();
+                                        log::debug!("Error watching directory: {x}. Stopping stream.");
+                                        sender.send(Err(x)).await.map_err(|e| {
+                                            log::debug!("Error watching directory after sender closed: {e}. Ignoring.");
+                                            e
+                                        }).ok();
+                                        break; // Exit on error
+                                    },
+                                    None => {
+                                        log::debug!("Watch internal task ended, stopping stream.");
+                                        break; // Internal task ended
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-        });
+            });
+        })?;
 
         Ok(ReceiverStream::new(receiver))
     }
@@ -545,11 +551,13 @@ impl Directory {
         info: QueryQuotaInfo,
         output_buffer_length: Option<usize>,
     ) -> crate::Result<Vec<FileQuotaInformation>> {
-        if output_buffer_length.is_some_and(|x| x < FileQuotaInformation::MIN_SIZE) {
+        if let Some(provided) = output_buffer_length
+            && provided < FileQuotaInformation::MIN_SIZE
+        {
             return Err(Error::BufferTooSmall {
                 data_type: "FileQuotaInformation",
                 required: FileQuotaInformation::MIN_SIZE.into(),
-                provided: output_buffer_length.unwrap(),
+                provided,
             });
         }
 
@@ -581,11 +589,7 @@ impl Directory {
     pub async fn set_quota_info(&self, info: Vec<FileQuotaInformation>) -> crate::Result<()> {
         let info = ChainedItemList::from(info);
         self.handle
-            .set_info_common(
-                info,
-                SetInfoClass::Quota(Default::default()),
-                Default::default(),
-            )
+            .set_info_common(SetInfoRequest::quota(info, self.handle.file_id()?))
             .await
     }
 }
@@ -893,7 +897,7 @@ mod iter_mtd {
             let async_msg_ids = self.async_msg_ids.clone();
             std::thread::spawn(move || {
                 directory
-                    .send_cancel(&async_msg_ids)
+                    .send_cancel(async_msg_ids.get())
                     .map_err(|e| {
                         log::error!("Error sending cancel request: {e}");
                         e
@@ -969,7 +973,7 @@ mod iter_mtd {
                             recursive,
                             receive_options.clone(),
                         );
-                        receive_options.async_msg_ids.as_ref().unwrap().reset();
+                        async_msg_ids.reset();
 
                         use DirectoryWatchResult::*;
                         match watch_result {
@@ -1043,3 +1047,36 @@ mod iter_mtd {
 
 #[cfg(feature = "multi_threaded")]
 pub use iter_mtd::{NotifyDirectoryIteratorCancellable, NotifyDirectoryIteratorCanceller};
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "async")]
+    mod watch_stream {
+        use super::super::*;
+
+        /// A closed directory on an unconnected chain of handlers: enough for calls that fail
+        /// before sending anything.
+        async fn directory_for_test() -> Arc<Directory> {
+            Arc::new(Directory::new(
+                crate::resource::tests::closed_handle_for_test("dir").await,
+            ))
+        }
+
+        /// `watch_stream` is a plain fn, so it can be called outside a runtime: that must be an
+        /// error, not the panic of `tokio::spawn` (#215).
+        #[tokio::test]
+        async fn test_watch_stream_outside_runtime_is_error() {
+            let directory = directory_for_test().await;
+            let (directory, result) = std::thread::spawn(move || {
+                let result =
+                    Directory::watch_stream(&directory, NotifyFilter::new(), false).map(|_| ());
+                (directory, result)
+            })
+            .join()
+            .expect("watch_stream must not panic outside a Tokio runtime");
+            assert!(matches!(result, Err(Error::InvalidState(_))), "{result:?}");
+            // Dropped here, inside the runtime.
+            drop(directory);
+        }
+    }
+}

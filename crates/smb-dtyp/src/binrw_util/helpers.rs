@@ -1,5 +1,5 @@
 use binrw::{Endian, prelude::*};
-use std::io::SeekFrom;
+use std::io::{Read, SeekFrom};
 
 #[binrw::writer(writer, endian)]
 pub fn write_u48(value: &u64) -> binrw::BinResult<()> {
@@ -40,6 +40,47 @@ where
     } else {
         Ok(None)
     }
+}
+
+/// The most bytes a reader preallocates for a length read from the wire:
+/// 1 MiB. Past that, buffers grow only as the data arrives.
+///
+/// This is the one limit for the whole workspace: smb-msg re-exports it, and
+/// smb-transport's frame receive uses it too. It lives here because smb-dtyp
+/// is the lowest crate all of them depend on.
+///
+/// A stopgap: one fixed limit for every length field, whatever the field.
+/// Per-field or per-message bounds are tracked in
+/// [#253](https://github.com/afiffon/smb-rs/issues/253).
+pub const PREALLOC_LIMIT: usize = 1 << 20;
+
+/// Reads exactly `n` bytes into a [`Vec<u8>`].
+///
+/// Use it instead of `#[br(count = n)]` on a `Vec<u8>` whose length comes
+/// from the wire. binrw's `count` reserves all `n` bytes before it reads, so
+/// a bogus `u32` length reserves up to 4 GiB before the read fails. That can
+/// abort the process when the allocation is refused (for example on 32-bit
+/// targets or under memory limits). This parser preallocates at most
+/// [`PREALLOC_LIMIT`] bytes and grows the buffer only as the bytes arrive,
+/// then fails if fewer than `n` were there.
+///
+/// ```ignore
+/// #[br(parse_with = read_bytes_exact, args(u64::from(data_length)))]
+/// pub data: Vec<u8>,
+/// ```
+#[binrw::parser(reader)]
+pub fn read_bytes_exact(n: u64) -> BinResult<Vec<u8>> {
+    let pos = reader.stream_position()?;
+    let initial = usize::try_from(n).map_or(PREALLOC_LIMIT, |n| n.min(PREALLOC_LIMIT));
+    let mut data = Vec::with_capacity(initial);
+    let read = reader.take(n).read_to_end(&mut data)?;
+    if read as u64 != n {
+        return Err(binrw::Error::AssertFail {
+            pos,
+            message: format!("expected {n} bytes, but only {read} remain in the stream"),
+        });
+    }
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -96,6 +137,35 @@ mod test {
         buf.clear();
         PARSED_BE.write_be(&mut Cursor::new(&mut buf)).unwrap();
         assert_eq!(buf, DATA_BYTES);
+    }
+
+    #[binrw::binread]
+    #[derive(Debug, PartialEq, Eq)]
+    struct TestReadBytesExact {
+        #[br(temp)]
+        length: u32,
+        #[br(parse_with = super::read_bytes_exact, args(u64::from(length)))]
+        pub data: Vec<u8>,
+    }
+
+    #[test]
+    fn test_read_bytes_exact() {
+        let mut reader = Cursor::new(b"\x03\x00\x00\x00abc".as_slice());
+        let parsed = TestReadBytesExact::read_le(&mut reader).unwrap();
+        assert_eq!(parsed.data, b"abc");
+
+        // A length larger than the data fails with both counts, instead of
+        // reserving the full length first.
+        let mut reader = Cursor::new(b"\xff\xff\xff\xffabc".as_slice());
+        let err = TestReadBytesExact::read_le(&mut reader).unwrap_err();
+        let binrw::Error::AssertFail { pos, message } = err.root_cause() else {
+            panic!("unexpected error: {err:?}");
+        };
+        assert_eq!(*pos, 4);
+        assert_eq!(
+            message,
+            "expected 4294967295 bytes, but only 3 remain in the stream"
+        );
     }
 
     #[binrw::binrw]

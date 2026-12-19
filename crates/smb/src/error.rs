@@ -3,12 +3,48 @@ use std::{num::TryFromIntError, sync::PoisonError};
 use smb_transport::TransportError;
 use thiserror::Error;
 
+#[cfg(not(feature = "async"))]
+use crate::sync_helpers::ThreadGroupTag;
 use crate::{UncPath, connection::TransformError, sync_helpers::AcquireError};
-use smb_msg::{Command, ErrorResponse, Status};
+use smb_dtyp::Guid;
+use smb_msg::{Command, Dialect, ErrorResponse, Status};
 
 #[derive(Debug)]
 pub enum TimedOutTask {
     ReceiveNextMessage,
+}
+
+/// Why a session can't be bound to a new connection, in [`Error::SessionBindRejected`].
+///
+/// Each is a condition on which the server fails a binding SESSION_SETUP
+/// (MS-SMB2 3.3.5.5), so the client checks it before sending one.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindRejection {
+    /// The new connection didn't negotiate an SMB 3.x dialect. Binding exists only in
+    /// SMB 3.x (MS-SMB2 3.2.4.2.3, 3.3.5.5).
+    #[error("the connection negotiated {0:?}, but binding needs an SMB 3.x dialect")]
+    DialectNotSmb3(Dialect),
+    /// The server didn't grant `SMB2_GLOBAL_CAP_MULTI_CHANNEL` on the new connection
+    /// (MS-SMB2 2.2.4, 3.2.5.2).
+    #[error("the server does not support multichannel on this connection")]
+    MultiChannelNotSupported,
+    /// The new connection's dialect differs from that of the session's connection
+    /// (MS-SMB2 3.3.5.5: STATUS_INVALID_PARAMETER).
+    #[error(
+        "the connection negotiated {connection:?}, but the session's connection uses {session:?}"
+    )]
+    DialectMismatch {
+        session: Dialect,
+        connection: Dialect,
+    },
+    /// The new connection's ClientGuid differs from that of the session's connection
+    /// (MS-SMB2 3.3.5.5: the server may fail with STATUS_USER_SESSION_DELETED).
+    #[error("the connection's client GUID {connection} differs from the session's {session}")]
+    ClientGuidMismatch { session: Guid, connection: Guid },
+    /// The session is a guest or anonymous session (MS-SMB2 3.3.5.5: STATUS_NOT_SUPPORTED).
+    /// A binding request must be signed, and such a session has no signing key.
+    #[error("the session is a guest or anonymous session")]
+    GuestOrAnonymousSession,
 }
 
 #[derive(Error, Debug)]
@@ -76,6 +112,28 @@ pub enum Error {
         provided: usize,
     },
 
+    /// A WRITE response reports more bytes written than the request sent
+    /// (MS-SMB2 2.2.22: `Count` can't exceed the request's `Length`).
+    ///
+    /// A smaller count is a partial write, not an error. File writes return
+    /// this inside a [`std::io::Error`] of kind
+    /// [`InvalidData`](std::io::ErrorKind::InvalidData).
+    #[error("WRITE response reports {written} bytes written, more than the {requested} bytes sent")]
+    InvalidWriteCount { written: u32, requested: usize },
+
+    /// A read reports more bytes than the buffer it was given can hold: a READ response
+    /// longer than the request's `Length` (MS-SMB2 2.2.20), or a copy source whose
+    /// `read_at_channel` returns more than the length of its buffer.
+    #[error("read reports {read} bytes, more than the {requested}-byte buffer")]
+    InvalidReadCount { read: usize, requested: usize },
+
+    /// The session can't be bound to the connection: [`Connection::bind_session`]
+    /// checks the conditions on which the server would fail the binding.
+    ///
+    /// [`Connection::bind_session`]: crate::Connection::bind_session
+    #[error("Cannot bind the session to this connection: {0}")]
+    SessionBindRejected(BindRejection),
+
     #[error("Url parse error: {0}")]
     UrlParseError(#[from] url::ParseError),
     #[error("Unsupported authentication mechanism: {0}")]
@@ -93,9 +151,15 @@ pub enum Error {
     JoinError(#[from] tokio::task::JoinError),
     #[error("Acquire Error: {0}")]
     AcquireError(#[from] AcquireError),
+    /// Some of a group of threads panicked. The group was joined in full: no thread is
+    /// still running.
     #[cfg(not(feature = "async"))]
-    #[error("Thread join error: {0}")]
-    JoinError(String),
+    #[error("{failed} of {total} {threads} threads panicked")]
+    JoinError {
+        threads: ThreadGroupTag,
+        failed: usize,
+        total: usize,
+    },
     #[cfg(not(feature = "async"))]
     #[error("Channel recv error.")]
     ChannelRecvError(#[from] std::sync::mpsc::RecvError),

@@ -50,7 +50,7 @@ pub struct TreeConnectRequest {
 
     #[br(if(flags.extension_present()))]
     #[bw(if(!tree_connect_contexts.is_empty()))]
-    #[bw(calc = if tree_connect_contexts.is_empty() { None } else { Some(tree_connect_contexts.len().try_into().unwrap()) })]
+    #[bw(calc = if tree_connect_contexts.is_empty() { None } else { Some(tree_connect_contexts.len().try_into().expect("tree connect contexts are never added: the list is private, empty when built and at most u16::MAX when parsed")) })]
     #[br(temp)]
     tree_connect_context_count: Option<u16>,
 
@@ -70,7 +70,7 @@ pub struct TreeConnectRequest {
 
     // -- Extension --
     #[br(if(flags.extension_present()))]
-    #[br(seek_before = tree_connect_context_offset.unwrap().seek_relative(true))]
+    #[br(seek_before = tree_connect_context_offset.expect("read under the same extension_present() condition").seek_relative(true))]
     #[br(count = tree_connect_context_count.unwrap_or(0))]
     #[bw(if(!tree_connect_contexts.is_empty()))]
     #[bw(write_with = PosMarker::write_aoff_m, args(tree_connect_context_offset.as_ref()))]

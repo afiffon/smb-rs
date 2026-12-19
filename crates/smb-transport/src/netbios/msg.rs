@@ -110,7 +110,7 @@ impl BinRead for NetBiosName {
         let number_of_chars = number_of_bytes as usize / 2;
         if number_of_chars != Self::TOTAL_NAME_BYTES + 1 {
             return Err(binrw::Error::AssertFail {
-                pos: reader.stream_position().unwrap(),
+                pos: reader.stream_position()?,
                 message: format!(
                     "NetBiosName length is not {} bytes",
                     Self::TOTAL_NAME_BYTES + 1
@@ -125,8 +125,8 @@ impl BinRead for NetBiosName {
             let lower_byte = u8::read_options(reader, endian, ())?;
             let upper_byte = u8::read_options(reader, endian, ())?;
 
-            let lower_nibble = lower_byte - Self::SUB_TO_GET_NIBBLE;
-            let upper_nibble = upper_byte - Self::SUB_TO_GET_NIBBLE;
+            let lower_nibble = Self::decode_nibble(lower_byte, reader)?;
+            let upper_nibble = Self::decode_nibble(upper_byte, reader)?;
 
             let char = (lower_nibble << 4) | upper_nibble;
 
@@ -141,11 +141,27 @@ impl BinRead for NetBiosName {
         let null_byte = u8::read_options(reader, endian, ())?;
         if null_byte != 0x00 {
             return Err(binrw::Error::AssertFail {
-                pos: reader.stream_position().unwrap(),
+                pos: reader.stream_position()?,
                 message: "Expected null byte at the end of NetBiosName".to_string(),
             });
         }
         Ok(NetBiosName { name, suffix })
+    }
+}
+
+impl NetBiosName {
+    /// Decodes one byte of a first-level encoded name (RFC 1001 14.1),
+    /// which must be in `'A'..='P'`.
+    fn decode_nibble<R: std::io::Seek>(byte: u8, reader: &mut R) -> BinResult<u8> {
+        match byte.checked_sub(Self::SUB_TO_GET_NIBBLE) {
+            Some(nibble) if nibble < 0x10 => Ok(nibble),
+            _ => Err(binrw::Error::AssertFail {
+                pos: reader.stream_position()?,
+                message: format!(
+                    "NetBiosName byte {byte:#04x} is not a first-level encoded nibble ('A'..='P')"
+                ),
+            }),
+        }
     }
 }
 
@@ -175,7 +191,7 @@ impl BinWrite for NetBiosName {
         for c in name_and_suffix {
             if c as u8 > 0x7F {
                 return Err(binrw::Error::AssertFail {
-                    pos: writer.stream_position().unwrap(),
+                    pos: writer.stream_position()?,
                     message: "NetBiosName contains non-ASCII characters".to_string(),
                 });
             }
@@ -227,14 +243,9 @@ impl FromStr for NetBiosName {
                 "Invalid suffix length",
             ));
         }
-        let suffix = u8::from_str_radix(&suffix_str, 16);
-        if suffix.is_err() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Invalid suffix value",
-            ));
-        }
-        let suffix = suffix.unwrap();
+        let suffix = u8::from_str_radix(&suffix_str, 16).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid suffix value")
+        })?;
         Ok(NetBiosName::new(name, suffix))
     }
 }
@@ -290,5 +301,21 @@ mod tests {
             flags: 0x00,
             length: 0x0000,
         } => "82000000"
+    }
+
+    /// A name byte outside `'A'..='P'` is a parse error, not a subtraction overflow.
+    #[test]
+    fn netbios_name_rejects_bytes_outside_nibble_range() {
+        let valid = hex_to_u8_array! {"20434b4644454e454346444546464346474546464343414341434143414341434100"};
+        // Below 'A', and above 'P' (would decode to a nibble of 16).
+        for (index, byte) in [(1, 0x20), (2, b'Q')] {
+            let mut bytes = valid.clone();
+            bytes[index] = byte;
+            let err = NetBiosName::read(&mut std::io::Cursor::new(&bytes)).unwrap_err();
+            assert!(
+                matches!(&err, binrw::Error::AssertFail { message, .. } if message.contains(&format!("{byte:#04x}"))),
+                "{err:?}"
+            );
+        }
     }
 }

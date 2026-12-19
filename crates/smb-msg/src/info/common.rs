@@ -41,7 +41,8 @@ pub struct AdditionalInfo {
 ///   - A method to get the name of the enum variant - `name()`.
 ///   - implementations of `From<ContentType>` for each content type.
 ///   - Methods to unwrap the content type, named `as_<variant_name_in_snake_case>()`.
-/// 2. A generic struct names `Raw<name>` to hold the raw data, with a method to convert it to the actual data.
+/// 2. A generic struct names `Raw<name>` to hold the raw data, with a method to convert it to the actual data,
+///    and a private `serialize` for the `TryFrom` impls written next to the macro call.
 macro_rules! query_info_data {
     ($name:ident $($info_type:ident: $content:ty, )+) => {
         pastey::paste! {
@@ -141,17 +142,23 @@ macro_rules! query_info_data {
                 }
             }
 
-            impl<T> From<T> for [<Raw $name>]<T>
+            impl<T> [<Raw $name>]<T>
             where
                 for<'a> T: BinWrite<Args<'a> = ()>,
             {
-                fn from(value: T) -> Self {
+                /// Serializes `value`. Fails if it does not fit its wire format,
+                /// for example a length that overflows its length field.
+                ///
+                /// The public conversion is a concrete `TryFrom<T>` impl next to
+                /// the macro call: a generic `impl<T> TryFrom<T>` would overlap
+                /// core's blanket `TryFrom` impl (E0119).
+                fn serialize(value: T) -> Result<Self, $crate::SmbMsgError> {
                     let mut cursor = std::io::Cursor::new(Vec::new());
-                    value.write_le(&mut cursor).unwrap();
-                    Self {
+                    value.write_le(&mut cursor)?;
+                    Ok(Self {
                         data: cursor.into_inner(),
                         phantom: std::marker::PhantomData,
-                    }
+                    })
                 }
             }
         }

@@ -346,12 +346,11 @@ impl SessionInfo {
                     "Note! session does not require encryption, but it is required by the connection config. Forcing encryption."
                 );
             }
-            let encryption_ok =
-                if let SessionInfoState::SettingUp { algos, .. } = self.state.as_ref().unwrap() {
-                    algos.encryptor.is_some() && algos.decryptor.is_some()
-                } else {
-                    false
-                };
+            let encryption_ok = matches!(
+                &self.state,
+                Some(SessionInfoState::SettingUp { algos, .. })
+                    if algos.encryptor.is_some() && algos.decryptor.is_some()
+            );
             if !encryption_ok {
                 return Err(crate::Error::InvalidMessage(
                     "Encryption is required by the connection config, but is not available!"
@@ -375,7 +374,7 @@ impl SessionInfo {
                 flags,
                 force_encryption,
             }),
-            _ => unreachable!(),
+            _ => unreachable!("is_setting_up() was checked above, under the same &mut self"),
         };
         log::debug!("Session {} flags set: {:?}", self.session_id, flags);
         Ok(())

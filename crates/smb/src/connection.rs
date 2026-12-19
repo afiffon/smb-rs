@@ -9,7 +9,7 @@ use crate::connection::preauth_hash::PreauthHashState;
 use crate::dialects::DialectImpl;
 use crate::session::ChannelMessageHandler;
 use crate::sync_helpers::*;
-use crate::{Error, crypto, msg_handler::*, session::Session};
+use crate::{Error, crypto, error::BindRejection, msg_handler::*, session::Session};
 use binrw::prelude::*;
 pub use config::*;
 use connection_info::{ConnectionInfo, NegotiatedProperties};
@@ -73,31 +73,28 @@ impl Connection {
     ) -> crate::Result<u32> {
         log::debug!("Binding alternate session to new connection");
 
-        if self.conn_info().is_none() {
+        let Some(conn_info) = self.conn_info() else {
             return Err(Error::InvalidState(
                 "Connection must be negotiated before binding a session.".to_string(),
             ));
-        }
+        };
 
-        if !self
-            .conn_info()
-            .as_ref()
-            .unwrap()
-            .negotiation
-            .caps
-            .multi_channel()
-        {
-            return Err(Error::InvalidState(
-                "Server does not support multichannel.".to_string(),
+        // MS-SMB2 3.3.5.5: the server binds only on an SMB 3.x connection that supports
+        // multichannel.
+        let dialect = conn_info.negotiation.dialect_rev;
+        if !dialect.is_smb3() {
+            return Err(Error::SessionBindRejected(BindRejection::DialectNotSmb3(
+                dialect,
+            )));
+        }
+        if !conn_info.negotiation.caps.multi_channel() {
+            return Err(Error::SessionBindRejected(
+                BindRejection::MultiChannelNotSupported,
             ));
         }
 
         primary_session
-            .bind(
-                identity,
-                &self.handler,
-                self.handler.conn_info.get().unwrap(),
-            )
+            .bind(identity, &self.handler, conn_info)
             .await
     }
 
@@ -335,7 +332,7 @@ impl Connection {
                 .next(
                     &request_status
                         .raw
-                        .expect("Preauth hash must be calculated for supported dialect!"),
+                        .expect("the negotiate request is sent with return_raw_data, so its raw bytes are returned"),
                 )
                 .next(&response.raw)
         } else {
@@ -485,18 +482,19 @@ impl Connection {
             ._negotiate_switch_to_smb2(transport, smb2_only_neg)
             .await?;
 
-        self.handler.worker.set(worker).unwrap();
+        // `connect` takes `&self`, so concurrent calls can all pass its "Already connected"
+        // check. Only the first one to get here keeps its worker; the others stop theirs.
+        if self.handler.worker.set(worker.clone()).is_err() {
+            if let Err(e) = worker.stop().await {
+                log::debug!("Failed to stop the worker of a concurrent connect: {e}");
+            }
+            return Err(Error::InvalidState("Already connected".into()));
+        }
 
         // Negotiate SMB2
         let info = self._negotiate_smb2(server_address).await?;
 
-        self.handler
-            .worker
-            .get()
-            .ok_or("Worker is uninitialized")
-            .unwrap()
-            .negotaite_complete(&info)
-            .await;
+        worker.negotaite_complete(&info).await?;
 
         #[cfg(not(feature = "single_threaded"))]
         if self.config.notifications && info.negotiation.caps.notifications() {
@@ -505,7 +503,10 @@ impl Connection {
             log::debug!("Notification job started.");
         }
 
-        self.handler.conn_info.set(Arc::new(info)).unwrap();
+        self.handler
+            .conn_info
+            .set(Arc::new(info))
+            .expect("conn_info is only set here, by the one call that set the worker");
 
         log::debug!("Negotiation successful");
         Ok(())
@@ -524,12 +525,12 @@ impl Connection {
     /// ## Notes:
     /// * Use the [`ConnectionConfig`] to configure authentication options.
     pub async fn authenticate(&self, identity: sspi::AuthIdentity) -> crate::Result<Session> {
-        let session = Session::create(
-            identity,
-            &self.handler,
-            self.handler.conn_info.get().unwrap(),
-        )
-        .await?;
+        let Some(conn_info) = self.conn_info() else {
+            return Err(Error::InvalidState(
+                "Connection must be negotiated before authenticating.".to_string(),
+            ));
+        };
+        let session = Session::create(identity, &self.handler, conn_info).await?;
         let session_handler = session.handler.weak();
         self.handler
             .sessions
@@ -608,18 +609,31 @@ impl ConnectionMessageHandler {
     const CREDIT_CALC_RATIO: u32 = 65536;
     const CREDITS_PER_MSG_NO_LARGE_MTU: u32 = 1;
 
+    /// Returns the credit charge of a multi-credit request, when large MTU is negotiated
+    /// (MS-SMB2 3.2.4.1.5):
+    /// `CreditCharge = (max(SendPayloadSize, ExpectedResponsePayloadSize) - 1) / 65536 + 1`.
+    ///
+    /// A request with no payload in either direction is charged 1 credit, the
+    /// minimum any request costs. A charge that doesn't fit the 16-bit
+    /// `CreditCharge` header field is an error.
+    fn large_mtu_credit_charge(content: &smb_msg::RequestContent) -> crate::Result<u16> {
+        let payload_size = max(content.req_payload_size(), content.expected_resp_size());
+        let charge = payload_size.div_ceil(Self::CREDIT_CALC_RATIO).max(1);
+        charge.try_into().map_err(|_| {
+            Error::InvalidArgument(format!(
+                "Payload size {payload_size} needs a credit charge of {charge}, more than the maximum of {}",
+                u16::MAX
+            ))
+        })
+    }
+
     #[maybe_async]
     async fn process_sequence_outgoing(&self, msg: &mut OutgoingMessage) -> crate::Result<()> {
         if let Some(neg) = self.conn_info.get() {
             if neg.negotiation.caps.large_mtu() {
                 // Calculate the cost of the message (charge).
                 let cost = if Self::SET_CREDIT_CHARGE_CMDS.contains(&msg.message.header.command) {
-                    let send_payload_size = msg.message.content.req_payload_size();
-                    let expected_response_payload_size = msg.message.content.expected_resp_size();
-                    (1 + (max(send_payload_size, expected_response_payload_size) - 1)
-                        / Self::CREDIT_CALC_RATIO)
-                        .try_into()
-                        .unwrap()
+                    Self::large_mtu_credit_charge(&msg.message.content)?
                 } else {
                     1
                 };
@@ -632,7 +646,7 @@ impl ConnectionMessageHandler {
                 // Request additional credits if required: if balance < extra, add to request the diff:
                 let current_pool_size = self.credit_pool.load(Ordering::SeqCst);
                 if current_pool_size < self.credits_backlog {
-                    request += self.credits_backlog - current_pool_size;
+                    request = request.saturating_add(self.credits_backlog - current_pool_size);
                 }
 
                 msg.message.header.credit_charge = cost;
@@ -666,25 +680,45 @@ impl ConnectionMessageHandler {
         Ok(())
     }
 
+    /// Adds the credits a response granted, when large MTU is negotiated.
+    ///
+    /// MS-SMB2 3.2.5.1.4 has the client add every granted credit to its sequence
+    /// window, and sets no upper bound. A server that keeps granting more than it
+    /// charges would grow the counts without limit, so both are capped at
+    /// [`u16::MAX`], and grants above the cap are dropped. Using fewer credits than
+    /// granted is always allowed.
+    fn add_granted_credits(&self, granted_credits: u16, charged_credits: u16) {
+        // Update the pool size: it grows by the EXTRA credits granted,
+        // and shrinks when the server granted less credits than charged.
+        // `fetch_update` is deprecated on nightly in favor of `update`, which
+        // is not stable in the MSRV (1.93).
+        #[allow(deprecated)]
+        self.credit_pool
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pool| {
+                Some(
+                    pool.saturating_add(granted_credits)
+                        .saturating_sub(charged_credits),
+                )
+            })
+            .expect("the update closure always returns Some");
+
+        // Return the credits to the pool, up to the cap. Responses handled at the
+        // same time can each see the same room and overshoot the cap by their
+        // grants; that stays far below the semaphores' own limits.
+        let room = (u16::MAX as usize).saturating_sub(self.curr_credits.available_permits());
+        self.curr_credits
+            .add_permits((granted_credits as usize).min(room));
+    }
+
     #[maybe_async]
     async fn process_sequence_incoming(&self, msg: &IncomingMessage) -> crate::Result<()> {
         if let Some(neg) = self.conn_info.get()
             && neg.negotiation.caps.large_mtu()
         {
-            let granted_credits = msg.message.header.credit_request;
-            let charged_credits = msg.message.header.credit_charge;
-            // Update the pool size - return how many EXTRA credits were granted.
-            // also, handle the case where the server granted less credits than charged.
-            if charged_credits > granted_credits {
-                self.credit_pool
-                    .fetch_sub(charged_credits - granted_credits, Ordering::SeqCst);
-            } else {
-                self.credit_pool
-                    .fetch_add(granted_credits - charged_credits, Ordering::SeqCst);
-            }
-
-            // Return the credits to the pool.
-            self.curr_credits.add_permits(granted_credits as usize);
+            self.add_granted_credits(
+                msg.message.header.credit_request,
+                msg.message.header.credit_charge,
+            );
             return Ok(());
         }
 
@@ -702,7 +736,10 @@ impl ConnectionMessageHandler {
 
     #[cfg(feature = "async")]
     async fn start_notify(self: &Arc<Self>) -> crate::Result<()> {
-        let worker = self.worker.get().unwrap();
+        let worker = self
+            .worker
+            .get()
+            .expect("start_notify is only called by _negotiate, after it set the worker");
         let worker = worker.clone();
         const CHANNEL_BUFFER_SIZE: usize = 10;
         let (tx, mut rx) = tokio::sync::mpsc::channel(CHANNEL_BUFFER_SIZE);
@@ -733,7 +770,10 @@ impl ConnectionMessageHandler {
     #[cfg(feature = "multi_threaded")]
     fn start_notify(self: &Arc<Self>) -> crate::Result<()> {
         let (tx, rx) = mpsc::channel();
-        let worker = self.worker.get().unwrap();
+        let worker = self
+            .worker
+            .get()
+            .expect("start_notify is only called by _negotiate, after it set the worker");
         worker.start_notify_channel(tx)?;
 
         const POLLING_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -796,7 +836,12 @@ impl MessageHandler for ConnectionMessageHandler {
 
     #[maybe_async]
     async fn recvo(&self, options: ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
-        let msg = self.worker.get().unwrap().receive(&options).await?;
+        let msg = self
+            .worker
+            .get()
+            .ok_or(Error::InvalidState("Worker is uninitialized".into()))?
+            .receive(&options)
+            .await?;
 
         // Command matching (if needed).
         if let Some(cmd) = options.cmd
@@ -827,17 +872,15 @@ impl MessageHandler for ConnectionMessageHandler {
         // Avoid holding the lock while notifying the session further.
         let session = {
             let sessions = self.sessions.lock().await?;
-            let session = sessions.get(&msg.message.header.session_id);
-
-            if session.is_none() {
+            let Some(session) = sessions.get(&msg.message.header.session_id) else {
                 log::warn!(
                     "Received notification for unknown session ID {}: {msg:?}",
                     msg.message.header.session_id
                 );
                 return Ok(());
-            }
+            };
 
-            session.unwrap().upgrade().ok_or_else(|| {
+            session.upgrade().ok_or_else(|| {
                 Error::InvalidState(format!(
                     "Session {} is no longer available",
                     msg.message.header.session_id
@@ -856,8 +899,10 @@ impl Drop for ConnectionMessageHandler {
         #[cfg(not(feature = "single_threaded"))]
         self.stop_notify();
 
-        if let Some(worker) = self.worker.take() {
-            worker.stop().ok();
+        if let Some(worker) = self.worker.take()
+            && let Err(e) = worker.stop()
+        {
+            log::debug!("Failed to stop the worker on drop: {e}");
         }
     }
 }
@@ -873,8 +918,308 @@ impl Drop for ConnectionMessageHandler {
             None => return,
         };
 
-        tokio::task::spawn(async move {
-            worker.stop().await.ok();
+        // `Drop` may run where there is no runtime, e.g. on a plain thread, or after the runtime
+        // that ran the connection returned. Spawning there panics, so stop without awaiting.
+        let spawned = with_current_runtime("stopping a dropped connection", |runtime| {
+            let worker = Arc::clone(&worker);
+            runtime.spawn(async move {
+                if let Err(e) = worker.stop().await {
+                    log::debug!("Failed to stop the worker on drop: {e}");
+                }
+            });
         });
+        if let Err(e) = spawned {
+            log::debug!("Stopping the worker without waiting for its loops: {e}");
+            worker.stop_without_runtime();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::ConnectionMessageHandler;
+    use super::worker::tests::start_worker;
+    use super::{Connection, ConnectionConfig};
+    use crate::Error;
+    use smb_dtyp::Guid;
+    use smb_fscc::QueryDirectoryInfoClass;
+    use smb_msg::*;
+    use std::{
+        io::{Read, Write},
+        net::{SocketAddr, TcpListener, TcpStream},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    pub(crate) use helpers::{conn_info_for_test, handler_for_test};
+
+    /// The SMB2 NEGOTIATE response a server sends to a multi-protocol (SMB1) negotiate
+    /// request, framed with its 4-byte transport header (MS-SMB2 3.3.5.3.1).
+    ///
+    /// The body is the captured response in `smb_msg::negotiate`'s tests, with its
+    /// DialectRevision set to the 0x02FF wildcard, no negotiate contexts (they exist only
+    /// for 3.1.1), and the contexts cut off after the security buffer.
+    fn smb2_wildcard_negotiate_response() -> Vec<u8> {
+        const BODY: &str = "41000100ff020000b921f8e01507aa41be3867febf5e2e112f00000000\
+            0080000000800000008000a876d878c569db01000000000000000080002a00b0000000602806\
+            062b0601050502a01e301ca01a3018060a2b06010401823702021e060a2b0601040182370202\
+            0a";
+        let mut smb = Vec::new();
+        smb.extend_from_slice(b"\xfeSMB");
+        smb.extend_from_slice(&64u16.to_le_bytes()); // StructureSize
+        smb.extend_from_slice(&0u16.to_le_bytes()); // CreditCharge
+        smb.extend_from_slice(&0u32.to_le_bytes()); // Status: success
+        smb.extend_from_slice(&0u16.to_le_bytes()); // Command: NEGOTIATE
+        smb.extend_from_slice(&1u16.to_le_bytes()); // CreditResponse
+        smb.extend_from_slice(&1u32.to_le_bytes()); // Flags: SERVER_TO_REDIR
+        smb.extend_from_slice(&0u32.to_le_bytes()); // NextCommand
+        smb.extend_from_slice(&0u64.to_le_bytes()); // MessageId
+        smb.extend_from_slice(&[0; 4 + 4 + 8 + 16]); // Reserved, TreeId, SessionId, Signature
+        smb.extend(
+            (0..BODY.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&BODY[i..i + 2], 16).expect("BODY is valid hex")),
+        );
+
+        let mut framed = (smb.len() as u32).to_be_bytes().to_vec();
+        framed.extend_from_slice(&smb);
+        framed
+    }
+
+    /// Reads one framed message, so closing the socket later does not reset it.
+    fn read_message(socket: &mut TcpStream) {
+        let mut len = [0; 4];
+        socket.read_exact(&mut len).unwrap();
+        let mut message = vec![0; u32::from_be_bytes(len) as usize];
+        socket.read_exact(&mut message).unwrap();
+    }
+
+    /// Starts a server that accepts two connections and answers their SMB1 negotiate
+    /// requests only once both have arrived, so both `connect` calls are past their
+    /// "Already connected" check before either of them starts its worker. It then
+    /// stops sending, and drains each connection until the client closes it.
+    fn serve_two_negotiates() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut sockets: Vec<TcpStream> =
+                (0..2).map(|_| listener.accept().unwrap().0).collect();
+            for socket in &mut sockets {
+                read_message(socket);
+            }
+            for socket in &mut sockets {
+                socket
+                    .write_all(&smb2_wildcard_negotiate_response())
+                    .unwrap();
+                socket.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            for mut socket in sockets {
+                std::io::copy(&mut socket, &mut std::io::sink()).ok();
+            }
+        });
+        addr
+    }
+
+    #[cfg(feature = "async")]
+    async fn connect_twice(conn: &Connection) -> [crate::Result<()>; 2] {
+        let (first, second) = tokio::join!(conn.connect(), conn.connect());
+        [first, second]
+    }
+
+    #[cfg(not(feature = "async"))]
+    fn connect_twice(conn: &Connection) -> [crate::Result<()>; 2] {
+        std::thread::scope(|s| {
+            let first = s.spawn(|| conn.connect());
+            let second = s.spawn(|| conn.connect());
+            [first.join().unwrap(), second.join().unwrap()]
+        })
+    }
+
+    /// Two concurrent `connect` calls on one connection: exactly one of them fails with
+    /// `InvalidState`, and neither panics when setting the connection's worker (#215).
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_concurrent_connect_is_invalid_state() {
+        let addr = serve_two_negotiates();
+        let config = ConnectionConfig {
+            timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        let conn = Connection::build("localhost", addr, Guid::generate(), config).unwrap();
+
+        let results = connect_twice(&conn).await;
+
+        // One call fails because the other one connected first. The server ends the
+        // connection after the SMB1 step, so the call that won fails to negotiate SMB2.
+        assert!(
+            matches!(
+                results,
+                [Err(Error::InvalidState(_)), Err(Error::ConnectionStopped)]
+                    | [Err(Error::ConnectionStopped), Err(Error::InvalidState(_))]
+            ),
+            "{results:?}"
+        );
+    }
+
+    /// `authenticate` before `connect` (or after a failed `connect`) must
+    /// return an error, not panic on the missing negotiation state (#215).
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_authenticate_before_negotiate_is_invalid_state() {
+        let conn = Connection::build(
+            "server",
+            "127.0.0.1:445".parse().unwrap(),
+            Guid::generate(),
+            ConnectionConfig::default(),
+        )
+        .unwrap();
+        let identity = sspi::AuthIdentity {
+            username: sspi::Username::parse("user").unwrap(),
+            password: "password".to_string().into(),
+        };
+
+        let result = conn.authenticate(identity).await;
+
+        assert!(
+            matches!(result, Err(Error::InvalidState(_))),
+            "expected InvalidState, got {:?}",
+            result.err()
+        );
+    }
+
+    fn charge(content: RequestContent) -> crate::Result<u16> {
+        ConnectionMessageHandler::large_mtu_credit_charge(&content)
+    }
+
+    fn read_request(length: u32) -> RequestContent {
+        RequestContent::Read(ReadRequest {
+            flags: ReadFlags::new(),
+            length,
+            offset: 0,
+            file_id: FileId::FULL,
+            minimum_count: 0,
+        })
+    }
+
+    #[test]
+    fn credit_charge_zero_size_query_directory_is_one() {
+        let content = RequestContent::QueryDirectory(QueryDirectoryRequest {
+            file_information_class: QueryDirectoryInfoClass::DirectoryInformation,
+            flags: QueryDirectoryFlags::new(),
+            file_index: 0,
+            file_id: FileId::FULL,
+            output_buffer_length: 0,
+            file_name: "*".into(),
+        });
+        assert_eq!(charge(content).unwrap(), 1);
+    }
+
+    #[test]
+    fn credit_charge_rounds_up_per_64k() {
+        assert_eq!(charge(read_request(1)).unwrap(), 1);
+        assert_eq!(charge(read_request(65536)).unwrap(), 1);
+        assert_eq!(charge(read_request(65537)).unwrap(), 2);
+        assert_eq!(
+            charge(read_request(u16::MAX as u32 * 65536)).unwrap(),
+            u16::MAX
+        );
+    }
+
+    #[test]
+    fn credit_charge_too_large_read_is_error() {
+        let err = charge(read_request(u32::MAX)).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidArgument(msg) if msg.contains(&u32::MAX.to_string())),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn credit_charge_ioctl_size_sum_does_not_overflow() {
+        let content = RequestContent::Ioctl(IoctlRequest {
+            ctl_code: 0,
+            file_id: FileId::FULL,
+            max_input_response: 0,
+            max_output_response: u32::MAX,
+            flags: IoctlRequestFlags::new(),
+            buffer: IoctlReqData::Ioctl(vec![0u8; 1].into()),
+        });
+        assert!(matches!(charge(content), Err(Error::InvalidArgument(_))));
+    }
+
+    /// A server that grants the maximum on every response, while charging one credit.
+    #[test]
+    fn granted_credits_are_capped() {
+        let handler = ConnectionMessageHandler::new(Guid::ZERO, None);
+        for _ in 0..(u16::MAX as u32 + 2) {
+            handler.add_granted_credits(u16::MAX, 1);
+        }
+        assert_eq!(handler.curr_credits.available_permits(), u16::MAX as usize);
+        assert_eq!(
+            handler
+                .credit_pool
+                .load(std::sync::atomic::Ordering::SeqCst),
+            u16::MAX - 1
+        );
+    }
+
+    /// Dropping a connected handler on a thread without a Tokio runtime doesn't panic (in
+    /// `async` it spawned the worker's stop, which panics there), and closes the connection.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn drop_without_a_runtime_closes_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            // The client sends nothing, so the read returns once the client closes (EOF).
+            let read = socket.read(&mut [0]);
+            closed_tx.send(read.map_err(|e| e.kind())).unwrap();
+        });
+
+        let handler = ConnectionMessageHandler::new(Guid::default(), None);
+        handler.worker.set(start_worker(addr).await).unwrap();
+
+        let dropped = std::thread::spawn(move || drop(handler)).join();
+        assert!(dropped.is_ok(), "dropping the handler panicked");
+        let read = closed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(read, Ok(0), "the server didn't see the connection close");
+    }
+
+    /// Handlers for tests that never send.
+    mod helpers {
+        use super::super::*;
+
+        /// A connection handler with no worker, for tests that never send.
+        pub(crate) fn handler_for_test() -> HandlerReference<ConnectionMessageHandler> {
+            HandlerReference::new(ConnectionMessageHandler::new(Guid::ZERO, None))
+        }
+
+        /// Connection info for an SMB 3.1.1 connection, for tests that never send.
+        pub(crate) fn conn_info_for_test() -> Arc<ConnectionInfo> {
+            Arc::new(ConnectionInfo {
+                server_name: "localhost".into(),
+                server_address: SocketAddr::from(([127, 0, 0, 1], 445)),
+                negotiation: NegotiatedProperties {
+                    server_guid: Guid::ZERO,
+                    caps: Default::default(),
+                    max_transact_size: 0x10000,
+                    max_read_size: 0x10000,
+                    max_write_size: 0x10000,
+                    auth_buffer: vec![],
+                    signing_algo: None,
+                    encryption_cipher: None,
+                    compression: None,
+                    #[cfg(feature = "posix")]
+                    posix_version: Default::default(),
+                    dialect_rev: Dialect::Smb0311,
+                },
+                dialect: DialectImpl::new(Dialect::Smb0311),
+                config: Default::default(),
+                preauth_hash: PreauthHashState::unsupported(),
+                client_guid: Guid::ZERO,
+            })
+        }
     }
 }

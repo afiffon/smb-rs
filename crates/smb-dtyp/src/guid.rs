@@ -1,4 +1,4 @@
-use std::{fmt::Display, io::Cursor, str::FromStr};
+use std::{fmt::Display, str::FromStr};
 
 use binrw::prelude::*;
 use rand::{Rng, rngs::OsRng};
@@ -22,7 +22,7 @@ impl Guid {
         let mut rng = OsRng;
         let mut bytes = [0u8; 16];
         rng.fill(&mut bytes);
-        Self::try_from(&bytes).unwrap()
+        Self::from(bytes)
     }
 
     /// The maximum possible GUID value (all bits set to 1).
@@ -31,7 +31,7 @@ impl Guid {
     pub const fn parse_uuid(s: &str) -> Result<Guid, &'static str> {
         use super::util::parse_byte;
         let b = s.as_bytes();
-        let so = if b[0] == b'{' && b[b.len() - 1] == b'}' {
+        let so = if !b.is_empty() && b[0] == b'{' && b[b.len() - 1] == b'}' {
             if s.len() != 38 {
                 return Err("Invalid UUID format");
             }
@@ -81,12 +81,7 @@ impl Guid {
 
     /// Returns the GUID as a `u128` value.
     pub fn as_u128(&self) -> u128 {
-        let mut bytes = [0u8; 16];
-        {
-            let mut cursor = Cursor::new(&mut bytes[..]);
-            self.write(&mut cursor).unwrap();
-        }
-        u128::from_le_bytes(bytes)
+        u128::from_le_bytes((*self).into())
     }
 }
 
@@ -99,6 +94,12 @@ impl Guid {
 /// let guid = make_guid!("065eadf1-6daf-1543-b04f-10e69084c9ae");
 /// assert_eq!(guid.to_string(), "065eadf1-6daf-1543-b04f-10e69084c9ae");
 /// ```
+///
+/// # Panics
+///
+/// Panics if the string is not a valid GUID. In a `const` context this is a
+/// compile error. For strings that are not literals, use [`str::parse`]
+/// (`Guid`'s [`FromStr`](std::str::FromStr)), which returns an error instead.
 #[macro_export]
 macro_rules! guid {
     ($s:expr) => {{
@@ -113,26 +114,37 @@ macro_rules! guid {
 /// Prefer `make_guid!` when constructing GUIDs in SMB filesystem contexts.
 pub use guid as make_guid;
 
+/// Reads the wire layout: three little-endian integers, then 8 bytes.
 impl From<[u8; 16]> for Guid {
-    fn from(value: [u8; 16]) -> Self {
-        Self::try_from(&value).unwrap()
+    fn from(b: [u8; 16]) -> Self {
+        Guid(
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            u16::from_le_bytes([b[4], b[5]]),
+            u16::from_le_bytes([b[6], b[7]]),
+            [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
+        )
     }
 }
 
+/// Never fails; kept for compatibility. Prefer [`Guid::from`].
 impl TryFrom<&[u8; 16]> for Guid {
     type Error = binrw::Error;
 
     fn try_from(value: &[u8; 16]) -> Result<Self, Self::Error> {
-        let mut cursor = Cursor::new(value);
-        Guid::read(&mut cursor)
+        Ok(Guid::from(*value))
     }
 }
 
+/// Writes the wire layout, the inverse of `From<[u8; 16]> for Guid`.
 impl From<Guid> for [u8; 16] {
     fn from(val: Guid) -> Self {
-        let mut cursor = Cursor::new(Vec::new());
-        val.write(&mut cursor).unwrap();
-        cursor.into_inner().try_into().unwrap()
+        let Guid(a, b, c, d) = val;
+        let mut bytes = [0u8; 16];
+        bytes[0..4].copy_from_slice(&a.to_le_bytes());
+        bytes[4..6].copy_from_slice(&b.to_le_bytes());
+        bytes[6..8].copy_from_slice(&c.to_le_bytes());
+        bytes[8..16].copy_from_slice(&d);
+        bytes
     }
 }
 
@@ -199,7 +211,33 @@ mod tests {
         );
     }
 
+    #[test]
+    pub fn test_guid_parse_malformed_is_err() {
+        for s in [
+            "",
+            "{",
+            "}",
+            "{}",
+            "é",
+            // Non-ASCII, with the length of a braced/unbraced GUID in bytes.
+            "{é65eadf1-6daf-1543-b04f-10e69084c9a}",
+            "é65eadf1-6daf-1543-b04f-10e69084c9a",
+            "065eadf1é6daf-1543-b04f-10e69084c9a",
+        ] {
+            assert!(s.parse::<Guid>().is_err(), "{s:?} should not parse");
+        }
+    }
+
     test_binrw! {
         Guid: PARSED_GUID_VALUE => TEST_GUID_BYTES
+    }
+
+    /// The byte-array conversions match the binrw wire layout.
+    #[test]
+    pub fn test_guid_bytes_match_wire_layout() {
+        let bytes: [u8; 16] = hex_to_u8_array! {TEST_GUID_BYTES}.try_into().unwrap();
+        assert_eq!(Guid::from(bytes), PARSED_GUID_VALUE);
+        assert_eq!(<[u8; 16]>::from(PARSED_GUID_VALUE), bytes);
+        assert_eq!(PARSED_GUID_VALUE.as_u128(), u128::from_le_bytes(bytes));
     }
 }

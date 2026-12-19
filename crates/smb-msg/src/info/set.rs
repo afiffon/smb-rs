@@ -1,6 +1,6 @@
 //! Set Info Request/Response messages and related types.
 
-use crate::FileId;
+use crate::{FileId, SmbMsgError};
 
 use super::{NullByte, common::*};
 #[cfg(feature = "server")]
@@ -83,37 +83,80 @@ impl From<SetFileSystemInfoClass> for SetInfoClass {
     }
 }
 
-impl SetInfoData {
-    /// Creates a SetInfoRequest from this data with the specified parameters.
-    ///
-    /// Validates that the info class and data combination are compatible before
-    /// creating the request structure.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the info class and data type combination is invalid
-    /// (e.g., File class with FileSystem data).
-    pub fn to_req(
-        self,
-        info_class: SetInfoClass,
-        file_id: FileId,
-        additional_info: AdditionalInfo,
-    ) -> SetInfoRequest {
-        // Validate the info class and data combination
-        // to ensure they are compatible.
-        match (&info_class, &self) {
-            (SetInfoClass::File(_), SetInfoData::File(_)) => {}
-            (SetInfoClass::FileSystem(_), SetInfoData::FileSystem(_)) => {}
-            (SetInfoClass::Security(_), SetInfoData::Security(_)) => {}
-            (SetInfoClass::Quota(_), SetInfoData::Quota(_)) => {}
-            _ => panic!("Invalid info class and data combination"),
-        }
+/// Serializes the value. Fails if it does not fit its wire format, for
+/// example a length that overflows its length field.
+impl TryFrom<SetFileInfo> for RawSetInfoData<SetFileInfo> {
+    type Error = SmbMsgError;
 
-        SetInfoRequest {
-            info_class,
+    fn try_from(value: SetFileInfo) -> Result<Self, Self::Error> {
+        Self::serialize(value)
+    }
+}
+
+/// Serializes the value. Fails if it does not fit its wire format.
+impl TryFrom<SetFileSystemInfo> for RawSetInfoData<SetFileSystemInfo> {
+    type Error = SmbMsgError;
+
+    fn try_from(value: SetFileSystemInfo) -> Result<Self, Self::Error> {
+        Self::serialize(value)
+    }
+}
+
+/// Constructors that take the info class from the data, so the class and
+/// the data can't disagree.
+impl SetInfoRequest {
+    /// Sets file information (`SMB2_0_INFO_FILE`); the class is `info`'s own.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `info` does not fit its wire format, for example a
+    /// length that overflows its length field.
+    pub fn file(info: SetFileInfo, file_id: FileId) -> Result<Self, SmbMsgError> {
+        Ok(Self {
+            info_class: SetInfoClass::File(info.class()),
+            additional_information: AdditionalInfo::new(),
+            file_id,
+            data: RawSetInfoData::try_from(info)?.into(),
+        })
+    }
+
+    /// Sets file system information (`SMB2_0_INFO_FILESYSTEM`); the class is
+    /// `info`'s own.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `info` does not fit its wire format.
+    pub fn file_system(info: SetFileSystemInfo, file_id: FileId) -> Result<Self, SmbMsgError> {
+        Ok(Self {
+            info_class: SetInfoClass::FileSystem(info.class()),
+            additional_information: AdditionalInfo::new(),
+            file_id,
+            data: RawSetInfoData::try_from(info)?.into(),
+        })
+    }
+
+    /// Sets a security descriptor (`SMB2_0_INFO_SECURITY`). `additional_info`
+    /// says which parts of it to set.
+    pub fn security(
+        info: SecurityDescriptor,
+        additional_info: AdditionalInfo,
+        file_id: FileId,
+    ) -> Self {
+        Self {
+            info_class: SetInfoClass::Security(NullByte::default()),
             additional_information: additional_info,
             file_id,
-            data: self,
+            data: info.into(),
+        }
+    }
+
+    /// Sets quota information (`SMB2_0_INFO_QUOTA`).
+    pub fn quota(info: ChainedItemList<FileQuotaInformation>, file_id: FileId) -> Self {
+        Self {
+            info_class: SetInfoClass::Quota(NullByte::default()),
+            additional_information: AdditionalInfo::new(),
+            file_id,
+            data: info.into(),
         }
     }
 }
@@ -137,11 +180,11 @@ mod tests {
     test_request! {
         SetInfo {
             info_class: SetInfoClass::File(SetFileInfoClass::RenameInformation),
-            data: SetInfoData::from(RawSetInfoData::from(SetFileInfo::RenameInformation(FileRenameInformation {
+            data: SetInfoData::from(RawSetInfoData::try_from(SetFileInfo::RenameInformation(FileRenameInformation {
                 replace_if_exists: false.into(),
                 root_directory: 0,
                 file_name: "hello\\myNewFile.txt".into(),
-            }))),
+            })).unwrap()),
             file_id: make_guid!("00000042-000e-0000-0500-10000e000000").into(),
             additional_information: AdditionalInfo::new(),
         } => "2100010a3a0000006000000000000000420000000e000000050010000e0000000000000000000000000000000000000026000000680065006c006c006f005c006d0079004e0065007700460069006c0065002e00740078007400"
@@ -149,5 +192,25 @@ mod tests {
 
     test_binrw_response! {
         struct SetInfoResponse {} => "0200"
+    }
+
+    /// The typed constructors take the class from the data.
+    #[test]
+    fn constructors_take_the_class_from_the_data() {
+        let rename = SetFileInfo::RenameInformation(FileRenameInformation {
+            replace_if_exists: false.into(),
+            root_directory: 0,
+            file_name: "a".into(),
+        });
+        let req = SetInfoRequest::file(rename, FileId::EMPTY).unwrap();
+        assert_eq!(
+            req.info_class,
+            SetInfoClass::File(SetFileInfoClass::RenameInformation)
+        );
+        assert_eq!(req.data.info_type(), InfoType::File);
+
+        let req = SetInfoRequest::quota(Default::default(), FileId::EMPTY);
+        assert_eq!(req.info_class, SetInfoClass::Quota(Default::default()));
+        assert_eq!(req.data.info_type(), InfoType::Quota);
     }
 }

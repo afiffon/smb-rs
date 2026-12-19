@@ -168,8 +168,10 @@ impl Transformer {
             msg.message.write(&mut Cursor::new(buffer))?;
         }
         // Additional data, if any
-        if msg.additional_data.as_ref().is_some_and(|d| !d.is_empty()) {
-            outgoing_data.add_shared(msg.additional_data.unwrap().clone());
+        if let Some(additional_data) = msg.additional_data.take()
+            && !additional_data.is_empty()
+        {
+            outgoing_data.add_shared(additional_data);
         }
 
         // 1. Sign
@@ -214,8 +216,7 @@ impl Transformer {
                 if let Some(compress) = &rconfig.compress {
                     // Build a vector of the entire data. In the future, this may be optimized to avoid copying.
                     // currently, there's not chained compression, and copy will occur anyway.
-                    outgoing_data.consolidate();
-                    let compressed = compress.0.compress(outgoing_data.first().unwrap())?;
+                    let compressed = compress.0.compress(outgoing_data.consolidate())?;
 
                     let mut compressed_result = IoVec::default();
                     let write_compressed =
@@ -291,29 +292,36 @@ impl Transformer {
         };
 
         // 2. Decompress
-        debug_assert!(!matches!(message, Response::Encrypted(_)));
-        let (message, raw) = if let Response::Compressed(compressed_message) = message {
-            let rconfig = self.config.read().await?;
-            form.compressed = true;
-            match &rconfig.compress {
-                Some(compress) => compress.1.decompress(&compressed_message)?,
-                None => {
-                    return Err(crate::Error::TranformFailed(TransformError {
-                        outgoing: false,
-                        phase: TransformPhase::CompressDecompress,
-                        session_id: None,
-                        why: "Compression is requested, but no decompressor is set up!",
-                        msg_id: None,
-                    }));
+        // A decrypted message may be compressed, but not encrypted again (MS-SMB2 3.2.5.1.1).
+        // The decompressor only accepts a plain message as its output.
+        let (mut message, raw) = match message {
+            Response::Plain(message) => (message, raw),
+            Response::Compressed(compressed_message) => {
+                let rconfig = self.config.read().await?;
+                form.compressed = true;
+                match &rconfig.compress {
+                    Some(compress) => compress.1.decompress(&compressed_message)?,
+                    None => {
+                        return Err(crate::Error::TranformFailed(TransformError {
+                            outgoing: false,
+                            phase: TransformPhase::CompressDecompress,
+                            session_id: None,
+                            why: "Compression is requested, but no decompressor is set up!",
+                            msg_id: None,
+                        }));
+                    }
                 }
             }
-        } else {
-            (message, raw)
-        };
-
-        let mut message = match message {
-            Response::Plain(message) => message,
-            _ => panic!("Unexpected message type"),
+            // Only reachable after decryption: an encrypted message was decrypted above.
+            Response::Encrypted(encrypted_message) => {
+                return Err(crate::Error::TranformFailed(TransformError {
+                    outgoing: false,
+                    phase: TransformPhase::EncryptDecrypt,
+                    session_id: Some(encrypted_message.header.session_id),
+                    why: "Decrypted message is itself an encrypted message!",
+                    msg_id: None,
+                }));
+            }
         };
 
         let iovec = IoVec::from(raw);
@@ -469,4 +477,64 @@ pub enum TransformPhase {
     CompressDecompress,
     /// Encryption and decryption.
     EncryptDecrypt,
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: its `maybe_async::*` would make `#[test]` ambiguous in sync builds.
+    use super::{Transformer, TransformerConfig};
+    use crate::compression::tests::captured_chained_read_response;
+    use crate::compression::{CompressionError, Compressor, Decompressor};
+    use crate::sync_helpers::RwLock;
+    use binrw::BinWrite;
+    use smb_msg::*;
+    use std::io::Cursor;
+
+    /// A compressed message whose decompressed bytes are another compressed message
+    /// must be rejected with an error, not a panic.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_incoming_nested_compressed_message_is_error() {
+        let caps = CompressionCapabilities {
+            flags: CompressionCapsFlags::new().with_chained(true),
+            compression_algorithms: vec![CompressionAlgorithm::None],
+        };
+        let transformer = Transformer {
+            config: RwLock::new(TransformerConfig {
+                compress: Some((Compressor::new(&caps), Decompressor::new(&caps))),
+                negotiated: true,
+            }),
+            ..Default::default()
+        };
+
+        let mut inner = Cursor::new(Vec::new());
+        captured_chained_read_response().write(&mut inner).unwrap();
+        let inner = inner.into_inner();
+        assert_eq!(&inner[..4], b"\xfcSMB");
+
+        // The outer message decompresses (algorithm None) to the inner compressed message.
+        let outer = CompressedMessage::Chained(CompressedChainedMessage {
+            original_size: inner.len() as u32,
+            items: vec![CompressedChainedItem {
+                compression_algorithm: CompressionAlgorithm::None,
+                flags: 0,
+                original_size: None,
+                payload_data: inner,
+            }],
+        });
+        let mut outer_bytes = Cursor::new(Vec::new());
+        outer.write(&mut outer_bytes).unwrap();
+
+        let result = transformer
+            .transform_incoming(outer_bytes.into_inner())
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(crate::Error::CompressionError(
+                    CompressionError::InvalidDecompressedMessage
+                ))
+            ),
+            "{result:?}"
+        );
+    }
 }

@@ -25,7 +25,13 @@ impl MessageEncryptor {
         message: &mut IoVec,
         session_id: u64,
     ) -> crate::Result<EncryptedHeader> {
-        debug_assert!(session_id != 0);
+        // The transform header names the session whose key encrypted the message
+        // (MS-SMB2 2.2.41, 3.2.4.1.8); 0 is not a session ID.
+        if session_id == 0 {
+            return Err(crate::Error::InvalidArgument(
+                "session_id 0 is not a session: expected a non-zero session ID".into(),
+            ));
+        }
 
         // Serialize message:
         let mut header = EncryptedHeader {
@@ -35,13 +41,11 @@ impl MessageEncryptor {
             session_id,
         };
 
-        message.consolidate();
+        let consolidated = message.consolidate();
 
-        let result = self.algo.encrypt(
-            message.first_mut().unwrap(),
-            &header.aead_bytes(),
-            &header.nonce,
-        )?;
+        let result = self
+            .algo
+            .encrypt(consolidated, &header.aead_bytes(), &header.nonce)?;
 
         header.signature = result.signature;
 
@@ -102,5 +106,29 @@ impl Clone for MessageDecryptor {
         MessageDecryptor {
             algo: self.algo.clone_box(),
         }
+    }
+}
+
+#[cfg(all(test, feature = "encrypt_aes128gcm"))]
+mod tests {
+    use super::*;
+    use smb_msg::EncryptionCipher;
+    use smb_transport::IoVecBuf;
+
+    fn encryptor() -> MessageEncryptor {
+        MessageEncryptor::new(
+            crypto::make_encrypting_algo(EncryptionCipher::Aes128Gcm, &[0x42; 16]).unwrap(),
+        )
+    }
+
+    /// Session ID 0 names no session: an error, not a debug-build panic.
+    #[test]
+    fn test_encrypt_session_id_zero() {
+        let mut message = IoVec::from(vec![IoVecBuf::from(vec![0x4, 0x0, 0x0, 0x0])]);
+        let result = encryptor().encrypt_message(&mut message, 0);
+        assert!(
+            matches!(result, Err(crate::Error::InvalidArgument(_))),
+            "{result:?}"
+        );
     }
 }

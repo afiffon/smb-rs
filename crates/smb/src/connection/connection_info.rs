@@ -50,6 +50,25 @@ pub struct NegotiatedProperties {
     pub dialect_rev: Dialect,
 }
 
+impl NegotiatedProperties {
+    /// Returns the buffer size to request in a transaction-sized message (for
+    /// example QUERY_DIRECTORY or QUERY_INFO): `requested`, or the server's
+    /// [`max_transact_size`](Self::max_transact_size) if that is smaller.
+    ///
+    /// The server fails a request whose output buffer length exceeds
+    /// MaxTransactSize (MS-SMB2 3.3.5.18, 3.3.5.20). Logs a warning when the
+    /// size is reduced.
+    pub fn clamp_transact_size(&self, requested: u32) -> u32 {
+        let max_transact_size = self.max_transact_size;
+        if requested > max_transact_size {
+            log::warn!(
+                "Requested transaction size (0x{requested:x}) exceeds max transaction size, clamping to 0x{max_transact_size:x}",
+            );
+        }
+        requested.min(max_transact_size)
+    }
+}
+
 /// This struct is initalized once a connection is established and negotiated.
 /// It contains all the information about the connection.
 #[derive(Debug)]

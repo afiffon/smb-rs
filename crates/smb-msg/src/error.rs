@@ -50,7 +50,7 @@ pub struct ErrorResponseContext {
     /// An identifier for the error context
     pub error_id: ErrorId,
     /// Variable-length error data formatted according to the ErrorId
-    #[br(count = _error_data_length)]
+    #[br(parse_with = read_bytes_exact, args(u64::from(_error_data_length)))]
     pub error_data: Vec<u8>,
 }
 
@@ -66,29 +66,19 @@ impl ErrorResponseContext {
     /// Interprets the error data as a u32, if possible.
     /// Returns an error if the data length is not 4 bytes.
     pub fn as_u32(&self) -> crate::Result<u32> {
-        if self.error_data.len() == std::mem::size_of::<u32>() {
-            Ok(u32::from_le_bytes(
-                self.error_data.as_slice().try_into().unwrap(),
-            ))
-        } else {
-            Err(crate::SmbMsgError::InvalidData(
-                "Invalid error data length for u32".into(),
-            ))
-        }
+        let bytes = self.error_data.as_slice().try_into().map_err(|_| {
+            crate::SmbMsgError::InvalidData("Invalid error data length for u32".into())
+        })?;
+        Ok(u32::from_le_bytes(bytes))
     }
 
     /// Interprets the error data as a u64, if possible.
     /// Returns an error if the data length is not 8 bytes.
     pub fn as_u64(&self) -> crate::Result<u64> {
-        if self.error_data.len() == std::mem::size_of::<u64>() {
-            Ok(u64::from_le_bytes(
-                self.error_data.as_slice().try_into().unwrap(),
-            ))
-        } else {
-            Err(crate::SmbMsgError::InvalidData(
-                "Invalid error data length for u64".into(),
-            ))
-        }
+        let bytes = self.error_data.as_slice().try_into().map_err(|_| {
+            crate::SmbMsgError::InvalidData("Invalid error data length for u64".into())
+        })?;
+        Ok(u64::from_le_bytes(bytes))
     }
 }
 

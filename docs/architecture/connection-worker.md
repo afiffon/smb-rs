@@ -100,8 +100,10 @@ SmbTransport / SmbTransportRead / SmbTransportWrite  (crates/smb-transport/src/t
    `WorkerImpl::start(transport, self.config.timeout())` (`connection.rs:233`).
    From here on the worker owns the transport.
 3. The worker is stored in `ConnectionMessageHandler.worker`
-   (`OnceCell<Arc<WorkerImpl>>`, `connection.rs:555`). SMB2 negotiate runs
-   through it. Then `negotaite_complete` (sic) configures the `Transformer`,
+   (`OnceCell<Arc<WorkerImpl>>`, `connection.rs:555`). `connect` takes
+   `&self`, so concurrent calls can all pass its "Already connected" check;
+   the first to set the cell keeps its worker, and the others stop theirs and
+   return `InvalidState`. SMB2 negotiate runs through it. Then `negotaite_complete` (sic) configures the `Transformer`,
    and unless `single_threaded`, the notification job is started
    (`connection.rs:500-505`).
 
@@ -163,8 +165,10 @@ parallel mode, each call registers a new waiter for the same `msg_id`.
 
 - State: `transport: Mutex<OnceLock<Box<dyn SmbTransport>>>`, `transformer`,
   `timeout` (`:16-23`).
-- `start` (`:26-33`): `transport.set_read_timeout(timeout)`, so the connection
-  timeout **is** the socket read timeout. It does not split the transport and
+- `start` (`:26-33`): `transport.set_read_timeout(..)` with the connection
+  timeout, so the connection timeout **is** the socket read timeout.
+  `socket_read_timeout` maps `Duration::ZERO` and `Duration::MAX` to `None`
+  (no timeout); a receive with its own timeout maps it the same way. It does not split the transport and
   starts no threads.
 - `send` (`:43-61`): transforms, locks the transport, and calls
   `transport.send()` inline.
@@ -381,6 +385,12 @@ is set or the channel disconnects). The notification path does not use
   and awaits both. Cancelling alone ends the loops; the handle closes the
   connection at once, as in the threaded backend, instead of when the send
   loop next runs. It does not use a sentinel message and has no `unwrap`.
+- `cancel`: the plain (non-async) first half of `stop`: sets `stopped`,
+  cancels the token and closes the connection, without joining the loops.
+  `ParallelWorker::stop_without_runtime` (`async_backend.rs`) calls it when
+  `ConnectionMessageHandler` is dropped where there is no Tokio runtime
+  (`sync_helpers::with_current_runtime` fails), since spawning `stop()` there panics. The
+  loops end when their runtime next runs them, or are dropped with it.
 
 ## 7. Transport layer: `crates/smb-transport`
 
@@ -411,12 +421,15 @@ The traits:
 - `SmbTransportWrite`: the required methods are `send_raw(&[u8])` and
   `shutdown()`. The provided `send(&IoVec)` writes a 4-byte
   `SmbTcpMessageHeader` (`stream_protocol_length = data.total_size()`), then
-  each iovec buffer.
+  each iovec buffer. A message larger than `SmbTcpMessageHeader::MAX_LENGTH`
+  (16 MiB - 1, the 24-bit field) is `TransportError::MessageTooLarge`.
 - `SmbTransportRead`: the required method is `receive_exact(&mut [u8])`.
   The provided `receive()` reads the 4-byte header with `receive_exact`,
-  allocates `stream_protocol_length` bytes, and `receive_exact`s the body.
-  The sync-only required method is `set_read_timeout(Duration)`, after the
-  shared methods.
+  then `receive_exact`s the body into a buffer that starts at 1 MiB
+  (`PREALLOC_LIMIT`, from smb-dtyp) and at most doubles per read, so a bogus
+  length doesn't allocate 16 MiB up front. The sync-only required method is
+  `set_read_timeout(Option<Duration>)`, after the shared methods: `None` is no
+  timeout and `Some(Duration::ZERO)` an error, as for `std::net::TcpStream`.
 - `SmbTransportReadExt` provides `receive` on `dyn SmbTransportRead` and
   `dyn SmbTransport` objects. `SmbTransportWriteExt` declares
   `send(&[u8])`, which sends a message with its transport header.
@@ -470,7 +483,7 @@ length, and all later messages are misparsed.
   register with tokio: it only calls `shutdown`, and tokio's reactor then
   wakes the pending read and write. NetBIOS delegates to it.
 - `set_read_timeout` (sync) calls
-  `reader.set_read_timeout(Some(timeout))` on the read half. Because of
+  `reader.set_read_timeout(timeout)` on the read half. Because of
   `try_clone`, this is the same socket as the write half.
 - `split` moves `reader` and `writer` into two new
   `TcpTransport`s.
@@ -509,12 +522,14 @@ is dropped. `receive_exact` and `send_raw` are
 | Timeout | Source | Where it applies |
 | --- | --- | --- |
 | Connection timeout | `ConnectionConfig.timeout`, default `DEFAULT_TIMEOUT = 10 s` (`crates/smb/src/connection/config.rs:107-111`, `:181`, `:223-225`). `0` means wait forever. | (1) TCP/QUIC connect (`make_transport(..., timeout)`). (2) Worker default per-receive wait: `ParallelWorker.timeout` (`base.rs:225`, used at `:306-308`). (3) `single_threaded`: the socket read timeout (`single_worker.rs:27`). |
-| Per-receive timeout | `ReceiveOptions.timeout` (`crates/smb/src/msg_handler.rs:224-226`) | Overrides (2) in parallel mode. `unimplemented!` in `SingleWorker`. `Directory::watch*` sets it, sometimes to `Duration::MAX`. |
+| Per-receive timeout | `ReceiveOptions.timeout` (`crates/smb/src/msg_handler.rs:224-226`) | Overrides (2) in parallel mode. In `SingleWorker` it is the socket read timeout for that receive, and the connection timeout is set back afterwards. `Directory::watch*` sets it, sometimes to `Duration::MAX`. |
 
 Note: `std::net::TcpStream::set_read_timeout(Some(Duration::ZERO))` returns an
-`InvalidInput` error (documented `std` behavior). `SingleWorker::start` passes
-the connection timeout straight through, so a `0` ("forever") timeout looks
-incompatible with `single_threaded` on TCP. This has not been tested.
+`InvalidInput` error (documented `std` behavior). `SingleWorker` maps a `0`
+("forever") or `Duration::MAX` timeout to `None` before it reaches the socket
+(`socket_read_timeout`); `worker.rs`'s
+`receive_with_timeout_overrides_the_connection_timeout` covers both in every
+mode.
 
 ## 9. Shutdown, stop, and Drop
 
@@ -522,11 +537,13 @@ Entry points:
 
 - `Connection::close()` (`connection.rs:178-183`) calls `worker.stop()`.
 - `Drop for ConnectionMessageHandler`:
-  - sync (`connection.rs:852-861`): `stop_notify()` (not in
-    `single_threaded`), then `worker.stop().ok()` **inline in `drop`**.
-  - async (`connection.rs:864-878`): `stop_notify()`, then
-    `tokio::task::spawn(async move { worker.stop().await.ok() })`. That call
-    requires a running tokio runtime at drop time.
+  - sync: `stop_notify()` (not in `single_threaded`), then `worker.stop()`
+    **inline in `drop`**, logging an error.
+  - async: `stop_notify()`, then, through
+    `sync_helpers::with_current_runtime`, spawns `stop()` on a clone of the
+    worker `Arc`. Where there is no runtime it keeps the original `Arc` and
+    calls `stop_without_runtime()` instead, which cancels the loops without
+    awaiting them.
 - `ParallelWorker::stop` (`base.rs`): calls `stop_and_fail_waiters()`
   (sets `ParallelWorker.stopped` and fails every waiter), `take()`s the backend (a second call returns
   `InvalidState("No backend present for worker.")`), then calls
@@ -547,7 +564,8 @@ reading) is ended from outside.
    `ConnectionStopped`. The backend was already stopped, so the loops exit
    quietly; the receive loop calls `stop_and_fail_waiters()`, and the send
    loop calls `wtransport.shutdown()`, which is a no-op now.
-5. Both threads are joined.
+5. Both threads are joined with `sync_helpers::join_all`, which joins the
+   send thread even if the receive thread panicked.
 
 `AsyncBackend`:
 
@@ -591,7 +609,7 @@ Stop caused by the connection dying (no user stop):
 | `Error::TransportError(TransportError::ConnectTimeout(d))` | Connecting timed out. |
 | `Error::TransportError(TransportError::IoError(e))` | Any other socket error. |
 | `Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, d)` | A response wait timed out (`wait_on_waiter`, or a socket read timeout in `SingleWorker`). |
-| `Error::JoinError` (`:89-95`) | tokio `JoinError` (async) or `String` (sync) from joining loop tasks or threads. |
+| `Error::JoinError` | tokio `JoinError` (async) from joining loop tasks, or (sync) `{ threads: sync_helpers::ThreadGroupTag::WorkerThreads, failed, total }` from `sync_helpers::join_all`, which joins every thread before it reports how many panicked. |
 | `Error::UnexpectedMessageId(got, exp)` | `SingleWorker` received a response other than the one it expected. |
 | `Error::MessageProcessingError(_)` | Includes "Failed to send message to awaiting task" (waiter already gone) and "Empty message cannot be sent". |
 
@@ -680,8 +698,6 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
   ever waits for stays in `pending` forever.
 - `Worker::receive` panics if the async flag is set without an `async_id`
   (`worker_trait.rs:120`).
-- `negotaite_complete` `unwrap`s the transformer result
-  (`worker_trait.rs:182`).
 - The `connection/README.md` diagram names methods (`do_send`, `do_receive`)
   that do not exist. The real names are listed in this document.
 
@@ -696,6 +712,7 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
 | `slow_responses_keep_framing` (#207), `stop_on_an_idle_connection_returns_promptly`, `closed_connection_fails_fast_and_stops_cleanly` (#208): a real worker over a loopback socket | `connection/worker.rs` | all three |
 | `stop_and_close_release_waiters_and_end_both_loops`: a table of cases over a loopback socket. User stop when idle, mid-header, mid-body, and with a send blocked on a peer that doesn't read; server FIN mid-header, mid-body, and later; server RST. Each case checks that a waiting request gets `ConnectionStopped`, that `stop()` and the waiting request return within 2 s (the initial send and `queue_blocking_send` are awaited without that deadline), and that both loops end (before `stop()` when the server closed) | `parallel/tests.rs` | async + multi_threaded |
 | `concurrent_stops` (two `stop()`s at once, on an open connection and racing a server close: one `Ok`, one `InvalidState`), `drop_without_stop` (the loops still end once the server closes, and the worker and backend are freed: no reference cycle) | `parallel/tests.rs` | async + multi_threaded |
+| `test_concurrent_connect_is_invalid_state` (#215): two concurrent `connect()` calls against a loopback server that answers the SMB1 negotiate only after both arrive; one gets `InvalidState`, neither panics | `connection.rs` | all three |
 | `closed_response_channel_is_a_typed_disconnect`, `response_timeout_is_distinct_from_disconnect` | `parallel/tests.rs` | async + multi_threaded |
 | `pauses_keep_message_framing`, `shutdown_wakes_a_blocked_read`, `io_error_kinds_map_to_explicit_errors`, `read_timeout_needs_a_configured_timeout` (sync), `shutdown_handle_wakes_a_blocked_read_and_write` | `crates/smb-transport/src/tcp/transport.rs` | transport sync / async |
 | `transport_errors_convert_to_one_error_per_condition`, `io_adapters_preserve_categories_and_typed_causes` | `crates/smb/src/error.rs` | all |

@@ -95,12 +95,11 @@ where
         endian: binrw::Endian,
         args: Self::Args<'_>,
     ) -> BinResult<()> {
-        self.pos
-            .set(writer.stream_position()?)
-            .map_err(|_| binrw::error::Error::Custom {
-                pos: writer.stream_position().unwrap(),
-                err: Box::new("PosMarker has already been written to"),
-            })?;
+        let pos = writer.stream_position()?;
+        self.pos.set(pos).map_err(|_| binrw::error::Error::Custom {
+            pos,
+            err: Box::new("PosMarker has already been written to"),
+        })?;
         T::default().write_options(writer, endian, args)
     }
 }
@@ -125,11 +124,12 @@ where
         W: binrw::io::Write + binrw::io::Seek,
     {
         let return_to = writer.stream_position()?;
-        writer.seek(SeekFrom::Start(self.get_pos()?))?;
+        let pos = self.get_pos()?;
+        writer.seek(SeekFrom::Start(pos))?;
         value
             .try_into()
             .map_err(|_| binrw::error::Error::Custom {
-                pos: self.get_pos().unwrap(),
+                pos,
                 err: Box::new("Error converting value to T"),
             })?
             .write_options(writer, endian, ())?;
@@ -654,5 +654,43 @@ where
             .field("pos", &self.pos)
             .field("value", &self.value)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use binrw::{BinWriterExt, binwrite, io::Cursor};
+
+    use super::*;
+
+    /// A u16 size followed by the data it measures, the way messages use
+    /// [`PosMarker::write_size`] for their length fields.
+    #[binwrite]
+    #[bw(little)]
+    struct SizedData {
+        #[bw(calc = PosMarker::default())]
+        size: PosMarker<u16>,
+        #[bw(write_with = PosMarker::write_size, args(&size))]
+        data: Vec<u8>,
+    }
+
+    fn write(len: usize) -> BinResult<Vec<u8>> {
+        let mut cursor = Cursor::new(Vec::new());
+        cursor.write_le(&SizedData { data: vec![0; len] })?;
+        Ok(cursor.into_inner())
+    }
+
+    #[test]
+    fn length_at_field_max_is_written() {
+        let bytes = write(u16::MAX as usize).unwrap();
+        assert_eq!(bytes[..2], [0xff, 0xff]);
+    }
+
+    /// A size one past the field's range is an error, not a truncated
+    /// value or a panic (#215). Messages rely on this instead of testing
+    /// it per message (#251).
+    #[test]
+    fn length_past_field_max_is_error() {
+        assert!(write(u16::MAX as usize + 1).is_err());
     }
 }

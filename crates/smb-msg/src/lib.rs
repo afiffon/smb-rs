@@ -45,6 +45,10 @@ pub use query_dir::*;
 pub use session_setup::*;
 pub use tree_connect::*;
 
+/// The most bytes a reader preallocates for a length read from the wire.
+/// Defined in smb-dtyp, whose own parsers need it.
+pub use smb_dtyp::binrw_util::helpers::PREALLOC_LIMIT;
+
 #[cfg(test)]
 mod test;
 #[cfg(test)]

@@ -13,7 +13,7 @@ use crate::{
     Error,
     connection::connection_info::ConnectionInfo,
     msg_handler::{
-        AsyncMessageIds, HandlerReference, IncomingMessage, MessageHandler, OutgoingMessage,
+        AsyncIds, HandlerReference, IncomingMessage, MessageHandler, OutgoingMessage,
         ReceiveOptions, SendMessageResult,
     },
     tree::TreeMessageHandler,
@@ -234,8 +234,8 @@ impl Resource {
             handler: ResourceMessageHandle::new(upstream),
             open: AtomicBool::new(true),
             _file_id: response.file_id,
-            created: response.creation_time.date_time(),
-            modified: response.last_write_time.date_time(),
+            created: response.creation_time.into(),
+            modified: response.last_write_time.into(),
             access,
             share_type,
             conn_info: conn_info.clone(),
@@ -253,8 +253,20 @@ impl Resource {
             }),
         };
 
+        // An open this client can't use is closed on the server before failing.
+        let mut rejection = None;
         #[cfg(feature = "posix")]
         if create_args.posix_mode.is_some() && handle.posix_info.is_none() {
+            rejection = Some(Error::UnsupportedOperation(
+                "Server did not acknowledge the POSIX create context".into(),
+            ));
+        }
+        if share_type == ShareType::Print && !is_dir {
+            rejection = Some(Error::UnsupportedOperation(format!(
+                "Printer resources are not supported (opened '{name}' on a print share)"
+            )));
+        }
+        if let Some(rejection) = rejection {
             let upstream = upstream.clone();
             let cleanup = async move {
                 if let Err(error) = handle.close().await {
@@ -262,14 +274,12 @@ impl Resource {
                     // without resending an uncertain FileId.
                     if let Err(disconnect_error) = upstream.disconnect().await {
                         log::warn!(
-                            "Failed to disconnect tree after POSIX cleanup: {disconnect_error}"
+                            "Failed to disconnect tree after closing a rejected open: {disconnect_error}"
                         );
                     }
                     return Err(error);
                 }
-                Err(Error::UnsupportedOperation(
-                    "Server did not acknowledge the POSIX create context".into(),
-                ))
+                Err(rejection)
             };
             // Dropping create must not cancel cleanup of a successful server open.
             #[cfg(feature = "async")]
@@ -286,71 +296,73 @@ impl Resource {
             match share_type {
                 ShareType::Disk => Resource::File(File::new(handle, response.endof_file)),
                 ShareType::Pipe => Resource::Pipe(Pipe::new(handle)),
-                ShareType::Print => unimplemented!("Printer resources are not yet implemented"),
+                ShareType::Print => {
+                    unreachable!("non-directory print opens are closed and rejected above")
+                }
             }
         };
         Ok(resource)
     }
-
-    pub fn as_file(&self) -> Option<&File> {
-        match self {
-            Resource::File(f) => Some(f),
-            _ => None,
-        }
-    }
-
-    pub fn as_dir(&self) -> Option<&Directory> {
-        match self {
-            Resource::Directory(d) => Some(d),
-            _ => None,
-        }
-    }
-
-    pub fn is_file(&self) -> bool {
-        self.as_file().is_some()
-    }
-
-    pub fn is_dir(&self) -> bool {
-        self.as_dir().is_some()
-    }
-
-    pub fn unwrap_file(self) -> File {
-        match self {
-            Resource::File(f) => f,
-            _ => panic!("Not a file"),
-        }
-    }
-
-    pub fn unwrap_dir(self) -> Directory {
-        match self {
-            Resource::Directory(d) => d,
-            _ => panic!("Not a directory"),
-        }
-    }
 }
 
-/// Generates TryInto implementations for Resource enum variants.
-macro_rules! make_resource_try_into {
+/// Generates, for each [`Resource`] variant, the `as_*`, `is_*` and `unwrap_*`
+/// accessors and the `TryInto` implementation.
+macro_rules! make_resource_variants {
     (
-        $($t:ident,)+
+        $($t:ident => $name:ident, $what:literal;)+
     ) => {
-        $(
+        pastey::paste! {
+            impl Resource {
+                $(
+                    #[doc = concat!("Returns the [`", stringify!($t), "`] in this resource, or `None` if it is not ", $what, ".")]
+                    pub fn [<as_ $name>](&self) -> Option<&$t> {
+                        match self {
+                            Resource::$t(r) => Some(r),
+                            _ => None,
+                        }
+                    }
 
-impl TryInto<$t> for Resource {
-    type Error = (crate::Error, Self);
+                    #[doc = concat!("Returns whether this resource is ", $what, ".")]
+                    pub fn [<is_ $name>](&self) -> bool {
+                        self.[<as_ $name>]().is_some()
+                    }
 
-    fn try_into(self) -> Result<$t, Self::Error> {
-        match self {
-            Resource::$t(f) => Ok(f),
-            x => Err((Error::InvalidArgument(format!("Not a {}", stringify!($t))), x)),
+                    #[doc = concat!("Returns the [`", stringify!($t), "`] in this resource.")]
+                    ///
+                    /// # Panics
+                    ///
+                    #[doc = concat!("Panics if the resource is not ", $what, ". Use [`TryInto<", stringify!($t), ">`]")]
+                    /// to get an error instead.
+                    pub fn [<unwrap_ $name>](self) -> $t {
+                        match self {
+                            Resource::$t(r) => r,
+                            _ => panic!(concat!("Not ", $what)),
+                        }
+                    }
+                )+
+            }
         }
-    }
-}
+
+        $(
+            impl TryInto<$t> for Resource {
+                type Error = (crate::Error, Self);
+
+                fn try_into(self) -> Result<$t, Self::Error> {
+                    match self {
+                        Resource::$t(r) => Ok(r),
+                        x => Err((Error::InvalidArgument(format!("Not a {}", stringify!($t))), x)),
+                    }
+                }
+            }
         )+
     };
 }
 
-make_resource_try_into!(File, Directory, Pipe,);
+make_resource_variants!(
+    File => file, "a file";
+    Directory => dir, "a directory";
+    Pipe => pipe, "a pipe";
+);
 
 #[cfg(feature = "posix")]
 struct ResourcePosixInfo {
@@ -444,18 +456,16 @@ impl ResourceHandle {
     /// considering both the requested size (if any), the max transaction size,
     /// and the default transaction size.
     ///
-    /// Prints a warning if the requested size exceeds the max transaction size.
+    /// Prints a warning if the requested size exceeds the max transaction size
+    /// (see [`NegotiatedProperties::clamp_transact_size`](crate::connection::connection_info::NegotiatedProperties::clamp_transact_size)).
     fn calc_transact_size(&self, requested: Option<usize>) -> u32 {
-        let max_transact_size = self.conn_info.negotiation.max_transact_size;
+        let negotiation = &self.conn_info.negotiation;
         match requested {
-            Some(requested_length) if requested_length > max_transact_size as usize => {
-                log::warn!(
-                    "Requested transaction size (0x{requested_length:x}) exceeds max transaction size, clamping to 0x{max_transact_size:x}",
-                );
-                max_transact_size
-            }
-            Some(len) => len as u32,
-            None => max_transact_size.min(self.conn_info.config.default_transaction_size()),
+            // A request above u32::MAX is above any max_transact_size too.
+            Some(len) => negotiation.clamp_transact_size(u32::try_from(len).unwrap_or(u32::MAX)),
+            None => negotiation
+                .max_transact_size
+                .min(self.conn_info.config.default_transaction_size()),
         }
     }
 
@@ -487,7 +497,12 @@ impl ResourceHandle {
 
         match result {
             Ok(response) => {
-                let status = response.message.header.status.try_into().unwrap();
+                let status = response
+                    .message
+                    .header
+                    .status
+                    .try_into()
+                    .expect("send_recvo only returns the statuses listed above");
                 match status {
                     Status::Success => {
                         Ok(response.message.content.to_queryinfo()?.parse(info_type)?)
@@ -504,7 +519,9 @@ impl ResourceHandle {
                                 Status::InfoLengthMismatch => {
                                     crate::Result::Ok(ctx.as_u64()? as usize)
                                 }
-                                _ => unreachable!(),
+                                _ => unreachable!(
+                                    "matched BufferOverflow or InfoLengthMismatch above"
+                                ),
                             })
                             .transpose()?;
                         Err(Error::BufferTooSmall {
@@ -518,7 +535,7 @@ impl ResourceHandle {
                         required: None,
                         provided: buffer_length as usize,
                     }),
-                    _ => unreachable!(), // already filtered by send_recvo
+                    _ => unreachable!("send_recvo only returns the statuses listed above"),
                 }
             }
             Err(e) => Err(e),
@@ -529,17 +546,8 @@ impl ResourceHandle {
     ///
     /// Sends a Set Information Request and parses the response.
     #[maybe_async]
-    async fn set_info_common<T>(
-        &self,
-        data: T,
-        cls: SetInfoClass,
-        additional_info: AdditionalInfo,
-    ) -> crate::Result<()>
-    where
-        T: Into<SetInfoData>,
-    {
-        let data = data.into().to_req(cls, self.file_id()?, additional_info);
-        let response = self.send_receive(data.into()).await?;
+    async fn set_info_common(&self, request: SetInfoRequest) -> crate::Result<()> {
+        let response = self.send_receive(request.into()).await?;
         response.message.content.to_setinfo()?;
         Ok(())
     }
@@ -869,12 +877,8 @@ impl ResourceHandle {
     where
         T: SetFileInfoValue,
     {
-        self.set_info_common(
-            RawSetInfoData::from(info.into()),
-            T::CLASS_ID.into(),
-            Default::default(),
-        )
-        .await
+        self.set_info_common(SetInfoRequest::file(info.into(), self.file_id()?)?)
+            .await
     }
 
     /// Sets the file system information for the current file.
@@ -890,12 +894,8 @@ impl ResourceHandle {
             ));
         }
 
-        self.set_info_common(
-            RawSetInfoData::from(info.into()),
-            T::CLASS_ID.into(),
-            Default::default(),
-        )
-        .await
+        self.set_info_common(SetInfoRequest::file_system(info.into(), self.file_id()?)?)
+            .await
     }
 
     /// Sets the file system information for the current file.
@@ -907,11 +907,11 @@ impl ResourceHandle {
         info: SecurityDescriptor,
         additional_info: AdditionalInfo,
     ) -> crate::Result<()> {
-        self.set_info_common(
+        self.set_info_common(SetInfoRequest::security(
             info,
-            SetInfoClass::Security(Default::default()),
             additional_info,
-        )
+            self.file_id()?,
+        ))
         .await
     }
 
@@ -983,13 +983,11 @@ impl ResourceHandle {
 
     #[maybe_async]
     #[inline]
-    pub async fn send_cancel(&self, msg_ids: &AsyncMessageIds) -> crate::Result<SendMessageResult> {
+    /// Sends an SMB2 CANCEL for the pending async request `ids` (MS-SMB2 3.2.4.24).
+    pub async fn send_cancel(&self, ids: AsyncIds) -> crate::Result<SendMessageResult> {
         let mut outgoing_message = OutgoingMessage::new(CancelRequest {}.into());
-        outgoing_message.message.header.message_id = msg_ids.msg_id.load(Ordering::SeqCst);
-        outgoing_message
-            .message
-            .header
-            .to_async(msg_ids.async_id.load(Ordering::SeqCst));
+        outgoing_message.message.header.message_id = ids.msg_id;
+        outgoing_message.message.header.to_async(ids.async_id);
 
         self.handler.sendo(outgoing_message).await
     }
@@ -1065,14 +1063,62 @@ impl Drop for ResourceHandle {
         }
 
         let file_id = self._file_id;
-        let handler = self.handler.clone();
-        log::debug!("Spawning task to close file with ID: {file_id:?}");
-        tokio::task::spawn(async move {
-            if file_id != FileId::EMPTY
-                && let Err(e) = Self::send_close(file_id, &handler).await
-            {
-                log::error!("Error closing file: {e}");
-            }
-        });
+        let spawned = crate::sync_helpers::with_current_runtime(
+            "closing a dropped ResourceHandle",
+            |runtime| {
+                let handler = self.handler.clone();
+                log::debug!("Spawning task to close file with ID: {file_id:?}");
+                runtime.spawn(async move {
+                    if file_id != FileId::EMPTY
+                        && let Err(e) = Self::send_close(file_id, &handler).await
+                    {
+                        log::error!("Error closing file: {e}");
+                    }
+                });
+            },
+        );
+        if let Err(e) = spawned {
+            log::warn!(
+                "ResourceHandle for '{}' ({file_id:?}) was not closed: {e}",
+                self.name
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::session::{
+        ChannelMessageHandler, SessionAndChannel, SessionInfo, SessionMessageHandler,
+    };
+    use crate::sync_helpers::RwLock;
+
+    /// A closed resource handle on an unconnected chain of handlers: enough for calls that
+    /// fail before sending anything, or don't send.
+    #[maybe_async]
+    pub(crate) async fn closed_handle_for_test(name: &str) -> ResourceHandle {
+        let connection = crate::connection::tests::handler_for_test();
+        let session_info = Arc::new(RwLock::new(SessionInfo::new(1)));
+        let setup = Arc::new(RwLock::new(SessionAndChannel::new(1, session_info)));
+        let channel = ChannelMessageHandler::make_for_setup(&setup, &connection)
+            .await
+            .expect("session info is readable");
+        let session =
+            HandlerReference::new(SessionMessageHandler::new(HandlerReference::new(channel)));
+        let tree = crate::tree::tests::handler_for_test(&session);
+        ResourceHandle {
+            name: name.into(),
+            handler: ResourceMessageHandle::new(&tree),
+            open: AtomicBool::new(false),
+            _file_id: FileId::EMPTY,
+            created: PrimitiveDateTime::MIN,
+            modified: PrimitiveDateTime::MIN,
+            share_type: ShareType::Disk,
+            access: FileAccessMask::new(),
+            conn_info: crate::connection::tests::conn_info_for_test(),
+            #[cfg(feature = "posix")]
+            posix_info: None,
+        }
     }
 }
