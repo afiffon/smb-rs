@@ -20,6 +20,13 @@ struct SessionAlgos {
     decryptor: Option<MessageDecryptor>,
 }
 
+impl SessionAlgos {
+    /// Whether the session has both halves of encryption: an encryptor and a decryptor.
+    fn can_encrypt(&self) -> bool {
+        self.encryptor.is_some() && self.decryptor.is_some()
+    }
+}
+
 #[derive(Clone)]
 struct ChannelAlgos {
     signer: MessageSigner,
@@ -341,18 +348,12 @@ impl SessionInfo {
     ///
     /// Verifies the session flags against the connection config, and sets them in the session info.
     pub fn ready(&mut self, flags: SessionFlags, conn_info: &ConnectionInfo) -> crate::Result<()> {
-        if !self.is_setting_up() {
+        let Some(SessionInfoState::SettingUp { algos, .. }) = &self.state else {
             return Err(crate::Error::InvalidState(
                 "Session is not set up, cannot set flags.".to_string(),
             ));
-        }
-
-        let can_encrypt = matches!(
-            &self.state,
-            Some(SessionInfoState::SettingUp { algos, .. })
-                if algos.encryptor.is_some() && algos.decryptor.is_some()
-        );
-        let protection = Self::_determine_protection(conn_info, flags, can_encrypt)?;
+        };
+        let protection = Self::_determine_protection(conn_info, flags, algos.can_encrypt())?;
 
         self.state = match self.state.take() {
             Some(SessionInfoState::SettingUp { algos, .. }) => Some(SessionInfoState::Ready {
@@ -373,8 +374,8 @@ impl SessionInfo {
 
     /// Decides how a session that the server set up with `flags` protects its messages,
     /// or fails if the session breaks the connection's configuration. Only called by
-    /// [`Self::ready`]. `can_encrypt` is whether the session has an encryptor and a
-    /// decryptor.
+    /// [`Self::ready`]. `can_encrypt` is [`SessionAlgos::can_encrypt`]: a plain bool, so
+    /// the spec table test runs in builds without encryption features.
     ///
     /// MS-SMB2 3.2.5.3.1:
     /// - On SMB 3.x, `SMB2_SESSION_FLAG_ENCRYPT_DATA` sets `Session.EncryptData`. The
