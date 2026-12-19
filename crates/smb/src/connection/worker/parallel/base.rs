@@ -1,7 +1,7 @@
 use crate::SecurityViolation;
 use crate::connection::transformer::Transformer;
 use crate::connection::worker::{StopReason, StopState, Worker};
-use crate::msg_handler::ReceiveOptions;
+use crate::msg_handler::{ReceiveOptions, UNSOLICITED_MESSAGE_ID};
 use crate::sync_helpers::*;
 use maybe_async::*;
 use smb_msg::ResponseContent;
@@ -125,9 +125,9 @@ where
             },
         };
 
-        // Message ID (-1) is used and valid for notifications -
-        // OPLOCK_BREAK or SERVER_TO_CLIENT_NOTIFICATION only.
-        if msg_id == u64::MAX {
+        // Only unsolicited messages, OPLOCK_BREAK or SERVER_TO_CLIENT_NOTIFICATION,
+        // use this message ID.
+        if msg_id == UNSOLICITED_MESSAGE_ID {
             // Nothing's waiting, so if there was an error, return it --
             // no need to notify anyone else.
             let msg = msg?;

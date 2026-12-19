@@ -18,7 +18,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         Error, SecurityViolation,
-        msg_handler::{OutgoingMessage, ReceiveOptions},
+        msg_handler::{OutgoingMessage, ReceiveOptions, UNSOLICITED_MESSAGE_ID},
     };
     use binrw::BinWrite;
     use smb_msg::{Command, EncryptedHeader, Header, HeaderFlags, Status};
@@ -146,7 +146,7 @@ pub(crate) mod tests {
     }
 
     /// A plain, unsigned SERVER_TO_CLIENT_NOTIFICATION of type SmbNotifySessionClosed
-    /// (MS-SMB2 2.2.44) for `session_id`, with MessageId 0xFFFFFFFFFFFFFFFF, unframed.
+    /// (MS-SMB2 2.2.44) for `session_id`, with [`UNSOLICITED_MESSAGE_ID`], unframed.
     pub(crate) fn session_closed_notification(session_id: u64) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&12u16.to_le_bytes()); // StructureSize
@@ -155,7 +155,7 @@ pub(crate) mod tests {
         body.extend_from_slice(&0u32.to_le_bytes()); // SMB2_NOTIFY_SESSION_CLOSED.Reserved
         plain_response(
             Command::ServerToClientNotification,
-            u64::MAX,
+            UNSOLICITED_MESSAGE_ID,
             session_id,
             &body,
         )

@@ -14,7 +14,7 @@ use crate::{
     crypto::KeyToDerive,
     msg_handler::{
         HandlerReference, IncomingMessage, MessageHandler, OutgoingMessage, ReceiveOptions,
-        SendMessageResult,
+        SendMessageResult, UNSOLICITED_MESSAGE_ID,
     },
     sync_helpers::*,
     tree::Tree,

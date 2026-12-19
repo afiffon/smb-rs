@@ -7,6 +7,12 @@ use std::sync::{Arc, atomic::AtomicU64};
 #[cfg(feature = "async")]
 use tokio_util::sync::CancellationToken;
 
+/// The MessageId of an unsolicited server message, an OPLOCK_BREAK notification or a
+/// SERVER_TO_CLIENT_NOTIFICATION (MS-SMB2 3.2.5.20): `0xFFFFFFFFFFFFFFFF`. It answers
+/// no request, so no request uses it, and the client never verifies its signature
+/// (MS-SMB2 3.2.5.1.3).
+pub(crate) const UNSOLICITED_MESSAGE_ID: u64 = u64::MAX;
+
 #[derive(Debug)]
 pub struct OutgoingMessage {
     pub message: PlainRequest,

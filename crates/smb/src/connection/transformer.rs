@@ -381,7 +381,7 @@ impl Transformer {
     ) -> crate::Result<()> {
         // Check if signing check is required.
         if form.encrypted
-            || message.header.message_id == u64::MAX
+            || message.header.message_id == UNSOLICITED_MESSAGE_ID
             || message.header.status == Status::Pending as u32
             || !(message.header.flags.signed() || self.is_message_signed_ksmbd(message).await)
         {

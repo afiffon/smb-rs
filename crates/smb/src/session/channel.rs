@@ -351,7 +351,7 @@ impl MessageHandler for ChannelMessageHandler {
     /// decrypted it (MS-SMB2 3.2.5.1.1.1).
     async fn notify(&self, msg: IncomingMessage) -> crate::Result<()> {
         let header = &msg.message.header;
-        if header.message_id != u64::MAX
+        if header.message_id != UNSOLICITED_MESSAGE_ID
             || !header.flags.server_to_redir()
             || !matches!(
                 msg.message.content,
@@ -360,9 +360,7 @@ impl MessageHandler for ChannelMessageHandler {
         {
             return Err(Error::InvalidMessage(format!(
                 "Expected a server-to-client notification with message ID {:#x}, got {} with message ID {:#x}",
-                u64::MAX,
-                header.command,
-                header.message_id
+                UNSOLICITED_MESSAGE_ID, header.command, header.message_id
             )));
         }
         {

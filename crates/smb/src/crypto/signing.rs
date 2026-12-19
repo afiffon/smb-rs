@@ -189,7 +189,10 @@ mod gmac_signer {
         }
 
         fn make_nonce(header: &Header) -> Gmac128Nonce {
-            debug_assert!(header.message_id > 0 && header.message_id != u64::MAX);
+            debug_assert!(
+                header.message_id > 0
+                    && header.message_id != crate::msg_handler::UNSOLICITED_MESSAGE_ID
+            );
 
             gmac_nonce::NonceSuffixFlags::new()
                 .with_msg_id(header.message_id)

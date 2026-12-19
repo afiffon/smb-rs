@@ -14,7 +14,7 @@ use smb_msg::Status;
 
 use crate::{
     connection::transformer::Transformer,
-    msg_handler::{IncomingMessage, OutgoingMessage, SendMessageResult},
+    msg_handler::{IncomingMessage, OutgoingMessage, SendMessageResult, UNSOLICITED_MESSAGE_ID},
 };
 
 /// SMB2 connection worker.
@@ -119,10 +119,10 @@ pub trait Worker: Sized + std::fmt::Debug {
     /// Receive a message from the server.
     /// This is a user function that will wait for the message to be received.
     async fn receive<'a>(&self, options: &'a ReceiveOptions<'a>) -> crate::Result<IncomingMessage> {
-        if options.msg_id == u64::MAX {
-            return Err(Error::InvalidArgument(
-                "Message ID -1 is not valid for receive()".to_string(),
-            ));
+        if options.msg_id == UNSOLICITED_MESSAGE_ID {
+            return Err(Error::InvalidArgument(format!(
+                "Message ID {UNSOLICITED_MESSAGE_ID:#x} is not valid for receive()"
+            )));
         }
 
         let curr = self.receive_next(options).await?;
