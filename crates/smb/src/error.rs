@@ -46,6 +46,10 @@ pub enum SecurityViolation {
         "decrypted message session {inner:#x} differs from its transform header session {outer:#x}"
     )]
     EncryptedSessionIdMismatch { outer: u64, inner: u64 },
+    /// A SESSION_SETUP response arrived on an established session outside a session
+    /// binding. The client doesn't reauthenticate, so it sent no request this answers.
+    #[error("SESSION_SETUP response on an established session that is not binding a channel")]
+    UnexpectedSessionSetupResponse,
 }
 
 impl SecurityViolation {

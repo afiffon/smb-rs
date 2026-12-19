@@ -77,7 +77,7 @@ where
             #[cfg(feature = "ksmbd-multichannel-compat")]
             let channel = channel.with_binding(true);
 
-            setup.set_session(session).await?;
+            setup.set_session(session, true).await?;
             setup
                 .session_state
                 .as_ref()
@@ -182,7 +182,7 @@ where
                 if self.session_state.is_none() {
                     let session_id = response.message.header.session_id;
                     log::trace!("Creating session state with id {session_id}.");
-                    self.set_session(T::init_session(self, session_id).await?)
+                    self.set_session(T::init_session(self, session_id).await?, false)
                         .await?;
                 }
                 self.next_preauth_hash(&response.raw);
@@ -284,12 +284,19 @@ where
         Ok(())
     }
 
-    async fn set_session(&mut self, session: Arc<RwLock<SessionInfo>>) -> crate::Result<()> {
+    /// Registers the session this setup sets up: a new one, or, when `binding`, the ready
+    /// primary session a new channel is bound to.
+    async fn set_session(
+        &mut self,
+        session: Arc<RwLock<SessionInfo>>,
+        binding: bool,
+    ) -> crate::Result<()> {
         let session_id = session.read().await?.id();
         let result = SessionAndChannel::new(session_id, session);
         let session = Arc::new(RwLock::new(result));
 
-        let setup_handler = ChannelMessageHandler::make_for_setup(&session, &self.upstream).await?;
+        let setup_handler =
+            ChannelMessageHandler::make_for_setup(&session, &self.upstream, binding).await?;
         self.handler = Some(setup_handler);
 
         self.upstream

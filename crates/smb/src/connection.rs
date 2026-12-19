@@ -1020,7 +1020,7 @@ pub(crate) mod tests {
         let session = ready_session(SESSION, SessionFlags::new(), &info);
         worker.session_started(&session).await.unwrap();
         let handler = handler_for_test(worker.clone());
-        let channel = ChannelMessageHandler::make_for_setup(&session, &handler)
+        let channel = ChannelMessageHandler::make_for_setup(&session, &handler, false)
             .await
             .unwrap();
         let channel = Arc::new(channel);

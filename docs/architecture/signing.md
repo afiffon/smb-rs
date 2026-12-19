@@ -113,7 +113,7 @@ Accessors on `SessionInfo`:
 | Layer | Function | Checks |
 | --- | --- | --- |
 | Transformer | `verify_plain_incoming` (`connection/transformer.rs`) | Verifies the signature when the `SIGNED` flag is set. Skips `UNSOLICITED_MESSAGE_ID` (`0xFFFFFFFFFFFFFFFF`, `msg_handler.rs`), `STATUS_PENDING`, and messages that were decrypted (MS-SMB2 3.2.5.1.3). |
-| Session | `_verify_protection` (`session/channel.rs`) | Session ID matches; encrypted if the session encrypts; signed or encrypted if `signing_required()`, except an unsolicited message (`UNSOLICITED_MESSAGE_ID`, MS-SMB2 3.2.5.1.3). A SESSION_SETUP response on a ready session (binding) must be signed, and need not be encrypted (section 4). |
+| Session | `_verify_protection` (`session/channel.rs`) | Session ID matches; encrypted if the session encrypts; signed or encrypted if `signing_required()`, except an unsolicited message (`UNSOLICITED_MESSAGE_ID`, MS-SMB2 3.2.5.1.3). A binding SESSION_SETUP response must be signed, and need not be encrypted; any other SESSION_SETUP response on a ready session is a violation (section 4). |
 
 Reason for the split: the transformer has the keys but not the policy, and the
 session has the policy but not the keys. The transformer marks
@@ -136,9 +136,10 @@ Request-specific checks belong with that request, not in the shared pipeline
   `Session::bind`.
 - **Binding responses are signed, not encrypted.** The binding setup's
   handler wraps the primary session, which is ready, so its replies go
-  through `_verify_protection`. A SESSION_SETUP response on a ready session
-  can only answer a binding request (smb-rs doesn't reauthenticate), so
-  there it never has to be encrypted and must always be signed. The server
+  through `_verify_protection`. `SessionSetup::set_session` builds that
+  handler with `binding: true` (`ChannelMessageHandler::make_for_setup`),
+  and only through such a handler is a SESSION_SETUP response a binding
+  reply: it never has to be encrypted and must always be signed. The server
   doesn't encrypt it, because the request wasn't encrypted and it is a
   SESSION_SETUP (3.3.4.1.4); it signs it because the request was signed
   (3.3.4.1.1), and MUST sign the final one (3.3.5.5.3). The transformer
@@ -147,7 +148,10 @@ Request-specific checks belong with that request, not in the shared pipeline
   channel's key, installed by `make_channel` before the final exchange, for
   the `STATUS_SUCCESS` reply. MS-SMB2 3.2.5.1.3 itself checks only when
   `Session.SigningRequired`, which an encrypted session clears; requiring
-  the signature anyway is stricter than the spec.
+  the signature anyway is stricter than the spec. Through any other handler,
+  a SESSION_SETUP response on a ready session answers no request (smb-rs
+  doesn't reauthenticate), and is
+  `SecurityViolation::UnexpectedSessionSetupResponse`.
 - **TREE_CONNECT on SMB 3.1.1 is signed** for a session that is not guest,
   anonymous or encrypted, whatever the mode (MS-SMB2 3.2.4.2.4; it replaces
   VALIDATE_NEGOTIATE_INFO in 3.1.1). `Tree::connect` decides with
@@ -244,6 +248,7 @@ signing or encryption rule. A refusal by the client's own policy is a
 | `InvalidSignature` | `MessageSigner::verify_signature`, from the transformer | 3.2.5.1.3 |
 | `UnsignedMessage` | `ChannelMessageHandler::_verify_protection`, `SessionSetup::validate_setup_response` | 3.2.5.1.3, 3.2.5.3.1 |
 | `UnencryptedMessage` | `ChannelMessageHandler::_verify_protection` | `Session.EncryptData` (set in 3.2.5.3.1) |
+| `UnexpectedSessionSetupResponse`: a SESSION_SETUP response on a ready session outside a binding | `ChannelMessageHandler::_verify_protection` | none: smb-rs sent no request it answers |
 
 **Default: every violation drops the connection.** The request that saw it,
 every pending request, and every later call on the connection fail with
