@@ -91,27 +91,18 @@ impl ChannelMessageHandler {
 
     /// (Internal)
     ///
-    /// Verifies an [`IncomingMessage`] for the current session.
+    /// Verifies an [`IncomingMessage`] for the current session: checks the session ID,
+    /// that the message is encrypted if the session encrypts, and that it is signed or
+    /// encrypted if the session requires signing.
     /// This is trustworthy only since we trust the [`Transformer`][crate::connection::transformer::Transformer] implementation
     /// to provide the correct IDs and verify signatures and encryption.
     ///
-    /// # Arguments
-    /// * `incoming` - The incoming message to verify.
-    /// # Returns
-    /// An empty [`crate::Result`] if the message is valid, or an error if the message is invalid.
+    /// An unsolicited message ([`UNSOLICITED_MESSAGE_ID`]) need not be signed: MS-SMB2
+    /// 3.2.5.1.3 skips signature verification for it, and the server signs only responses
+    /// to signed requests (3.3.4.1.1), so it sends notifications unsigned (example in
+    /// 4.11). It must still be encrypted on a session that encrypts.
     #[maybe_async]
-    async fn _verify_incoming(&self, incoming: &IncomingMessage) -> crate::Result<()> {
-        self._verify_protection(incoming, true).await
-    }
-
-    /// Checks the session ID, and that the message is encrypted if the session encrypts,
-    /// and (if `check_signing`) signed or encrypted if the session requires signing.
-    #[maybe_async]
-    async fn _verify_protection(
-        &self,
-        incoming: &IncomingMessage,
-        check_signing: bool,
-    ) -> crate::Result<()> {
+    async fn _verify_protection(&self, incoming: &IncomingMessage) -> crate::Result<()> {
         // While setting up, a client that signs its setup requests (it rejects guest
         // sessions, so it expects keys) also rejects an unsigned failure reply, such as a
         // forged STATUS_LOGON_FAILURE. A success reply is checked by session setup, which
@@ -147,8 +138,13 @@ impl ChannelMessageHandler {
         let violation = if !incoming.form.encrypted && encryption_required {
             Some(SecurityViolation::UnencryptedMessage { command })
         }
-        // and signed, if the session requires it (MS-SMB2 3.2.5.1.3).
-        else if check_signing && !incoming.form.signed_or_encrypted() && signing_required {
+        // and signed, if the session requires it, unless unsolicited (MS-SMB2 3.2.5.1.3).
+        // 3.2.5.1.3 also exempts STATUS_PENDING, but an interim response doesn't get
+        // here: the worker waits past it for the final one.
+        else if signing_required
+            && !incoming.form.signed_or_encrypted()
+            && incoming.message.header.message_id != UNSOLICITED_MESSAGE_ID
+        {
             Some(SecurityViolation::UnsignedMessage { command })
         } else {
             None
@@ -212,7 +208,7 @@ impl ChannelMessageHandler {
         let incoming = self._recv_upstream(&options).await?;
 
         if !skip_security_validation {
-            self._verify_incoming(&incoming).await?;
+            self._verify_protection(&incoming).await?;
         } else {
             // Note: this is performed here for extra security,
             // while we could have just checked the session state, let's require
@@ -336,19 +332,18 @@ impl MessageHandler for ChannelMessageHandler {
     async fn recvo(&self, options: ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
         let incoming = self._recv_upstream(&options).await?;
 
-        self._verify_incoming(&incoming).await?;
+        self._verify_protection(&incoming).await?;
 
         incoming.check_status(&options)
     }
 
     /// Handles an unsolicited SERVER_TO_CLIENT_NOTIFICATION for the current session.
     ///
-    /// It is verified like a response, except that it need not be signed: MS-SMB2
-    /// 3.2.5.1.3 skips signature verification for MessageId 0xFFFFFFFFFFFFFFFF, and
-    /// servers send notifications unsigned (MS-SMB2 4.11). The session ID and, when the
-    /// session encrypts, encryption are still required. The transformer has already
-    /// checked that an encrypted notification belongs to the session whose keys
-    /// decrypted it (MS-SMB2 3.2.5.1.1.1).
+    /// It is verified like a response. Being unsolicited, it need not be signed (see
+    /// [`Self::_verify_protection`]); the session ID and, when the session encrypts,
+    /// encryption are still required. The transformer has already checked that an
+    /// encrypted notification belongs to the session whose keys decrypted it (MS-SMB2
+    /// 3.2.5.1.1.1).
     async fn notify(&self, msg: IncomingMessage) -> crate::Result<()> {
         let header = &msg.message.header;
         if header.message_id != UNSOLICITED_MESSAGE_ID
@@ -371,7 +366,7 @@ impl MessageHandler for ChannelMessageHandler {
                 ));
             }
         }
-        self._verify_protection(&msg, false).await?;
+        self._verify_protection(&msg).await?;
 
         match &msg.message.content {
             ResponseContent::ServerToClientNotification(s2c_notification) => {
@@ -471,7 +466,8 @@ mod tests {
 
     /// MS-SMB2 3.2.5.1.3: an unsolicited SERVER_TO_CLIENT_NOTIFICATION is accepted unsigned
     /// on a session that requires signing, and SmbNotifySessionClosed then ends the session.
-    /// An unsigned response is still rejected there, and a session that encrypts still
+    /// The exemption follows the message's ID, not the caller: the shared check accepts it
+    /// too. An unsigned response is still rejected there, and a session that encrypts still
     /// rejects a plaintext notification.
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn unsigned_notification_on_a_signing_required_session() {
@@ -488,6 +484,8 @@ mod tests {
             // name, session ID, session flags, message, is a notification, expected
             ("notification, signing required", 0x10, signed,
                 session_closed_notification(0x10), true, Outcome::Accepted),
+            ("notification through the shared check", 0x13, signed,
+                session_closed_notification(0x13), false, Outcome::Accepted),
             ("response, signing required", 0x11, signed,
                 echo(0x11), false, Outcome::Unsigned(Command::Echo)),
         ];
@@ -510,7 +508,7 @@ mod tests {
             let result = if is_notification {
                 channel.notify(message).await
             } else {
-                channel._verify_incoming(&message).await
+                channel._verify_protection(&message).await
             };
             let actual =
                 outcome(result).unwrap_or_else(|e| panic!("{name}: unexpected error {e:?}"));
@@ -678,7 +676,7 @@ mod tests {
                 .unwrap();
             assert_eq!(reply.form.signed, signed, "{name}");
 
-            let result = channel._verify_incoming(&reply).await;
+            let result = channel._verify_protection(&reply).await;
             let actual =
                 outcome(result).unwrap_or_else(|e| panic!("{name}: unexpected error {e:?}"));
             assert_eq!(actual, expected, "{name}");
@@ -757,7 +755,7 @@ mod tests {
             header.status = Status::LogonFailure as u32;
             let reply = incoming(message(&header, &ERROR_BODY)).await;
 
-            let result = channel._verify_incoming(&reply).await;
+            let result = channel._verify_protection(&reply).await;
             let actual =
                 outcome(result).unwrap_or_else(|e| panic!("{mode:?}: unexpected error {e:?}"));
             assert_eq!(actual, expected, "{mode:?}");
@@ -800,7 +798,7 @@ mod tests {
             let channel = ChannelMessageHandler::new(session_id, 1, &upstream, &session);
             let message = incoming(echo(session_id)).await;
 
-            let result = channel._verify_incoming(&message).await;
+            let result = channel._verify_protection(&message).await;
             let actual =
                 outcome(result).unwrap_or_else(|e| panic!("{mode:?}: unexpected error {e:?}"));
             assert_eq!(

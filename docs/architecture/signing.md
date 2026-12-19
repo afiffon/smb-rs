@@ -112,8 +112,8 @@ Accessors on `SessionInfo`:
 
 | Layer | Function | Checks |
 | --- | --- | --- |
-| Transformer | `verify_plain_incoming` (`connection/transformer.rs`) | Verifies the signature when the `SIGNED` flag is set. Skips MessageId `0xFFFFFFFFFFFFFFFF`, `STATUS_PENDING`, and messages that were decrypted (MS-SMB2 3.2.5.1.3). |
-| Session | `_verify_incoming` → `_verify_protection` (`session/channel.rs`) | Session ID matches; encrypted if the session encrypts; signed or encrypted if `signing_required()` (MS-SMB2 3.2.5.1.3). A SESSION_SETUP response on a ready session (binding) must be signed, and need not be encrypted (section 4). |
+| Transformer | `verify_plain_incoming` (`connection/transformer.rs`) | Verifies the signature when the `SIGNED` flag is set. Skips `UNSOLICITED_MESSAGE_ID` (`0xFFFFFFFFFFFFFFFF`, `msg_handler.rs`), `STATUS_PENDING`, and messages that were decrypted (MS-SMB2 3.2.5.1.3). |
+| Session | `_verify_protection` (`session/channel.rs`) | Session ID matches; encrypted if the session encrypts; signed or encrypted if `signing_required()`, except an unsolicited message (`UNSOLICITED_MESSAGE_ID`, MS-SMB2 3.2.5.1.3). A SESSION_SETUP response on a ready session (binding) must be signed, and need not be encrypted (section 4). |
 
 Reason for the split: the transformer has the keys but not the policy, and the
 session has the policy but not the keys. The transformer marks
@@ -161,14 +161,19 @@ Request-specific checks belong with that request, not in the shared pipeline
   `_verify_protection` requires signing only if the setup requests are signed
   (`SigningMode::Required`), so an unsigned failure reply, such as a forged
   `STATUS_LOGON_FAILURE`, is rejected rather than trusted.
-- **Server-to-client notifications** go through
-  `ChannelMessageHandler::notify`, which checks that the
-  message really is a notification (MessageId `0xFFFFFFFFFFFFFFFF`,
-  `SERVER_TO_REDIR`, `ServerToClientNotification` content) for a ready session,
-  then calls `_verify_protection(.., check_signing: false)`. Signing is exempt
-  because 3.2.5.1.3 skips verification for that MessageId and servers send
-  notifications unsigned (MS-SMB2 3.2.5.20, example in 4.11). The session ID
-  and encryption checks still apply.
+- **Unsolicited messages are not signed.** An OPLOCK_BREAK notification or a
+  SERVER_TO_CLIENT_NOTIFICATION has MessageId `0xFFFFFFFFFFFFFFFF`
+  (`UNSOLICITED_MESSAGE_ID`, MS-SMB2 3.2.5.20). It answers no request, and the
+  server signs only responses to signed requests (3.3.4.1.1), so servers send
+  these unsigned (example in 4.11). 3.2.5.1.3 skips signature verification
+  for that MessageId, and so does `_verify_protection`, by the MessageId,
+  not by the caller. The session ID and encryption checks still apply: a
+  plaintext notification on a session that encrypts is `UnencryptedMessage`.
+  `ChannelMessageHandler::notify` first checks that the message really is a
+  notification (`UNSOLICITED_MESSAGE_ID`, `SERVER_TO_REDIR`,
+  `ServerToClientNotification` content) for a ready session. It refuses an
+  OPLOCK_BREAK notification, which the worker only logs: smb-rs has no oplock
+  handling.
 
 ## 5. The `SIGNING_REQUIRED` bit we send
 
