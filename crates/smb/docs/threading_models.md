@@ -20,7 +20,7 @@ the crate can eliminate every `await` and `async`, and in fact, turn your code t
 
 So I did the obvious, and decided to allow users to have the option to choose between the three options:
 
-* Async (using [`tokio`])
+* Async (using [`tokio`](https://docs.rs/tokio))
 * Synchronous (using [`std::thread`])
 * No threading (single-threaded)
 
@@ -97,4 +97,4 @@ The very same goes to `single_threaded`.
 
 There is a good variety of using the crates in both the integrations test (see the [integration tests](https://github.com/afiffon/smb-rs/tree/main/smb/tests) directory), and in the [`smb_cli`](https://github.com/afiffon/smb-rs/tree/main/smb_cli) project.
 
-For example, there's a good example of iterating a directory in either async or multi-threaded environment, in both the tests and the `smb_cli` project - One uses [`futures_core::Stream`], which are the closest way of describing an async iterator in rust, and the other uses a good old [`std::iter::Iterator`]-based implementation.
+For example, there's a good example of iterating a directory in either async or multi-threaded environment, in both the tests and the `smb_cli` project - One uses [`futures_core::Stream`](https://docs.rs/futures-core/latest/futures_core/stream/trait.Stream.html), which are the closest way of describing an async iterator in rust, and the other uses a good old [`std::iter::Iterator`]-based implementation.
