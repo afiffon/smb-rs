@@ -598,7 +598,8 @@ mod tests {
             let config = ConnectionConfig::default()
                 .with_signing_mode(mode)
                 .with_max_dialect(max_dialect);
-            let actual = match config.validate() {
+            // As if the build could sign: `validate()` refuses `Required` without a signer.
+            let actual = match config._validate_signing(true) {
                 Ok(()) => None,
                 Err(crate::Error::SecurityPolicy(refusal)) => Some(refusal),
                 Err(e) => panic!("{mode:?}, {max_dialect:?}: unexpected error {e}"),
