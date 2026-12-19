@@ -133,9 +133,10 @@ impl File {
         );
 
         if actual_read_length > buf.len() {
-            return Err(Error::InvalidMessage(
-                "READ response exceeds the requested buffer length".into(),
-            ));
+            return Err(Error::InvalidReadCount {
+                read: actual_read_length,
+                requested: buf.len(),
+            });
         }
         buf[..actual_read_length].copy_from_slice(&content.buffer);
 

@@ -215,16 +215,6 @@ mod impls {
 #[cfg(feature = "std-fs-impls")]
 pub use impls::*;
 
-/// The error for a source whose `read_at_channel` reports more bytes than the
-/// buffer it was given can hold.
-fn source_overread(bytes_read: usize, buf_len: usize) -> crate::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        format!("Source reported reading {bytes_read} bytes into a {buf_len}-byte buffer"),
-    )
-    .into()
-}
-
 #[cfg(not(feature = "single_threaded"))]
 mod copy {
     use super::*;
@@ -537,7 +527,10 @@ mod copy {
                 .read_at_channel(&mut curr_chunk[..chunk_size], offset, channel_id)
                 .await?;
             if bytes_read > chunk_size {
-                return Err(source_overread(bytes_read, chunk_size));
+                return Err(crate::Error::InvalidReadCount {
+                    read: bytes_read,
+                    requested: chunk_size,
+                });
             }
             if bytes_read == 0 {
                 return Err(std::io::Error::new(
@@ -618,7 +611,10 @@ mod copy {
             let bytes_read =
                 from.read_at_channel(&mut curr_chunk[..chunk_size], offset, channel)?;
             if bytes_read > chunk_size {
-                return Err(source_overread(bytes_read, chunk_size));
+                return Err(crate::Error::InvalidReadCount {
+                    read: bytes_read,
+                    requested: chunk_size,
+                });
             }
             if bytes_read == 0 {
                 return Err(std::io::Error::new(
@@ -749,8 +745,11 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(result, Err(crate::Error::IoError(ref e)) if e.kind() == std::io::ErrorKind::InvalidData),
-            "expected an InvalidData error, got {result:?}"
+            matches!(
+                result,
+                Err(crate::Error::InvalidReadCount { read, requested }) if read == 2 * requested
+            ),
+            "expected InvalidReadCount, got {result:?}"
         );
     }
 

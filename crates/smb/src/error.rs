@@ -121,6 +121,12 @@ pub enum Error {
     #[error("WRITE response reports {written} bytes written, more than the {requested} bytes sent")]
     InvalidWriteCount { written: u32, requested: usize },
 
+    /// A read reports more bytes than the buffer it was given can hold: a READ response
+    /// longer than the request's `Length` (MS-SMB2 2.2.20), or a copy source whose
+    /// `read_at_channel` returns more than the length of its buffer.
+    #[error("read reports {read} bytes, more than the {requested}-byte buffer")]
+    InvalidReadCount { read: usize, requested: usize },
+
     /// The session can't be bound to the connection: [`Connection::bind_session`]
     /// checks the conditions on which the server would fail the binding.
     ///
