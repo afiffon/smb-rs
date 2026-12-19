@@ -9,7 +9,7 @@ use crate::connection::preauth_hash::PreauthHashState;
 use crate::dialects::DialectImpl;
 use crate::session::ChannelMessageHandler;
 use crate::sync_helpers::*;
-use crate::{Error, crypto, msg_handler::*, session::Session};
+use crate::{Error, crypto, error::BindRejection, msg_handler::*, session::Session};
 use binrw::prelude::*;
 pub use config::*;
 use connection_info::{ConnectionInfo, NegotiatedProperties};
@@ -79,9 +79,17 @@ impl Connection {
             ));
         };
 
+        // MS-SMB2 3.3.5.5: the server binds only on an SMB 3.x connection that supports
+        // multichannel.
+        let dialect = conn_info.negotiation.dialect_rev;
+        if !dialect.is_smb3() {
+            return Err(Error::SessionBindRejected(BindRejection::DialectNotSmb3(
+                dialect,
+            )));
+        }
         if !conn_info.negotiation.caps.multi_channel() {
-            return Err(Error::InvalidState(
-                "Server does not support multichannel.".to_string(),
+            return Err(Error::SessionBindRejected(
+                BindRejection::MultiChannelNotSupported,
             ));
         }
 

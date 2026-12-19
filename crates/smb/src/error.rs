@@ -4,7 +4,8 @@ use smb_transport::TransportError;
 use thiserror::Error;
 
 use crate::{UncPath, connection::TransformError, sync_helpers::AcquireError};
-use smb_msg::{Command, ErrorResponse, Status};
+use smb_dtyp::Guid;
+use smb_msg::{Command, Dialect, ErrorResponse, Status};
 
 #[derive(Debug)]
 pub enum TimedOutTask {
@@ -29,6 +30,39 @@ impl std::fmt::Display for JoinedThreads {
             JoinedThreads::WorkerThreads => "connection worker",
         })
     }
+}
+
+/// Why a session can't be bound to a new connection, in [`Error::SessionBindRejected`].
+///
+/// Each is a condition on which the server fails a binding SESSION_SETUP
+/// (MS-SMB2 3.3.5.5), so the client checks it before sending one.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindRejection {
+    /// The new connection didn't negotiate an SMB 3.x dialect. Binding exists only in
+    /// SMB 3.x (MS-SMB2 3.2.4.2.3, 3.3.5.5).
+    #[error("the connection negotiated {0:?}, but binding needs an SMB 3.x dialect")]
+    DialectNotSmb3(Dialect),
+    /// The server didn't grant `SMB2_GLOBAL_CAP_MULTI_CHANNEL` on the new connection
+    /// (MS-SMB2 2.2.4, 3.2.5.2).
+    #[error("the server does not support multichannel on this connection")]
+    MultiChannelNotSupported,
+    /// The new connection's dialect differs from that of the session's connection
+    /// (MS-SMB2 3.3.5.5: STATUS_INVALID_PARAMETER).
+    #[error(
+        "the connection negotiated {connection:?}, but the session's connection uses {session:?}"
+    )]
+    DialectMismatch {
+        session: Dialect,
+        connection: Dialect,
+    },
+    /// The new connection's ClientGuid differs from that of the session's connection
+    /// (MS-SMB2 3.3.5.5: the server may fail with STATUS_USER_SESSION_DELETED).
+    #[error("the connection's client GUID {connection} differs from the session's {session}")]
+    ClientGuidMismatch { session: Guid, connection: Guid },
+    /// The session is a guest or anonymous session (MS-SMB2 3.3.5.5: STATUS_NOT_SUPPORTED).
+    /// A binding request must be signed, and such a session has no signing key.
+    #[error("the session is a guest or anonymous session")]
+    GuestOrAnonymousSession,
 }
 
 #[derive(Error, Debug)]
@@ -104,6 +138,13 @@ pub enum Error {
     /// [`InvalidData`](std::io::ErrorKind::InvalidData).
     #[error("WRITE response reports {written} bytes written, more than the {requested} bytes sent")]
     InvalidWriteCount { written: u32, requested: usize },
+
+    /// The session can't be bound to the connection: [`Connection::bind_session`]
+    /// checks the conditions on which the server would fail the binding.
+    ///
+    /// [`Connection::bind_session`]: crate::Connection::bind_session
+    #[error("Cannot bind the session to this connection: {0}")]
+    SessionBindRejected(BindRejection),
 
     #[error("Url parse error: {0}")]
     UrlParseError(#[from] url::ParseError),
