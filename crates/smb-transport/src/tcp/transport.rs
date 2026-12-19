@@ -427,6 +427,9 @@ mod tests {
 
     /// The socket accepts the largest timeout, and a read with it still waits for data.
     /// Some BSDs reject large `SO_RCVTIMEO` values; this checks the platform it runs on.
+    /// On Linux, `sock_set_timeout` turns values past `MAX_SCHEDULE_TIMEOUT` into an
+    /// infinite timeout, which `getsockopt` reports back as zero (`read_timeout()` returns
+    /// `None`), so we don't assert `read_timeout().is_some()` here.
     #[cfg(not(feature = "async"))]
     #[test]
     fn max_read_timeout_is_accepted() {
@@ -440,7 +443,6 @@ mod tests {
         transport.connect("localhost", addr).unwrap();
 
         transport.set_read_timeout(Some(Duration::MAX)).unwrap();
-        assert!(transport.read_timeout().unwrap().is_some());
         let received = SmbTransportRead::receive(&mut transport).unwrap();
         assert_eq!(received, body);
         server.join().unwrap();
