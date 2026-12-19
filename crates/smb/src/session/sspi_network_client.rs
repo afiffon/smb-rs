@@ -34,34 +34,38 @@ use sspi::NetworkRequest;
 use sspi::network_client::*;
 use sspi::{Error, ErrorKind, Result};
 
-/// Checks the 4-byte length prefix of a KDC reply over TCP, before any of the
-/// reply is read.
-///
-/// [RFC 4120 section 7.2.2](https://www.rfc-editor.org/rfc/rfc4120#section-7.2.2):
-/// the high bit of the length is reserved and MUST be zero. The length comes
-/// from the network, so the reply is never preallocated from it: the caller
-/// reads at most `len` bytes and then calls [`check_kdc_tcp_reply`].
-fn check_kdc_tcp_reply_len(len: u32) -> Result<()> {
-    const RESERVED_HIGH_BIT: u32 = 0x8000_0000;
-    if len & RESERVED_HIGH_BIT != 0 {
-        return Err(Error::new(
-            ErrorKind::IllegalMessage,
-            format!("KDC TCP reply length {len:#010x} has the reserved high bit set"),
-        ));
+// The checks shared by the async and the sync client. Exactly one `ReqwestNetworkClient`
+// is built, so they live on it once instead of being copied into each backend.
+impl client_impl::ReqwestNetworkClient {
+    /// Checks the 4-byte length prefix of a KDC reply over TCP, before any of the
+    /// reply is read.
+    ///
+    /// [RFC 4120 section 7.2.2](https://www.rfc-editor.org/rfc/rfc4120#section-7.2.2):
+    /// the high bit of the length is reserved and MUST be zero. The length comes
+    /// from the network, so the reply is never preallocated from it: the caller
+    /// reads at most `len` bytes and then calls [`Self::_check_kdc_tcp_reply`].
+    fn _check_kdc_tcp_reply_len(len: u32) -> Result<()> {
+        const RESERVED_HIGH_BIT: u32 = 0x8000_0000;
+        if len & RESERVED_HIGH_BIT != 0 {
+            return Err(Error::new(
+                ErrorKind::IllegalMessage,
+                format!("KDC TCP reply length {len:#010x} has the reserved high bit set"),
+            ));
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-/// Checks that `got`, the number of bytes read after the length prefix, is the
-/// whole `len`-byte reply, not a reply cut short by EOF.
-fn check_kdc_tcp_reply(len: u32, got: usize) -> Result<()> {
-    if got as u64 != u64::from(len) {
-        return Err(Error::new(
-            ErrorKind::IncompleteMessage,
-            format!("KDC TCP reply is {got} bytes, but its length prefix says {len}"),
-        ));
+    /// Checks that `got`, the number of bytes read after the length prefix, is the
+    /// whole `len`-byte reply, not a reply cut short by EOF.
+    fn _check_kdc_tcp_reply(len: u32, got: usize) -> Result<()> {
+        if got as u64 != u64::from(len) {
+            return Err(Error::new(
+                ErrorKind::IncompleteMessage,
+                format!("KDC TCP reply is {got} bytes, but its length prefix says {len}"),
+            ));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(feature = "async")]
@@ -130,7 +134,7 @@ mod client_impl {
                 Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{:?}", e))
             })?;
 
-            check_kdc_tcp_reply_len(len)?;
+            Self::_check_kdc_tcp_reply_len(len)?;
 
             let mut buf = len.to_be_bytes().to_vec();
             let got = (&mut stream)
@@ -138,7 +142,7 @@ mod client_impl {
                 .read_to_end(&mut buf)
                 .map_err(|e| Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{:?}", e)))
                 .await?;
-            check_kdc_tcp_reply(len, got)?;
+            Self::_check_kdc_tcp_reply(len, got)?;
 
             Ok(buf)
         }
@@ -244,7 +248,7 @@ mod client_impl {
                 Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{:?}", e))
             })?;
 
-            check_kdc_tcp_reply_len(len)?;
+            Self::_check_kdc_tcp_reply_len(len)?;
 
             let mut buf = len.to_be_bytes().to_vec();
             let got = (&mut stream)
@@ -253,7 +257,7 @@ mod client_impl {
                 .map_err(|e| {
                     Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{:?}", e))
                 })?;
-            check_kdc_tcp_reply(len, got)?;
+            Self::_check_kdc_tcp_reply(len, got)?;
 
             Ok(buf)
         }
