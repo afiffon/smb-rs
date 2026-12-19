@@ -1,13 +1,10 @@
 use crate::{copy::CopyCmd, info::InfoCmd, security::SecurityCmd, watch::WatchCmd};
 use clap::{Parser, Subcommand, ValueEnum};
+use smb::Dialect;
 use smb::connection::MultiChannelConfig;
 use smb::rpc::ndr::NdrSyntaxes;
 use smb::transport::config::*;
-use smb::{
-    ClientConfig, ConnectionConfig,
-    connection::{AuthMethodsConfig, EncryptionMode},
-};
-use smb::{Dialect, Guid};
+use smb::{ClientConfig, ConnectionConfig, connection::AuthMethodsConfig};
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -155,56 +152,57 @@ impl From<RdmaType> for smb::transport::RdmaType {
 
 impl Cli {
     pub fn make_smb_client_config(&self) -> Result<ClientConfig, &'static str> {
-        Ok(ClientConfig {
-            dfs: !self.no_dfs,
+        let transport = match self
+            .use_transport
+            .as_ref()
+            .unwrap_or(&CliUseTransport::Default)
+        {
+            #[cfg(feature = "quic")]
+            CliUseTransport::Quic => TransportConfig::Quic(QuicConfig {
+                local_address: None,
+                cert_validation: QuicCertValidationOptions::PlatformVerifier,
+            }),
             #[cfg(feature = "rdma")]
-            rdma_type: self.rdma_type.map(|x| x.into()),
-            client_guid: Guid::generate(),
-            rpc_syntaxes: self
-                .rpc_syntax
-                .iter()
-                .map(|&syntax| NdrSyntaxes::from(syntax))
-                .reduce(|a, b| a | b)
-                .unwrap_or_default(),
-            connection: ConnectionConfig {
-                max_dialect: Some(Dialect::MAX),
-                encryption_mode: EncryptionMode::Allowed,
-                timeout: self
-                    .timeout
+            CliUseTransport::Rdma => TransportConfig::Rdma(RdmaConfig {
+                rdma_type: self
+                    .rdma_type
+                    .map(|x| x.into())
+                    .ok_or("RDMA type must be specified when using RDMA transport")?,
+            }),
+            #[cfg(feature = "netbios-transport")]
+            CliUseTransport::Netbios => TransportConfig::NetBios,
+            CliUseTransport::Default => TransportConfig::Tcp,
+        };
+        let connection = ConnectionConfig::default()
+            .with_max_dialect(Some(Dialect::MAX))
+            .with_timeout(
+                self.timeout
                     .map(|t| std::time::Duration::from_secs(t.into())),
-                smb2_only_negotiate: self.negotiate_smb2_only,
-                transport: match self
-                    .use_transport
-                    .as_ref()
-                    .unwrap_or(&CliUseTransport::Default)
-                {
-                    #[cfg(feature = "quic")]
-                    CliUseTransport::Quic => TransportConfig::Quic(QuicConfig {
-                        local_address: None,
-                        cert_validation: QuicCertValidationOptions::PlatformVerifier,
-                    }),
-                    #[cfg(feature = "rdma")]
-                    CliUseTransport::Rdma => TransportConfig::Rdma(RdmaConfig {
-                        rdma_type: self
-                            .rdma_type
-                            .map(|x| x.into())
-                            .ok_or("RDMA type must be specified when using RDMA transport")?,
-                    }),
-                    #[cfg(feature = "netbios-transport")]
-                    CliUseTransport::Netbios => TransportConfig::NetBios,
-                    CliUseTransport::Default => TransportConfig::Tcp,
-                },
-                port: self.port,
-                auth_methods: AuthMethodsConfig {
-                    ntlm: !self.no_ntlm,
-                    kerberos: !self.no_kerberos,
-                },
-                allow_unsigned_guest_access: self.disable_message_signing,
-                compression_enabled: self.compress,
-                multichannel: self.multichannel.into(),
-                ..Default::default()
-            },
-        })
+            )
+            .with_smb2_only_negotiate(self.negotiate_smb2_only)
+            .with_transport(transport)
+            .with_port(self.port)
+            .with_auth_methods(
+                AuthMethodsConfig::default()
+                    .with_ntlm(!self.no_ntlm)
+                    .with_kerberos(!self.no_kerberos),
+            )
+            .with_allow_unsigned_guest_access(self.disable_message_signing)
+            .with_compression(self.compress)
+            .with_multichannel(self.multichannel.into());
+        let config = ClientConfig::default()
+            .with_dfs(!self.no_dfs)
+            .with_rpc_syntaxes(
+                self.rpc_syntax
+                    .iter()
+                    .map(|&syntax| NdrSyntaxes::from(syntax))
+                    .reduce(|a, b| a | b)
+                    .unwrap_or_default(),
+            )
+            .with_connection(connection);
+        #[cfg(feature = "rdma")]
+        let config = config.with_rdma_type(self.rdma_type.map(|x| x.into()));
+        Ok(config)
     }
 }
 

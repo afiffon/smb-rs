@@ -14,11 +14,9 @@ async fn test_file_query_information() -> Result<(), Box<dyn std::error::Error>>
 
     let (client, share_path) = make_server_connection(
         TestConstants::DEFAULT_SHARE,
-        ConnectionConfig {
-            encryption_mode: EncryptionMode::Disabled,
-            ..Default::default()
-        }
-        .into(),
+        ConnectionConfig::default()
+            .with_encryption_mode(EncryptionMode::Disabled)
+            .into(),
     )
     .await?;
 
@@ -100,11 +98,9 @@ async fn do_test_query_information(file: &File) -> smb::Result<()> {
 
 //     let (client, share_path) = make_server_connection(
 //         UncPath::SMB_IPC_SHARE,
-//         ConnectionConfig {
-//             encryption_mode: EncryptionMode::Disabled,
-//             ..Default::default()
-//         }
-//         .into(),
+//         ConnectionConfig::default()
+//             .with_encryption_mode(EncryptionMode::Disabled)
+//             .into(),
 //     )
 //     .await?;
 

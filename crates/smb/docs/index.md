@@ -33,6 +33,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+To configure the client, start from [`ClientConfig::default()`](ClientConfig::default) and change settings with the
+`with_*` and `set_*` methods; read them back with getters of the same name:
+
+```rust
+use smb::ClientConfig;
+
+let mut config = ClientConfig::default().with_dfs(false);
+config.connection_mut().set_compression(true);
+assert!(config.connection().compression());
+```
+
 Cool! we got ourselves a live connection to an SMB server, and we also got a file open.
 
 But wait... How do we know it's actually a file? Well, we don't. The [`Client::create_file`] method returns the [`Resource`] struct, which is a union to a file, directory, or a pipe - the supported SMB resources in this crate (printers are currently not implemented specifically). What we need to do next, is to find out what type of resource we've got:
@@ -96,23 +107,23 @@ file.close().await?;
 
 ## Feature flags
 
-| Type            | Algorithm           |  Async  | Multi-threaded | Single-threaded | Feature Name           |
-| --------------- | ------------------- | ---| ---| --- | ---------------------- |
-| Authentication  | Kerberos            | ✅  | ✅  | ✅   | `kerberos`             |
-| Transport       | QUIC                | ✅  | ❌   | ❌    | `quic`                 |
-| **Signing**     | *                   |    |    |     | `sign`                 |
-| Signing         | HMAC_SHA256         | ✅  | ✅  | ✅   | `sign_hmac`            |
-| Signing         | AES-128-GCM         | ✅  | ✅  | ✅   | `sign_gmac`            |
-| Signing         | AES-128-CCM         | ✅  | ✅  | ✅   | `sign_cmac`            |
-| **Encryption**  | *                   |    |    |     | `encrypt`              |
-| Encryption      | AES-128-CCM         | ✅  | ✅  | ✅   | `encrypt_aes128ccm`    |
-| Encryption      | AES-128-GCM         | ✅  | ✅  | ✅   | `encrypt_aes128gcm`    |
-| Encryption      | AES-256-CCM         | ✅  | ✅  | ✅   | `encrypt_aes256ccm`    |
-| Encryption      | AES-256-GCM         | ✅  | ✅  | ✅   | `encrypt_aes256gcm`    |
-| **Compression** | *                   |    |    |     | `compress`             |
-| Compression     | LZ4                 | ✅  | ✅  | ✅   | `compress_lz4`         |
-| Compression     | Pattern_V1          | 🟡  | 🟡  | 🟡   | `compress_pattern_v1`* |
-| Compression     | LZNT1/LZ77/+Huffman | ❌  | ❌  | ❌   | -                      |
+| Type | Algorithm | Async | Multi-threaded | Single-threaded | Feature Name |
+| --- | --- | --- | --- | --- | --- |
+| Authentication | Kerberos | ✅ | ✅ | ✅ | `kerberos` |
+| Transport | QUIC | ✅ | ❌ | ❌ | `quic` |
+| **Signing** | * | | | | `sign` |
+| Signing | HMAC_SHA256 | ✅ | ✅ | ✅ | `sign_hmac` |
+| Signing | AES-128-GCM | ✅ | ✅ | ✅ | `sign_gmac` |
+| Signing | AES-128-CCM | ✅ | ✅ | ✅ | `sign_cmac` |
+| **Encryption** | * | | | | `encrypt` |
+| Encryption | AES-128-CCM | ✅ | ✅ | ✅ | `encrypt_aes128ccm` |
+| Encryption | AES-128-GCM | ✅ | ✅ | ✅ | `encrypt_aes128gcm` |
+| Encryption | AES-256-CCM | ✅ | ✅ | ✅ | `encrypt_aes256ccm` |
+| Encryption | AES-256-GCM | ✅ | ✅ | ✅ | `encrypt_aes256gcm` |
+| **Compression** | * | | | | `compress` |
+| Compression | LZ4 | ✅ | ✅ | ✅ | `compress_lz4` |
+| Compression | Pattern_V1 | 🟡 | 🟡 | 🟡 | `compress_pattern_v1`* |
+| Compression | LZNT1/LZ77/+Huffman | ❌ | ❌ | ❌ | - |
 
 * The Pattern_V1 compression algorithm currently supports in-bound decompression only.
 

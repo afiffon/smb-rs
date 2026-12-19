@@ -7,6 +7,11 @@ on:
   pull_request:
     branches: ["main"]
   workflow_dispatch:
+    inputs:
+      skip_semver:
+        description: "Skip the semver checks (to publish a tag despite a reported break; say why in the release)"
+        type: boolean
+        default: false
 
 concurrency:
   group: smb-rs-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -14,7 +19,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  COMMON_FEATURES: "sign,encrypt,compress,kerberos"
+  # Features every job enables besides the threading mode. Not here: quic
+  # (async only; the test job adds it), rdma (not ready),
+  # ksmbd-multichannel-compat (a server bug workaround), and the test-*/__*
+  # internals. scripts/semver-checks.sh defaults to the same list.
+  COMMON_FEATURES: "sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport"
 
 jobs:
   test:
@@ -62,13 +71,18 @@ jobs:
       - name: Build/${{ matrix.compile_features }}
         run: |
           cargo build --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}"
+      # The steps above enable every optional feature; this one checks that
+      # smb also builds without them (docs/conventions.md, #205).
+      - name: Minimal features/${{ matrix.compile_features }}
+        run: |
+          cargo check -p smb --no-default-features --features ${{ matrix.compile_features }}
       - name: Tests/${{ matrix.compile_features }}
         run: |
           cargo test -p smb-msg --features server --no-default-features -- --nocapture
           cargo test -p smb-msg --features both --no-default-features -- --nocapture
 
           # Full client tests with all features
-          cargo test --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES},posix" -- --nocapture
+          cargo test --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" -- --nocapture
       - name: Doc/${{ matrix.compile_features }}
         run: |
           cargo doc --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" --no-deps
@@ -82,33 +96,64 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Setting up Rust
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: ${{ matrix.rust }}
-          override: true
+      # Uses the runner's preinstalled rustup (no third-party action). Plain
+      # commands, so they run in Windows' pwsh as well as bash.
+      - name: Set up Rust
+        run: |
+          rustup toolchain install ${{ matrix.rust }} --profile minimal
+          rustup default ${{ matrix.rust }}
       # Building ignores the lock file, to prevent crates usage broken.
       - name: Remove lock file
         run: rm Cargo.lock
+      # ${{ env.COMMON_FEATURES }}, not ${COMMON_FEATURES}: Windows runs these
+      # steps in pwsh, where ${COMMON_FEATURES} is an empty PowerShell
+      # variable rather than the environment variable.
       - name: Build and Doc (Async)
         run: |
-          cargo build --no-default-features --features "async,${COMMON_FEATURES}"
+          cargo build --no-default-features --features "async,${{ env.COMMON_FEATURES }}"
 
       - name: Build and Doc (Multi-threaded)
         run: |
-          cargo build --no-default-features --features "multi_threaded,${COMMON_FEATURES}"
+          cargo build --no-default-features --features "multi_threaded,${{ env.COMMON_FEATURES }}"
 
       - name: Build and Doc (Single-threaded)
         run: |
-          cargo build --no-default-features --features "single_threaded,${COMMON_FEATURES}"
+          cargo build --no-default-features --features "single_threaded,${{ env.COMMON_FEATURES }}"
+
+  semver:
+    # Fails when a published crate's public API breaks without the version
+    # bump semver requires, compared with crates.io. What is checked, and
+    # why per threading mode, is in scripts/semver-checks.sh.
+    # Runs only before publishing (v* tags) and on manual runs; dispatch with
+    # skip_semver to skip it.
+    # The script's groups run as parallel jobs; each installs the tool itself.
+    # publish sees one aggregate result for the whole matrix.
+    if: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && !inputs.skip_semver }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [smb-async, smb-multi_threaded, smb-single_threaded, others]
+    steps:
+      - uses: actions/checkout@v4
+      # Uses the runner's preinstalled rustup, updated to the latest stable.
+      - name: Set up Rust
+        run: |
+          rustup update stable
+          rustup default stable
+      - name: Install cargo-semver-checks
+        run: cargo install cargo-semver-checks --locked --version 0.52.0
+      - name: Semver checks (${{ matrix.group }})
+        run: ./scripts/semver-checks.sh ${{ matrix.group }}
 
   publish:
     runs-on: ubuntu-latest
     container:
       image: rust:latest
-    needs: [test, build]
+    needs: [test, build, semver]
     environment: production
-    if: startsWith(github.ref, 'refs/tags/v')
+    # semver may be skipped on purpose (skip_semver); then publish still runs.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.test.result == 'success' && needs.build.result == 'success' && (needs.semver.result == 'success' || needs.semver.result == 'skipped') }}
     steps:
       - uses: actions/checkout@v4
       - name: Setting up environment

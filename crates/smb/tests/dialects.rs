@@ -49,12 +49,10 @@ async fn test_smb_integration_dialect_encrpytion_mode(
 ) -> Result<(), Box<dyn std::error::Error>> {
     log::info!("Testing with dialect: {force_dialect:?}, enc? {encryption_mode:?}",);
 
-    let connection_config = ConnectionConfig {
-        min_dialect: Some(force_dialect),
-        max_dialect: Some(force_dialect),
-        encryption_mode,
-        ..Default::default()
-    };
+    let connection_config = ConnectionConfig::default()
+        .with_min_dialect(Some(force_dialect))
+        .with_max_dialect(Some(force_dialect))
+        .with_encryption_mode(encryption_mode);
 
     let (client, share_path) =
         make_server_connection(TestConstants::DEFAULT_SHARE, Some(connection_config)).await?;

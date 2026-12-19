@@ -108,14 +108,14 @@ cargo build
 cargo run -- --help
 
 # per threading model, as CI does
-cargo build --no-default-features --features "multi_threaded,sign,encrypt,compress,kerberos"
+cargo build --no-default-features --features "multi_threaded,sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport"
 
 # unit tests only, no server
 cargo test -p smb --no-default-features --features multi_threaded --lib
 
 # integration tests
 docker compose up -d tests
-cargo test --no-default-features --features "async,sign,encrypt,compress,kerberos,posix" -- --nocapture
+cargo test --no-default-features --features "async,sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport" -- --nocapture
 
 # message crate in both directions (CI)
 cargo test -p smb-msg --features server --no-default-features
@@ -126,16 +126,30 @@ cargo test -p smb-msg --features both --no-default-features
 
 - `test` job: in the `rustlang/rust:nightly` container with a Samba service
   (`ghcr.io/afiffon/smb-tests:latest`). It runs a matrix over
-  `async`, `multi_threaded`, and `single_threaded`, each with
-  `sign,encrypt,compress,kerberos` (plus `quic` for async). Steps:
+  `async`, `multi_threaded`, and `single_threaded`, each with the
+  workflow's `COMMON_FEATURES`
+  (`sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport`; plus `quic` for async). Steps:
   `cargo fmt --check`, then
   `cargo clippy ... -- -Dclippy::all` with `RUSTFLAGS=-D warnings`, then
-  build, the `smb-msg` server/both tests, the full `cargo test ... posix`,
-  and `cargo doc`.
+  build, a minimal-features `cargo check -p smb --no-default-features
+  --features <mode>` (builds without optional features, #205), the `smb-msg`
+  server/both tests, the full `cargo test`, and `cargo doc`.
 - `build` job: Ubuntu and Windows, Rust 1.93 and stable, building all three
-  modes with `Cargo.lock` removed.
-- `publish`: on `v*` tags, checks that the tag matches the Cargo version, then
-  runs `cargo publish --workspace`.
+  modes with `COMMON_FEATURES` (no `quic`) and `Cargo.lock` removed. Rust
+  comes from the runner's preinstalled rustup; CI uses no third-party
+  actions (the `test` and `publish` jobs run in Rust containers).
+- `semver` job: runs `scripts/semver-checks.sh` (cargo-semver-checks against
+  the last crates.io release, `smb` once per threading mode) with a pinned
+  `cargo-semver-checks`. A matrix runs the script's four groups
+  (`smb-async`, `smb-multi_threaded`, `smb-single_threaded`, `others`) as
+  parallel jobs, each installing the tool. It runs only on `v*` tags and manual
+  (`workflow_dispatch`) runs, not on PRs. To skip it, dispatch the workflow
+  with `skip_semver`. Run the script locally before a release
+  (`cargo install cargo-semver-checks --locked --version 0.52.0`, as CI pins, then
+  `./scripts/semver-checks.sh`; with no group argument it runs all groups).
+- `publish`: on `v*` tags, after `test`, `build` and `semver` (which may be
+  skipped), checks that the tag matches the Cargo version, then runs
+  `cargo publish --workspace`.
 
 ## Conventions
 

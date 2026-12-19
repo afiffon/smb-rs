@@ -26,11 +26,9 @@ async fn test_shares_enum() -> smb::Result<()> {
 }
 
 fn rpc_config(rpc_syntaxes: NdrSyntaxes) -> ClientConfig {
-    ClientConfig {
-        connection: default_connection_config(),
-        rpc_syntaxes,
-        ..Default::default()
-    }
+    ClientConfig::default()
+        .with_connection(default_connection_config())
+        .with_rpc_syntaxes(rpc_syntaxes)
 }
 
 /// `ClientConfig::rpc_syntaxes` limits the offer to NDR20, which Samba accepts.
