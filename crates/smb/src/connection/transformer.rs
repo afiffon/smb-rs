@@ -158,19 +158,13 @@ impl Transformer {
     /// Transforms an outgoing message to a raw SMB message.
     pub async fn transform_outgoing(&self, mut msg: OutgoingMessage) -> crate::Result<IoVec> {
         let should_encrypt = msg.encrypt;
+        // Encryption supersedes signing: MS-SMB2 3.2.4.1.1 signs only a message that
+        // isn't encrypted, and the encryption protects the whole message (3.2.4.1.8).
+        if should_encrypt {
+            msg.message.header.flags.set_signed(false);
+        }
         let should_sign = msg.message.header.flags.signed();
         let session_id = msg.message.header.session_id;
-        // An encrypted message is not signed (MS-SMB2 3.2.4.1.1, 3.2.4.1.8); the session
-        // handler picks one, so both means a caller asked for both.
-        if should_sign && should_encrypt {
-            return Err(crate::Error::TranformFailed(TransformError {
-                outgoing: true,
-                phase: TransformPhase::SignVerify,
-                session_id: Some(session_id),
-                why: "Message is set to be both signed and encrypted!",
-                msg_id: Some(msg.message.header.message_id),
-            }));
-        }
 
         let mut outgoing_data = IoVec::default();
         // Plain header + content
@@ -626,6 +620,50 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .contains_key(&session_id)
+    }
+
+    /// MS-SMB2 3.2.4.1.1 signs only a message that isn't encrypted: a message marked both
+    /// signed and encrypted is sent encrypted, and its inner header has `SIGNED` clear and
+    /// no signature. The transformer used to refuse it.
+    #[cfg(feature = "encrypt_aes128ccm")]
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn encryption_supersedes_signing() {
+        use crate::msg_handler::OutgoingMessage;
+        use smb_msg::EncryptedMessage;
+        const SESSION: u64 = 0x11;
+        let info = conn_info(SigningMode::Required);
+        let session = ready_session(SESSION, SessionFlags::new().with_encrypt_data(true), &info);
+        let transformer = transformer_with(&info, &[&session]).await;
+        let mut request =
+            OutgoingMessage::new(smb_msg::EchoRequest::default().into()).with_encrypt(true);
+        request.message.header.session_id = SESSION;
+        request.message.header.message_id = 1;
+        request.message.header.flags.set_signed(true);
+
+        let mut raw = transformer.transform_outgoing(request).await.unwrap();
+        let encrypted = EncryptedMessage::read_le(&mut Cursor::new(raw.consolidate())).unwrap();
+        // MS-SMB2 3.2.5.3.1: Session.EncryptionKey for SMB 3.0.x.
+        let key = kbkdf_hmacsha256(
+            &SESSION_KEY,
+            info.dialect.c2s_encrypt_key_derive_label(),
+            b"ServerIn \x00",
+        )
+        .unwrap();
+        let mut plain = encrypted.encrypted_message;
+        make_encrypting_algo(EncryptionCipher::Aes128Ccm, &key)
+            .unwrap()
+            .decrypt(
+                &mut plain,
+                &encrypted.header.aead_bytes(),
+                &encrypted.header.nonce,
+                encrypted.header.signature,
+            )
+            .unwrap();
+        assert_eq!(&plain[..4], b"\xfeSMB", "not a plain SMB2 message inside");
+        const SIGNED: u32 = 8;
+        let flags = u32::from_le_bytes(plain[16..20].try_into().unwrap());
+        assert_eq!(flags & SIGNED, 0, "signed: flags {flags:#x}");
+        assert_eq!(&plain[48..64], &[0; 16], "has a signature");
     }
 
     /// MS-SMB2 3.2.5.1.1.1: an encrypted message must name a session of this connection,

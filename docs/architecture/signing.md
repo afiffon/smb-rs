@@ -98,16 +98,15 @@ Accessors on `SessionInfo`:
 - **Outgoing:** `ChannelMessageHandler::sendo` (`session/channel.rs`). If the
   session encrypts, the message is encrypted; otherwise it sets the `SIGNED`
   header flag when `should_sign()` is true. The transformer
-  (`Transformer::transform_outgoing`) signs whatever has the flag set.
-  A `SIGNED` flag that the request's own code set (section 4) is a MUST-sign:
-  `sendo` neither drops it nor encrypts that message. `sendo` also sets
-  `SIGNED` on any SESSION_SETUP with `SMB2_SESSION_FLAG_BINDING`, so a
-  binding request is always a MUST-sign: 3.2.4.1.8 exempts only that
-  SESSION_SETUP from encryption. Any other SESSION_SETUP on a session that
-  encrypts is encrypted.
-  A message that a caller marks both signed and encrypted is an error, in
-  `sendo` (`Error::InvalidArgument`) and in the transformer
-  (`Error::TranformFailed`), never a silent choice of one.
+  (`Transformer::transform_outgoing`) signs whatever has the flag set and
+  is not encrypted. Encryption supersedes signing (MS-SMB2 3.2.4.1.1): an
+  encrypted message is never signed, and the transformer clears its
+  `SIGNED` flag, even one the request's own code set (section 4). The one
+  exception is session binding: `sendo` sets `SIGNED` on any SESSION_SETUP
+  with `SMB2_SESSION_FLAG_BINDING` and never encrypts it, because
+  3.2.4.1.8 exempts only that SESSION_SETUP from encryption and the server
+  fails an unsigned one (3.3.5.5). Any other SESSION_SETUP on a session
+  that encrypts is encrypted.
 - **Incoming:** checks are split between two layers.
 
 | Layer | Function | Checks |
