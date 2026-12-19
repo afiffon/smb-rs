@@ -44,11 +44,11 @@ pub trait Worker: Sized + std::fmt::Debug {
     /// Handles a [`SecurityViolation`] found above the worker, in a session (for example an
     /// unsigned message on a session that requires signing), and returns the error for the
     /// caller. Drops the connection first if the violation should end it (see
-    /// [`SecurityViolation::should_disconnect`]).
+    /// `SecurityViolation::should_disconnect`).
     ///
     /// Violations the worker finds itself, in the transformer, don't come here: the worker
     /// ends its connection the way a server close does, recording the violation in its
-    /// [`StopState`].
+    /// `StopState`.
     async fn security_violation(&self, violation: SecurityViolation) -> Error {
         if violation.should_disconnect() {
             self.disconnect_on(violation).await;
