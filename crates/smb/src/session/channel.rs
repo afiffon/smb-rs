@@ -354,7 +354,7 @@ impl MessageHandler for ChannelMessageHandler {
     /// Handles an unsolicited SERVER_TO_CLIENT_NOTIFICATION for the current session.
     ///
     /// It is verified like a response. Being unsolicited, it need not be signed (see
-    /// [`Self::_verify_protection`]); the session ID and, when the session encrypts,
+    /// `_verify_protection`); the session ID and, when the session encrypts,
     /// encryption are still required. The transformer has already checked that an
     /// encrypted notification belongs to the session whose keys decrypted it (MS-SMB2
     /// 3.2.5.1.1.1).
