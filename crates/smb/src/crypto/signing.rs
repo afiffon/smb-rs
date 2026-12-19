@@ -469,9 +469,11 @@ mod tests {
             0xAC, 0x36, 0xE9, 0x54, 0x3C, 0xD8, 0x88, 0xF0, 0xA8, 0x41, 0x23, 0xE4, 0x6B, 0xB2,
             0xA0, 0xD7,
         ];
-        /// A captured, AES-GMAC signed LOGOFF request (MessageId 9), with its
-        /// signature field zeroed as it is signed (MS-SMB2 3.1.4.1), followed
-        /// by its 4-byte body. The same message as `session::signer`'s tests.
+        /// An AES-GMAC signed LOGOFF request (MessageId 9), with its signature
+        /// field zeroed as it is signed (MS-SMB2 3.1.4.1), followed by its
+        /// 4-byte body. The same message as `session::signer`'s tests (from
+        /// 145606a); where it was captured isn't recorded, but its signature
+        /// verifies under `KEY`.
         const LOGOFF: [u8; 68] = [
             0xfe, 0x53, 0x4d, 0x42, 0x40, 0x0, 0x1, 0x0, 0x0, 0x0, 0x0, 0x0, 0x2, 0x0, 0x1, 0x0,
             0x18, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x9, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
