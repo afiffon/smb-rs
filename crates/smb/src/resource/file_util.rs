@@ -489,8 +489,10 @@ mod copy {
         }
 
         // Wait for every copy thread before returning, also when one failed or panicked.
-        let results =
-            crate::sync_helpers::join_all(crate::error::JoinedThreads::CopyThreads, handles)?;
+        let results = crate::sync_helpers::join_all(
+            crate::sync_helpers::ThreadGroupTag::CopyThreads,
+            handles,
+        )?;
         for result in results {
             result?;
         }
@@ -789,7 +791,7 @@ mod tests {
             matches!(
                 result,
                 Err(crate::Error::JoinError {
-                    threads: crate::error::JoinedThreads::CopyThreads,
+                    threads: crate::sync_helpers::ThreadGroupTag::CopyThreads,
                     failed,
                     total,
                 }) if failed >= 1 && failed <= total

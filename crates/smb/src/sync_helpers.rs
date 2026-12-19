@@ -165,6 +165,31 @@ impl<'a> Drop for SemaphorePermit<'a> {
     }
 }
 
+/// A label naming which group of threads failed to join, in
+/// [`Error::JoinError`](crate::Error::JoinError).
+///
+/// It is for display only: it names the group in the error's message and carries no data.
+/// Don't branch on it; new groups may be added.
+#[cfg(not(feature = "async"))]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadGroupTag {
+    /// The threads of a parallel file copy.
+    CopyThreads,
+    /// A connection worker's receive and send threads.
+    WorkerThreads,
+}
+
+#[cfg(not(feature = "async"))]
+impl std::fmt::Display for ThreadGroupTag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ThreadGroupTag::CopyThreads => "copy",
+            ThreadGroupTag::WorkerThreads => "connection worker",
+        })
+    }
+}
+
 /// Joins every thread in `handles` and returns their results, in order.
 ///
 /// It joins all of them even after one has panicked, so no thread outlives the call. If any
@@ -172,7 +197,7 @@ impl<'a> Drop for SemaphorePermit<'a> {
 /// did, out of the total.
 #[cfg(feature = "multi_threaded")]
 pub(crate) fn join_all<T>(
-    threads: crate::error::JoinedThreads,
+    threads: ThreadGroupTag,
     handles: impl IntoIterator<Item = JoinHandle<T>>,
 ) -> crate::Result<Vec<T>> {
     let mut results = Vec::new();
@@ -239,8 +264,8 @@ mod tests {
     #[cfg(feature = "multi_threaded")]
     #[test]
     fn join_all_joins_every_thread() {
+        use super::ThreadGroupTag;
         use super::join_all;
-        use crate::error::JoinedThreads;
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -258,12 +283,12 @@ mod tests {
             }),
             std::thread::spawn(|| {}),
         ];
-        let result = join_all(JoinedThreads::CopyThreads, handles);
+        let result = join_all(ThreadGroupTag::CopyThreads, handles);
         assert!(
             matches!(
                 result,
                 Err(crate::Error::JoinError {
-                    threads: JoinedThreads::CopyThreads,
+                    threads: ThreadGroupTag::CopyThreads,
                     failed: 1,
                     total: 3,
                 })
@@ -276,7 +301,7 @@ mod tests {
         );
 
         let results = join_all(
-            JoinedThreads::WorkerThreads,
+            ThreadGroupTag::WorkerThreads,
             [std::thread::spawn(|| 1), std::thread::spawn(|| 2)],
         );
         assert_eq!(results.unwrap(), vec![1, 2]);

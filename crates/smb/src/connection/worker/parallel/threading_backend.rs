@@ -199,7 +199,7 @@ impl MultiWorkerBackend for ThreadingBackend {
         }
 
         // Join both threads, also when the first one panicked.
-        join_all(JoinedThreads::WorkerThreads, [handles.0, handles.1])?;
+        join_all(ThreadGroupTag::WorkerThreads, [handles.0, handles.1])?;
 
         Ok(())
     }

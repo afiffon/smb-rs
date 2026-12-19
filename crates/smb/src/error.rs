@@ -3,6 +3,8 @@ use std::{num::TryFromIntError, sync::PoisonError};
 use smb_transport::TransportError;
 use thiserror::Error;
 
+#[cfg(not(feature = "async"))]
+use crate::sync_helpers::ThreadGroupTag;
 use crate::{UncPath, connection::TransformError, sync_helpers::AcquireError};
 use smb_dtyp::Guid;
 use smb_msg::{Command, Dialect, ErrorResponse, Status};
@@ -10,26 +12,6 @@ use smb_msg::{Command, Dialect, ErrorResponse, Status};
 #[derive(Debug)]
 pub enum TimedOutTask {
     ReceiveNextMessage,
-}
-
-/// The group of threads whose join failed, in [`Error::JoinError`].
-#[cfg(not(feature = "async"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JoinedThreads {
-    /// The threads of a parallel file copy.
-    CopyThreads,
-    /// A connection worker's receive and send threads.
-    WorkerThreads,
-}
-
-#[cfg(not(feature = "async"))]
-impl std::fmt::Display for JoinedThreads {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            JoinedThreads::CopyThreads => "copy",
-            JoinedThreads::WorkerThreads => "connection worker",
-        })
-    }
 }
 
 /// Why a session can't be bound to a new connection, in [`Error::SessionBindRejected`].
@@ -168,7 +150,7 @@ pub enum Error {
     #[cfg(not(feature = "async"))]
     #[error("{failed} of {total} {threads} threads panicked")]
     JoinError {
-        threads: JoinedThreads,
+        threads: ThreadGroupTag,
         failed: usize,
         total: usize,
     },

@@ -609,7 +609,7 @@ Stop caused by the connection dying (no user stop):
 | `Error::TransportError(TransportError::ConnectTimeout(d))` | Connecting timed out. |
 | `Error::TransportError(TransportError::IoError(e))` | Any other socket error. |
 | `Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, d)` | A response wait timed out (`wait_on_waiter`, or a socket read timeout in `SingleWorker`). |
-| `Error::JoinError` | tokio `JoinError` (async) from joining loop tasks, or (sync) `{ threads: JoinedThreads::WorkerThreads, failed, total }` from `sync_helpers::join_all`, which joins every thread before it reports how many panicked. |
+| `Error::JoinError` | tokio `JoinError` (async) from joining loop tasks, or (sync) `{ threads: sync_helpers::ThreadGroupTag::WorkerThreads, failed, total }` from `sync_helpers::join_all`, which joins every thread before it reports how many panicked. |
 | `Error::UnexpectedMessageId(got, exp)` | `SingleWorker` received a response other than the one it expected. |
 | `Error::MessageProcessingError(_)` | Includes "Failed to send message to awaiting task" (waiter already gone) and "Empty message cannot be sent". |
 
