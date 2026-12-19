@@ -560,9 +560,6 @@ pub(crate) struct ConnectionMessageHandler {
 
     worker: OnceCell<Arc<WorkerImpl>>,
 
-    /// The notification job, once started.
-    notification_job: OnceCell<NotificationJobImpl>,
-
     /// Holds the sessions created by this connection.
     sessions: Mutex<HashMap<u64, Weak<ChannelMessageHandler>>>,
 
@@ -588,7 +585,6 @@ impl ConnectionMessageHandler {
             curr_credits: Semaphore::new(1),
             curr_msg_id: AtomicU64::new(0),
             credit_pool: AtomicU16::new(1),
-            notification_job: OnceCell::new(),
             sessions: Mutex::new(HashMap::with_capacity(1)),
         }
     }
@@ -705,13 +701,7 @@ impl ConnectionMessageHandler {
             .worker
             .get()
             .ok_or_else(|| Error::InvalidState("Worker is uninitialized".into()))?;
-        let job = NotificationJobImpl::start(self, worker, conn_info.endpoint_label())?;
-        if self.notification_job.set(job).is_err() {
-            return Err(Error::InvalidState(
-                "Notification job is already started.".into(),
-            ));
-        }
-        Ok(())
+        NotificationJobImpl::start(Arc::downgrade(self), worker, conn_info.endpoint_label())
     }
 }
 
@@ -802,10 +792,6 @@ impl MessageHandler for ConnectionMessageHandler {
 #[cfg(not(feature = "async"))]
 impl Drop for ConnectionMessageHandler {
     fn drop(&mut self) {
-        if let Some(job) = self.notification_job.get() {
-            job.stop();
-        }
-
         if let Some(worker) = self.worker.take() {
             worker.stop().ok();
         }
@@ -815,10 +801,6 @@ impl Drop for ConnectionMessageHandler {
 #[cfg(feature = "async")]
 impl Drop for ConnectionMessageHandler {
     fn drop(&mut self) {
-        if let Some(job) = self.notification_job.get() {
-            job.stop();
-        }
-
         let worker = match self.worker.take() {
             Some(worker) => worker,
             None => return,

@@ -6,6 +6,7 @@ use crate::sync_helpers::*;
 use maybe_async::*;
 use smb_msg::ResponseContent;
 use smb_transport::{IoVec, SmbTransport, SmbTransportWrite, TransportError};
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::{collections::HashMap, sync::Arc};
@@ -38,9 +39,12 @@ where
 
     transformer: Transformer,
 
-    /// A channel that is being used to pass on messages that are being received from the server with
-    /// no associated message ID (message id -1 - oplock break/server to client notification).
-    notify_messages_channel: OnceCell<mpsc::Sender<IncomingMessage>>,
+    /// The notification job's channel, for messages that the server sends with no associated
+    /// message ID (message id -1: oplock break, server to client notification). Dropped when
+    /// the connection stops, which ends the job.
+    ///
+    /// A `std` mutex in every mode: it is never held across an `.await`.
+    notify_messages_channel: std::sync::Mutex<Option<mpsc::Sender<IncomingMessage>>>,
 
     /// The channel that is being used to pass on messages that are being sent to the server,
     /// from user threads to the worker send thread.
@@ -144,13 +148,21 @@ where
                 ));
             }
 
-            if let Some(s2c_channel) = self.notify_messages_channel.get() {
+            // Clone the sender, so the lock isn't held while the send waits for room.
+            let s2c_channel = self
+                .notify_messages_channel
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(s2c_channel) = s2c_channel {
                 log::trace!("Sending notification message to notify channel.");
                 s2c_channel.send(msg).await.map_err(|_| {
                     Error::MessageProcessingError(
                         "Failed to send notification message to notify channel.".to_string(),
                     )
                 })?;
+            } else if self.stopped() {
+                log::debug!("Connection stopped; dropping a notification message.");
             } else {
                 log::warn!("Received notification message, but no notify channel is set.");
             }
@@ -175,7 +187,8 @@ where
 
     /// Marks the worker as stopped for `reason`, unless it already was, and fails every
     /// waiting receiver with the stopped connection's error: [`Error::ConnectionStopped`],
-    /// or the [`SecurityViolation`] the connection was dropped for.
+    /// or the [`SecurityViolation`] the connection was dropped for. Also closes the
+    /// notification channel, which ends the connection's notification job.
     ///
     /// Called by [`stop`][Worker::stop] before it stops the backend, so waiters are released
     /// even if a backend thread is stuck (e.g. a send blocked on a peer that stopped reading),
@@ -197,16 +210,35 @@ where
                 self.stop_state.stop(reason);
             }
         }
+        // After the stop is recorded, so `start_notify_channel` either sees it or its
+        // channel is closed here.
+        drop(
+            self.notify_messages_channel
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
     }
 
-    /// This function is used to set the notify channel for the worker.
+    /// Sets the channel that notifications are passed to, until the connection stops.
+    /// Fails if the connection already stopped, or a channel is already set.
     pub fn start_notify_channel(
         self: &Arc<Self>,
         notify_channel: mpsc::Sender<IncomingMessage>,
     ) -> crate::Result<()> {
-        self.notify_messages_channel
-            .set(notify_channel)
-            .map_err(|_| Error::InvalidState("Notify channel is already set.".to_string()))?;
+        let mut channel = self
+            .notify_messages_channel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.stopped() {
+            return Err(self.stop_state.error());
+        }
+        if channel.is_some() {
+            return Err(Error::InvalidState(
+                "Notify channel is already set.".to_string(),
+            ));
+        }
+        *channel = Some(notify_channel);
         Ok(())
     }
 

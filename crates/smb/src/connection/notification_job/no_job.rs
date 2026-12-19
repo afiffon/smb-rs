@@ -10,14 +10,12 @@ impl NotificationJob for NoNotificationJob {
     const SUPPORTED: bool = false;
 
     fn start(
-        _handler: &Arc<ConnectionMessageHandler>,
+        _handler: Weak<ConnectionMessageHandler>,
         _worker: &Arc<WorkerImpl>,
         _label: String,
-    ) -> crate::Result<Self> {
+    ) -> crate::Result<()> {
         Err(Error::InvalidState(
             "Notifications are not supported in single_threaded builds.".to_string(),
         ))
     }
-
-    fn stop(&self) {}
 }
