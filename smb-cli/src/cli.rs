@@ -94,8 +94,9 @@ impl From<CliRpcSyntax> for NdrSyntaxes {
 /// Describes the message signing policy to use. See [`SigningMode`].
 #[derive(ValueEnum, Copy, Clone, Debug, Default)]
 pub enum CliSigningMode {
-    /// Never require signing: fail if the server requires it, and refuse multichannel.
-    /// SMB 3.1.1 still signs what the protocol always signs.
+    /// Never sign: fail if the server requires signing, and refuse multichannel.
+    /// SMB 3.1.1 can't be used unsigned, so with this mode the CLI offers SMB 3.0.2 at
+    /// most.
     Disabled,
     /// Sign only when the server requires it. Allows guest and anonymous sessions.
     Enabled,
@@ -210,8 +211,14 @@ impl Cli {
             CliUseTransport::Netbios => TransportConfig::NetBios,
             CliUseTransport::Default => TransportConfig::Tcp,
         };
+        // The library refuses `SigningMode::Disabled` with SMB 3.1.1 and leaves lowering
+        // the dialect to its caller, here the CLI (see `CliSigningMode::Disabled`).
+        let max_dialect = match self.signing {
+            CliSigningMode::Disabled => Dialect::Smb0302,
+            _ => Dialect::MAX,
+        };
         let connection = ConnectionConfig::default()
-            .with_max_dialect(Some(Dialect::MAX))
+            .with_max_dialect(Some(max_dialect))
             .with_timeout(
                 self.timeout
                     .map(|t| std::time::Duration::from_secs(t.into())),

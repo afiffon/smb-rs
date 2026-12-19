@@ -110,6 +110,19 @@ pub enum SecurityPolicyError {
     /// [`SigningMode::Disabled`][crate::connection::SigningMode::Disabled] is configured.
     #[error("session binding (multichannel) must be signed, but signing is disabled")]
     BindingRequiresSigning,
+    /// [`SigningMode::Disabled`][crate::connection::SigningMode::Disabled] is configured,
+    /// but [`ConnectionConfig::max_dialect`][crate::ConnectionConfig::max_dialect] allows
+    /// SMB 3.1.1, which can't be used unsigned: an authenticated 3.1.1 session signs its
+    /// TREE_CONNECT (MS-SMB2 3.2.4.2.4). Set `max_dialect` to
+    /// [`Dialect::Smb0302`][smb_msg::Dialect::Smb0302] or lower, or use
+    /// [`SigningMode::Enabled`][crate::connection::SigningMode::Enabled]. `max_dialect` is
+    /// the configured value; the client doesn't change it.
+    #[error(
+        "signing is disabled, but the maximum dialect ({max_dialect:?}) allows SMB 3.1.1, which can't be used unsigned: set max_dialect to Smb0302 or lower"
+    )]
+    SigningDisabledNeedsOlderDialect {
+        max_dialect: Option<smb_msg::Dialect>,
+    },
     /// [`EncryptionMode::Required`][crate::connection::EncryptionMode::Required] is
     /// configured, but the server negotiated no encryption: no cipher in its SMB 3.1.1
     /// NEGOTIATE response, or no `SMB2_GLOBAL_CAP_ENCRYPTION` on SMB 3.0 and 3.0.2

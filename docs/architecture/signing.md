@@ -18,18 +18,20 @@ See also: [overview.md](overview.md) and
 The modes are ordered from least to most strict (`SigningMode` derives `Ord`),
 so code can compare with `>=`.
 
-`Disabled` means "never require signing". It behaves as `Enabled`, except
-where `Enabled` would sign, `Disabled` refuses with a `SecurityPolicyError`:
+`Disabled` means "never sign". It behaves as `Enabled`, except where
+`Enabled` would sign, `Disabled` refuses with a `SecurityPolicyError`:
 when the server requires signing (`ServerRequiresSigning`, before any
 credentials are sent), and for session binding (`BindingRequiresSigning`).
-On SMB 2.x and 3.0.x the client signs nothing. On SMB 3.1.1, the messages
-MS-SMB2 always protects still are, in every mode (section 4): the
-TREE_CONNECT request is signed (3.2.4.2.4), and the server's signed final
-SESSION_SETUP response is verified (3.2.5.3.1). An SMB 3.1.1 session is
-unsigned only after those, and only when neither side requires signing.
-The client verifies the final SESSION_SETUP response on older dialects too,
-in every mode: the spec requires that check only on 3.1.1, but the server
-signs that response on every dialect (3.3.5.5.3).
+SMB 3.1.1 can't be used unsigned: an authenticated 3.1.1 session signs its
+TREE_CONNECT in every mode (3.2.4.2.4, section 4). So
+`ConnectionConfig::validate()` refuses `Disabled` unless `max_dialect` is
+below 3.1.1 (`SigningDisabledNeedsOlderDialect`). The error tells the user
+to set `max_dialect` to 3.0.2 or lower; the client doesn't lower it itself
+(conventions: "Fail, don't guess"). With `Disabled`, the client therefore
+signs nothing. It still verifies the server's signed final SESSION_SETUP
+response, as in every mode: the spec requires that check only on 3.1.1
+(3.2.5.3.1), but the server signs that response on every dialect
+(3.3.5.5.3).
 
 ## 2. The decision
 
@@ -153,7 +155,8 @@ Request-specific checks belong with that request, not in the shared pipeline
   `SecurityViolation::UnexpectedSessionSetupResponse`.
 - **TREE_CONNECT on SMB 3.1.1 is signed** for a session that is not guest,
   anonymous or encrypted, whatever the mode (MS-SMB2 3.2.4.2.4; it replaces
-  VALIDATE_NEGOTIATE_INFO in 3.1.1). `Tree::connect` decides with
+  VALIDATE_NEGOTIATE_INFO in 3.1.1). `Disabled` never gets here: it can't
+  use 3.1.1 (section 1). `Tree::connect` decides with
   `Tree::_must_sign_connect`, from the ready session it reads through
   `SessionMessageHandler::session_state`. Samba answers an unsigned one with
   `STATUS_ACCESS_DENIED`.
@@ -201,8 +204,8 @@ Both requests take their bits from `SigningMode` (`connection/config.rs`):
 `NegotiateSecurityMode`, and `session_setup_security_mode(can_sign)`
 SESSION_SETUP's `SessionSecurityMode`, with the same bits:
 `SIGNING_ENABLED` whenever the build can sign, in every mode (the spec sets it
-whenever `RequireMessageSigning` is FALSE, and `Disabled` still signs what the
-spec always requires), and `SIGNING_REQUIRED` only for `Required`. NEGOTIATE
+whenever `RequireMessageSigning` is FALSE), and `SIGNING_REQUIRED` only for
+`Required`. NEGOTIATE
 asks whether any signing algorithm is compiled in, before a dialect is chosen;
 SESSION_SETUP asks `ConnectionInfo::can_sign()`, for the negotiated dialect.
 

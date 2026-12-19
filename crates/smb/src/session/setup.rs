@@ -632,7 +632,7 @@ mod tests {
         #[rustfmt::skip]
         let cases = [
             // mode, dialect, negotiated algorithm, server requires signing
-            (Disabled, Dialect::Smb0311, None, true),
+            (Disabled, Dialect::Smb0302, None, true),
             (Disabled, Dialect::Smb021, None, false),
             (Enabled, Dialect::Smb021, None, true),
             (Required, Dialect::Smb0302, None, false),

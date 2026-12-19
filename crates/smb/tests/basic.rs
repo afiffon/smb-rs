@@ -51,7 +51,7 @@ async fn _test_basic_integration(
 }
 
 /// Guest sessions are never signed (MS-SMB2 3.2.5.3.1), so every signing mode
-/// but `Required` accepts them.
+/// but `Required` accepts them. `Disabled` needs a dialect below SMB 3.1.1.
 #[test_log::test(maybe_async::test(
     not(feature = "async"),
     async(feature = "async", tokio::test(flavor = "multi_thread"))
@@ -76,6 +76,9 @@ async fn test_basic_guest() -> smb::Result<()> {
             _do_minimal_connection_test(
                 ConnectionConfig::default()
                     .with_signing_mode(signing_mode)
+                    .with_max_dialect(
+                        (signing_mode == SigningMode::Disabled).then_some(Dialect::Smb0302)
+                    )
                     .into(),
                 Some(TestConstants::PUBLIC_GUEST_SHARE)
             )
@@ -94,6 +97,8 @@ async fn test_basic_guest() -> smb::Result<()> {
 /// Samba's default `server signing` lets the client choose. `Enabled` and `Disabled`
 /// then run unsigned, and `Required` signs. Encryption is disabled so that SMB 3.x
 /// traffic after the session setup is plain, and its signing is what protects it.
+/// `Disabled` can't use SMB 3.1.1, which signs its TREE_CONNECT (MS-SMB2 3.2.4.2.4):
+/// the connection is refused before it reaches the server.
 #[test_log::test(maybe_async::test(
     not(feature = "async"),
     async(feature = "async", tokio::test(flavor = "multi_thread"))
@@ -113,9 +118,14 @@ async fn test_basic_signing_modes() -> Result<(), Box<dyn std::error::Error>> {
                 .with_max_dialect(Some(dialect))
                 .with_signing_mode(signing_mode)
                 .with_encryption_mode(EncryptionMode::Disabled);
+            let refused = signing_mode == SigningMode::Disabled && dialect == Dialect::Smb0311;
             let result = _do_minimal_connection_test(Some(conn_config), None).await;
-            if let Err(e) = result {
-                failures.push(format!("{dialect:?}, {signing_mode:?}: {e}"));
+            match result {
+                Ok(()) if !refused => {}
+                Err(smb::Error::SecurityPolicy(
+                    SecurityPolicyError::SigningDisabledNeedsOlderDialect { .. },
+                )) if refused => {}
+                result => failures.push(format!("{dialect:?}, {signing_mode:?}: {result:?}")),
             }
         }
     }

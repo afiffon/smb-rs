@@ -27,9 +27,10 @@ pub enum EncryptionMode {
 ///
 /// The modes are ordered from least to most strict. The mode decides whether ordinary
 /// session traffic is signed (`Session.SigningRequired`, MS-SMB2 3.2.5.3.1). Some
-/// messages are signed or verified in every mode, because MS-SMB2 requires it:
+/// messages are signed or verified whatever the mode, because MS-SMB2 requires it:
 /// - on SMB 3.1.1, a TREE_CONNECT request on a session that is not guest, anonymous or
-///   encrypted (3.2.4.2.4);
+///   encrypted (3.2.4.2.4). [`SigningMode::Disabled`] never signs, so it can't use
+///   SMB 3.1.1;
 /// - the server's final SESSION_SETUP response of a session that is not guest or
 ///   anonymous, which the client verifies (3.2.5.3.1 requires it on SMB 3.1.1; this
 ///   client checks it on every dialect, and servers always sign it);
@@ -40,16 +41,20 @@ pub enum EncryptionMode {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum SigningMode {
-    /// Never require signing: like [`SigningMode::Enabled`], except that where `Enabled`
-    /// would sign, the client refuses instead:
+    /// Never sign: like [`SigningMode::Enabled`], except that where `Enabled` would sign,
+    /// the client refuses instead:
+    /// - SMB 3.1.1 can't be used unsigned (MS-SMB2 3.2.4.2.4 signs its TREE_CONNECT), so
+    ///   [`ConnectionConfig::validate`] requires [`ConnectionConfig::max_dialect`] to be
+    ///   [`Dialect::Smb0302`] or lower
+    ///   ([`SecurityPolicyError::SigningDisabledNeedsOlderDialect`]). Set it yourself:
+    ///   the client doesn't lower the dialect for you;
     /// - session setup fails, before any credentials are sent, if the server requires
     ///   signing ([`SecurityPolicyError::ServerRequiresSigning`]);
     /// - session binding and multichannel are refused
     ///   ([`SecurityPolicyError::BindingRequiresSigning`]), in
     ///   [`ConnectionConfig::validate`] and when binding.
     ///
-    /// On SMB 2.x and 3.0.x, nothing is signed. On SMB 3.1.1, the spec-mandated
-    /// TREE_CONNECT signing and final SESSION_SETUP check above still apply.
+    /// The client still verifies the server's signed final SESSION_SETUP response.
     Disabled,
     /// Sign only when the server requires it. This is the MS-SMB2 client default
     /// (`RequireMessageSigning` is FALSE). Guest and anonymous sessions are allowed, unsigned.
@@ -380,6 +385,17 @@ impl ConnectionConfig {
         if self.multichannel.is_enabled() && self.signing_mode == SigningMode::Disabled {
             return Err(SecurityPolicyError::BindingRequiresSigning.into());
         }
+        // An SMB 3.1.1 session that is not guest, anonymous or encrypted signs its
+        // TREE_CONNECT (MS-SMB2 3.2.4.2.4), so a client that never signs can't use 3.1.1.
+        // The user lowers the dialect; the client doesn't do it for them.
+        if self.signing_mode == SigningMode::Disabled
+            && !self.max_dialect.is_some_and(|max| max < Dialect::Smb0311)
+        {
+            return Err(SecurityPolicyError::SigningDisabledNeedsOlderDialect {
+                max_dialect: self.max_dialect,
+            }
+            .into());
+        }
         if (self.signing_mode.always_signs() || self.multichannel.is_enabled()) && !can_sign {
             return Err(SecurityPolicyError::SigningUnavailable { algorithm: None }.into());
         }
@@ -513,6 +529,7 @@ mod tests {
         for mode in [Disabled, Enabled, RequiredUnlessGuest, Required] {
             let config = ConnectionConfig::default()
                 .with_signing_mode(mode)
+                .with_max_dialect(Some(Dialect::Smb0302))
                 .with_multichannel(MultiChannelConfig::Always);
             let expected =
                 (mode == Disabled).then_some(SecurityPolicyError::BindingRequiresSigning);
@@ -536,7 +553,9 @@ mod tests {
             (RequiredUnlessGuest, true),
             (Required, true),
         ] {
-            let config = ConnectionConfig::default().with_signing_mode(mode);
+            let config = ConnectionConfig::default()
+                .with_signing_mode(mode)
+                .with_max_dialect(Some(Dialect::Smb0302));
             assert!(config._validate_signing(true).is_ok(), "{mode:?}");
             let actual = config._validate_signing(false);
             if needs_signing {
@@ -552,6 +571,39 @@ mod tests {
             } else {
                 assert!(actual.is_ok(), "{mode:?}: {actual:?}");
             }
+        }
+    }
+
+    /// `SigningMode::Disabled` never signs, so it needs `max_dialect` below SMB 3.1.1,
+    /// whose TREE_CONNECT is signed (MS-SMB2 3.2.4.2.4). The other modes allow every
+    /// dialect. `Disabled` used to be accepted on 3.1.1 and still signed that request.
+    #[test]
+    fn validate_rejects_disabled_signing_on_smb311() {
+        use SigningMode::*;
+        let refused = |max_dialect| {
+            Some(SecurityPolicyError::SigningDisabledNeedsOlderDialect { max_dialect })
+        };
+        #[rustfmt::skip]
+        let cases = [
+            // mode, max dialect, expected
+            (Disabled, None, refused(None)),
+            (Disabled, Some(Dialect::Smb0311), refused(Some(Dialect::Smb0311))),
+            (Disabled, Some(Dialect::Smb0302), None),
+            (Disabled, Some(Dialect::Smb021), None),
+            (Enabled, None, None),
+            (Enabled, Some(Dialect::Smb0311), None),
+            (Required, None, None),
+        ];
+        for (mode, max_dialect, expected) in cases {
+            let config = ConnectionConfig::default()
+                .with_signing_mode(mode)
+                .with_max_dialect(max_dialect);
+            let actual = match config.validate() {
+                Ok(()) => None,
+                Err(crate::Error::SecurityPolicy(refusal)) => Some(refusal),
+                Err(e) => panic!("{mode:?}, {max_dialect:?}: unexpected error {e}"),
+            };
+            assert_eq!(actual, expected, "{mode:?}, {max_dialect:?}");
         }
     }
 
