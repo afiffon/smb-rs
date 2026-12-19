@@ -57,9 +57,9 @@ check is a pair of `compile_error!`s at `crates/smb/src/lib.rs:4-19`.
 
 Notes:
 
-- `single_threaded` has no `mpsc`/`JoinHandle` in `sync_helpers`, and the
-  notification job (`start_notify`/`stop_notify`) is compiled out
-  (`crates/smb/src/connection.rs:500-505`, `:757-765`).
+- `single_threaded` has no `mpsc`/`JoinHandle` in `sync_helpers`, and no
+  notification job: `NotificationJobImpl` is `NoNotificationJob`, whose
+  `SUPPORTED` is `false` (see [Notifications](#notifications)).
 - `smb-cli` has its own `async` / `single_threaded` / `multi_threaded`
   features (`smb-cli/Cargo.toml`). Its sync features only enable
   `maybe-async/is_sync` and do not forward a threading feature to `smb`, which
@@ -102,8 +102,9 @@ SmbTransport / SmbTransportRead / SmbTransportWrite  (crates/smb-transport/src/t
 3. The worker is stored in `ConnectionMessageHandler.worker`
    (`OnceCell<Arc<WorkerImpl>>`, `connection.rs:555`). SMB2 negotiate runs
    through it. Then `negotaite_complete` (sic) configures the `Transformer`,
-   and unless `single_threaded`, the notification job is started
-   (`connection.rs:500-505`).
+   and if `NotificationJobImpl::SUPPORTED` (not `single_threaded`) and
+   notifications were negotiated, the notification job is started
+   (`ConnectionMessageHandler::start_notify`).
 
 ## 3. The `Worker` trait
 
@@ -203,7 +204,7 @@ parallel mode, each call registers a new waiter for the same `msg_id`.
 | `state: Mutex<WorkerAwaitState<B>>` | `awaiting: HashMap<u64, B::AwaitingNotifier>`: callers blocked on a message id. `pending: HashMap<u64, Result<IncomingMessage>>`: responses that arrived before anyone waited for them. |
 | `backend_impl: Mutex<Option<Arc<B>>>` | The running backend. `stop()` takes it. |
 | `transformer` | Signing, encryption, and compression. |
-| `notify_messages_channel: OnceCell<mpsc::Sender<IncomingMessage>>` | Destination for msg id `u64::MAX` (oplock break and server-to-client notifications). |
+| `notify_messages_channel: std::sync::Mutex<Option<mpsc::Sender<IncomingMessage>>>` | Destination for msg id `u64::MAX` (oplock break and server-to-client notifications): the notification job's channel. `start_notify_channel` sets it, and refuses once the connection stopped. `stop_and_fail_waiters` drops it, which ends the job. A `std` mutex in both modes: it is never held across an `.await`. |
 | `sender: mpsc::Sender<B::SendMessage>` | User threads push serialized messages here. The send loop drains it. |
 | `stop_state: StopState` | Whether the connection stopped, and why (`StopReason`: `Requested`, `ConnectionClosed`, or `SecurityViolation(v)`; the first reason wins). Set by `stop_and_fail_waiters(reason)`, which `ParallelWorker::stop()`, `disconnect_on` and the backends' receive-loop exit call, and by `incoming_data_callback` for a violation. `stopped()` reads it in `send` and `receive_next`, and `error()` gives callers `ConnectionStopped` or the violation. |
 | `timeout: AtomicU64` (ms) | Connection timeout, used as the default per-receive wait. |
@@ -266,7 +267,8 @@ The receive loop calls `rtransport.receive()` and passes the result to
    which logs it.
 3. `msg_id == u64::MAX` (`:124`): only `OplockBreakNotify` or
    `ServerToClientNotification` are accepted. They are forwarded to
-   `notify_messages_channel` if one is set, otherwise a warning is logged.
+   `notify_messages_channel` if one is set (the sender is cloned out of the
+   lock first), otherwise they are dropped with a log line.
 4. Otherwise, under the state lock: if `awaiting` has a waiter for `msg_id`,
    it is removed and signalled with `B::send_notify(tx, msg)`. If not, the
    message goes into `pending` (`:155-166`).
@@ -298,16 +300,53 @@ lock, it records its reason in `ParallelWorker.stop_state` (unless one is
 recorded already) and sends the stopped connection's error to every
 registered waiter. Because `receive_next` checks `stopped()` under the same
 lock, a racing call either sees it or is drained, and later `send()` calls
-fail at once with the same error. See section 9.
+fail at once with the same error. Then it drops the notification channel's
+sender, which ends the notification job. See section 9.
 
 ### Notifications
 
-`ConnectionMessageHandler::start_notify` installs the sender:
-`connection.rs:702` (async, a tokio task plus a bounded channel of 10) and
-`connection.rs:732` (multi_threaded, a thread polling `recv_timeout(100ms)`
-on an unbounded std channel, which stops when the `stop_notifications` flag
-is set or the channel disconnects). The notification path does not use
-`awaiting` or `pending`.
+The notification job receives what the worker forwards to
+`notify_messages_channel` and hands each message to
+`ConnectionMessageHandler::notify`, which routes it to its session by
+session id. The path does not use `awaiting` or `pending`.
+
+Code: `crates/smb/src/connection/notification_job.rs`, with one
+implementation per threading model, picked by `cfg` as `NotificationJobImpl`
+the way `WorkerImpl` is:
+
+| Mode | Type | Runs on | Channel |
+| --- | --- | --- | --- |
+| `async` | `AsyncNotificationJob` (`notification_job/async_job.rs`) | a tokio task | tokio `mpsc`, bounded to 10 |
+| `multi_threaded` | `ThreadingNotificationJob` (`notification_job/threading_job.rs`) | a `std::thread` | std `mpsc`, unbounded |
+| `single_threaded` | `NoNotificationJob` (`notification_job/no_job.rs`) | none | none |
+
+The `NotificationJob` trait has two items:
+
+- `SUPPORTED`: whether the mode runs a job. Negotiation asks the server for
+  notifications, and `Connection::connect` starts the job, only if it is
+  `true`. `NoNotificationJob::start` returns `InvalidState`.
+- `start(handler: Weak<ConnectionMessageHandler>, worker, label)`: creates
+  the channel, gives its sender to `worker.start_notify_channel`, and spawns
+  the loop. `label` is `ConnectionInfo::endpoint_label()` (server name and
+  address), used in the job's log lines. The handler doesn't store the job.
+
+The loop blocks on the channel with no timeout. For each message it upgrades
+the `Weak`; if the handler is gone it ends, otherwise it calls `notify` and
+logs a failure with the label and session id (`handle_notification`).
+
+How the job ends: the worker drops its sender in `stop_and_fail_waiters`,
+which runs on `stop()`, on `disconnect_on`, and when the receive loop exits
+(server close). The channel then closes and the loop's receive returns. A
+handler dropped without `close()` stops its worker in `Drop`, so this covers
+it too. The job has no stop method of its own.
+
+Ownership: the job holds only a `Weak` to the handler, and the handler
+holds the worker, which holds the sender. While the job handles a message it
+holds a strong reference; if the user drops the connection then, the
+handler's `Drop` runs on the job's thread or task. Before #218 both jobs
+held an `Arc` to the handler, whose `Drop` was what stopped them. That cycle
+meant a connection dropped without `close()` was never freed, and the
+`multi_threaded` job polled a stop flag every 100 ms.
 
 ## 6. Backends in detail
 
@@ -533,11 +572,11 @@ Entry points:
 
 - `Connection::close()` (`connection.rs:178-183`) calls `worker.stop()`.
 - `Drop for ConnectionMessageHandler`:
-  - sync (`connection.rs:852-861`): `stop_notify()` (not in
-    `single_threaded`), then `worker.stop().ok()` **inline in `drop`**.
-  - async (`connection.rs:864-878`): `stop_notify()`, then
-    `tokio::task::spawn(async move { worker.stop().await.ok() })`. That call
-    requires a running tokio runtime at drop time.
+  - sync: `worker.stop().ok()` **inline in `drop`**.
+  - async: `tokio::task::spawn(async move { worker.stop().await.ok() })`.
+    That call requires a running tokio runtime at drop time.
+  - The worker's stop closes the notification channel, which ends the
+    notification job (see [Notifications](#notifications)).
 - `ParallelWorker::stop` (`base.rs`): calls
   `stop_and_fail_waiters(StopReason::Requested)` (records the reason and
   fails every waiter), `take()`s the backend (a second call returns
@@ -710,6 +749,9 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
 | `stop_and_close_release_waiters_and_end_both_loops`: a table of cases over a loopback socket. User stop when idle, mid-header, mid-body, and with a send blocked on a peer that doesn't read; server FIN mid-header, mid-body, and later; server RST. Each case checks that a waiting request gets `ConnectionStopped`, that `stop()` and the waiting request return within 2 s (the initial send and `queue_blocking_send` are awaited without that deadline), and that both loops end (before `stop()` when the server closed) | `parallel/tests.rs` | async + multi_threaded |
 | `concurrent_stops` (two `stop()`s at once, on an open connection and racing a server close: one `Ok`, one `InvalidState`), `drop_without_stop` (the loops still end once the server closes, and the worker and backend are freed: no reference cycle) | `parallel/tests.rs` | async + multi_threaded |
 | `closed_response_channel_is_a_typed_disconnect`, `response_timeout_is_distinct_from_disconnect` | `parallel/tests.rs` | async + multi_threaded |
+| `job_ends_when_the_connection_stops`: after a user stop and after a server close, the notification job ends and releases the handler (strong count 1, weak count 0) within 2 s | `connection/notification_job.rs` | async + multi_threaded |
+| `handler_with_a_job_is_freed_when_dropped`: a handler with a running job is freed once the user drops it (`Weak::upgrade` fails within 2 s) | `connection/notification_job.rs` | all three (`single_threaded` starts no job) |
+| `notifications_are_delivered_and_dont_stall_receive`: notifications reach the session, and more than the async channel holds don't stall the receive loop | `connection.rs` | async + multi_threaded |
 | `pauses_keep_message_framing`, `shutdown_wakes_a_blocked_read`, `io_error_kinds_map_to_explicit_errors`, `read_timeout_needs_a_configured_timeout` (sync), `shutdown_handle_wakes_a_blocked_read_and_write` | `crates/smb-transport/src/tcp/transport.rs` | transport sync / async |
 | `transport_errors_convert_to_one_error_per_condition`, `io_adapters_preserve_categories_and_typed_causes` | `crates/smb/src/error.rs` | all |
 | `SmbTcpMessageHeader` binrw round-trip | `crates/smb-transport/src/tcp/msg.rs:19-30` | transport |

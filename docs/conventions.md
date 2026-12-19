@@ -53,6 +53,10 @@ The `smb` crate builds in exactly one of three modes: `async`,
   backend holds at most a `Weak` to it, and the loops hold the strong
   references they need. Otherwise a worker dropped without `stop()` is never
   freed, and neither is the socket its backend holds (#212).
+- **The notification job doesn't own the connection either.** It holds a
+  `Weak` to the connection's handler and ends when the worker closes its
+  channel on stop. It has one implementation per mode behind the
+  `NotificationJob` trait, like the worker (#218).
 - **Keep mode differences out of observable behavior.** The same failure
   should produce the same error in every mode (see [Errors](#errors)).
 - **Don't use a timeout to stop or wake a thread.** Use a signal: a channel
