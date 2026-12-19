@@ -425,13 +425,10 @@ pub(crate) trait SessionSetupProperties {
 
     fn _make_default_request(buffer: Vec<u8>, conn_info: &ConnectionInfo) -> OutgoingMessage {
         let dfs = conn_info.negotiation.caps.dfs();
-        let (signing_enabled, signing_required) = conn_info
+        let security_mode = conn_info
             .config
             .signing_mode
-            .security_mode_bits(conn_info.can_sign());
-        let security_mode = SessionSecurityMode::new()
-            .with_signing_enabled(signing_enabled)
-            .with_signing_required(signing_required);
+            .session_setup_security_mode(conn_info.can_sign());
         OutgoingMessage::new(
             SessionSetupRequest::new(
                 buffer,

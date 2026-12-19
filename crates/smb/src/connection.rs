@@ -368,10 +368,10 @@ impl Connection {
             .client_name
             .clone()
             .unwrap_or_else(|| "smb-client".to_string());
-        let (signing_enabled, signing_required) = self
+        let security_mode = self
             .config
             .signing_mode
-            .security_mode_bits(!signing_algorithms.is_empty());
+            .negotiate_security_mode(!signing_algorithms.is_empty());
         let has_encryption = !encrypting_algorithms.is_empty();
 
         // Context list supported on SMB3.1.1+
@@ -460,10 +460,6 @@ impl Connection {
             }
             capabilities
         };
-
-        let security_mode = NegotiateSecurityMode::new()
-            .with_signing_enabled(signing_enabled)
-            .with_signing_required(signing_required);
 
         NegotiateRequest {
             security_mode,

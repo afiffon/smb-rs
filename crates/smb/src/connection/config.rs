@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use smb_msg::Dialect;
+use smb_msg::{Dialect, NegotiateSecurityMode, SessionSecurityMode};
 use smb_transport::config::*;
 
 use crate::SecurityPolicyError;
@@ -64,15 +64,29 @@ pub enum SigningMode {
 }
 
 impl SigningMode {
-    /// The `SecurityMode` bits the client sends in NEGOTIATE (MS-SMB2 3.2.4.2.2.2) and
-    /// SESSION_SETUP (3.2.4.2.3) requests: `(SIGNING_ENABLED, SIGNING_REQUIRED)`.
+    /// The `SecurityMode` the client sends in a NEGOTIATE request (MS-SMB2 3.2.4.2.2.2).
     ///
-    /// `SIGNING_REQUIRED` is `RequireMessageSigning`, which only [`SigningMode::Required`]
-    /// sets. Otherwise the spec sets `SIGNING_ENABLED`, in every mode: even
-    /// [`SigningMode::Disabled`] signs what MS-SMB2 always requires to be signed. `can_sign`
-    /// is whether this build has a signer; without one, the client claims neither bit.
-    pub(crate) fn security_mode_bits(self, can_sign: bool) -> (bool, bool) {
-        (can_sign, can_sign && self == SigningMode::Required)
+    /// `SIGNING_ENABLED` is set whenever the build can sign (`can_sign`), in every mode:
+    /// the spec sets it whenever `RequireMessageSigning` is FALSE. `SIGNING_REQUIRED` is
+    /// `RequireMessageSigning`, which only [`SigningMode::Required`] sets. Without a
+    /// signer, the client claims neither.
+    pub(crate) fn negotiate_security_mode(self, can_sign: bool) -> NegotiateSecurityMode {
+        NegotiateSecurityMode::new()
+            .with_signing_enabled(can_sign)
+            .with_signing_required(can_sign && self.requires_message_signing())
+    }
+
+    /// The `SecurityMode` the client sends in a SESSION_SETUP request (MS-SMB2 3.2.4.2.3),
+    /// with the same bits as [`Self::negotiate_security_mode`].
+    pub(crate) fn session_setup_security_mode(self, can_sign: bool) -> SessionSecurityMode {
+        SessionSecurityMode::new()
+            .with_signing_enabled(can_sign)
+            .with_signing_required(can_sign && self.requires_message_signing())
+    }
+
+    /// The spec's `Client.RequireMessageSigning` (MS-SMB2 3.2.1.1).
+    fn requires_message_signing(self) -> bool {
+        self == SigningMode::Required
     }
 
     /// Whether this mode signs every authenticated session, whatever the server requires,

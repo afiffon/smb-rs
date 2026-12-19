@@ -196,8 +196,10 @@ The client sets `SIGNING_REQUIRED` in NEGOTIATE (MS-SMB2 3.2.4.2.2.2,
   rejects guest when `RequireMessageSigning` is TRUE unless insecure guest
   access is allowed. A mode that accepts guests must not ask for that.
 
-Both requests take their bits from one helper,
-`SigningMode::security_mode_bits(can_sign)` (`connection/config.rs`):
+Both requests take their bits from `SigningMode` (`connection/config.rs`):
+`negotiate_security_mode(can_sign)` builds NEGOTIATE's
+`NegotiateSecurityMode`, and `session_setup_security_mode(can_sign)`
+SESSION_SETUP's `SessionSecurityMode`, with the same bits:
 `SIGNING_ENABLED` whenever the build can sign, in every mode (the spec sets it
 whenever `RequireMessageSigning` is FALSE, and `Disabled` still signs what the
 spec always requires), and `SIGNING_REQUIRED` only for `Required`. NEGOTIATE
