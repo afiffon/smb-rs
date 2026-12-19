@@ -250,29 +250,40 @@ rule, nothing else on the connection can be trusted.
 discard the message and fail only the request it answers (3.2.5.1.3). CI's
 feature list does not include it.
 
-`SecurityViolation::requires_disconnect` is the one place that decides, for
-both behaviors. How the connection is dropped:
+`SecurityViolation::should_disconnect` is the one place that decides, for
+both behaviors. Each worker records why its connection stopped in a
+`StopState` (`worker/worker_trait.rs`): `StopReason::Requested`,
+`ConnectionClosed` or `SecurityViolation(v)`, the first one winning. How the
+connection is dropped:
 
-- **Violations the worker finds** (the transformer's): the worker records the
-  violation in its `DisconnectReason` (`worker/worker_trait.rs`), then ends
-  the connection the way a server close does. `ParallelWorker::incoming_data_callback`
-  (`worker/parallel/base.rs`, both backends) returns `Error::ConnectionStopped`
-  to end the receive loop, whose cleanup fails every waiter.
-  `SingleWorker::_on_error` (`single_worker.rs`) drops the transport.
+- **Violations the worker finds** (the transformer's): the worker records
+  the violation in its `StopState`, then ends the connection the way a
+  server close does. `ParallelWorker::incoming_data_callback`
+  (`worker/parallel/base.rs`, both backends) returns
+  `Error::ConnectionStopped` to end the receive loop, whose cleanup fails
+  every waiter and closes the connection, also ending a send blocked on a
+  server that doesn't read. `SingleWorker::_on_error` (`single_worker.rs`)
+  closes the connection and drops the transport.
   Reason: the worker loops end on `ConnectionStopped` only (see "Errors" in
   the conventions), so this reuses one path in all three modes.
-- **Violations a session finds** (above the worker): the session reports them
-  through `ConnectionMessageHandler::security_violation`, which calls
-  `Worker::disconnect_on`. `ParallelWorker` fails its waiters and closes the
+- **Violations a session finds** (above the worker):
+  `ChannelMessageHandler::_verify_protection` and
+  `SessionSetup::validate_setup_response` report them through
+  `ChannelMessageHandler::report_violation`, which calls
+  `Worker::security_violation`. That provided trait method is the only
+  caller of `Worker::disconnect_on`, and calls it only if
+  `should_disconnect()`. `ParallelWorker` fails its waiters and closes the
   connection through `MultiWorkerBackend::disconnect`, without waiting for
-  the loops; `SingleWorker` drops the transport.
-- **What callers see:** `DisconnectReason::error` turns the stopped
-  connection's `ConnectionStopped` into `Error::SecurityViolation(v)` wherever
-  an error leaves the worker: waiters, `send`, `receive_next`, and
+  the loops; `SingleWorker` closes the connection through its shutdown
+  handle, which wakes a call blocked reading it, then drops the transport.
+- **What callers see:** `StopState::error` gives `Error::SecurityViolation(v)`
+  for a connection dropped for `v`, and `ConnectionStopped` otherwise,
+  wherever an error leaves the worker: waiters, `send`, `receive_next`, and
   `SingleWorker::stop`. A response that arrived before the violation is still
   returned.
 - Under `minimal-security-checks`, an `InvalidSignature` names its message
-  ID, so `ParallelWorker` passes it to the one waiting request only.
+  ID (`Error::associated_msg_id`), so `ParallelWorker` passes it to the one
+  waiting request only.
 
 ## 7. ksmbd compatibility
 

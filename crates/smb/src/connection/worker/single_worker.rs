@@ -3,14 +3,14 @@ use crate::{
     error::*,
     msg_handler::{IncomingMessage, OutgoingMessage, ReceiveOptions, SendMessageResult},
 };
-use smb_transport::SmbTransport;
+use smb_transport::{SmbTransport, SmbTransportShutdown};
 use std::sync::OnceLock;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use super::{DisconnectReason, Worker};
+use super::{StopReason, StopState, Worker};
 
 /// Single-threaded worker.
 pub struct SingleWorker {
@@ -18,34 +18,40 @@ pub struct SingleWorker {
     // since we can't have mutable references to the same object in multiple threads,
     // which is useful in the async worker.
     transport: Mutex<OnceLock<Box<dyn SmbTransport>>>,
+    /// Closes the connection without the transport lock, which a call blocked in a read
+    /// holds. `stop` and `disconnect_on` close through it first, so they don't wait for
+    /// that read to time out.
+    connection: Box<dyn SmbTransportShutdown>,
     transformer: Transformer,
-    disconnect: DisconnectReason,
+    /// Whether the connection stopped, and why. The transport is dropped when it does.
+    stop_state: StopState,
 }
 
 impl Worker for SingleWorker {
     fn start(transport: Box<dyn SmbTransport>, timeout: Duration) -> crate::Result<Arc<Self>> {
         transport.set_read_timeout(timeout)?;
+        let connection = transport.shutdown_handle()?;
         Ok(Arc::new(Self {
             transport: Mutex::new(OnceLock::from(transport)),
+            connection,
             transformer: Transformer::default(),
-            disconnect: DisconnectReason::default(),
+            stop_state: StopState::default(),
         }))
     }
 
     fn stop(&self) -> crate::Result<()> {
-        self.transport
-            .lock()?
-            .take()
-            .ok_or_else(|| self.disconnect.error())?;
-        Ok(())
+        let stopped_here = self._close(StopReason::Requested);
+        self._drop_transport();
+        if stopped_here {
+            Ok(())
+        } else {
+            Err(self.stop_state.error())
+        }
     }
 
     fn disconnect_on(&self, violation: SecurityViolation) {
-        self.disconnect.set(violation);
-        match self.transport.lock() {
-            Ok(mut transport) => drop(transport.take()),
-            Err(e) => log::debug!("Transport lock poisoned while disconnecting: {e}"),
-        }
+        self._close(StopReason::SecurityViolation(violation));
+        self._drop_transport();
     }
 
     fn send(&self, msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
@@ -55,7 +61,7 @@ impl Worker for SingleWorker {
         let msg_to_send = self.transformer.transform_outgoing(msg)?;
 
         let mut t = self.transport.lock()?;
-        let transport = t.get_mut().ok_or_else(|| self.disconnect.error())?;
+        let transport = t.get_mut().ok_or_else(|| self.stop_state.error())?;
         if let Err(e) = transport.send(&msg_to_send) {
             return Err(self._on_error(&mut t, e.into()));
         }
@@ -72,7 +78,7 @@ impl Worker for SingleWorker {
     fn receive_next<'a>(&self, options: &'a ReceiveOptions<'a>) -> crate::Result<IncomingMessage> {
         // Receive next message
         let mut t = self.transport.lock()?;
-        let transport = t.get_mut().ok_or_else(|| self.disconnect.error())?;
+        let transport = t.get_mut().ok_or_else(|| self.stop_state.error())?;
 
         if options.timeout.is_some() {
             // TODO: implement receive with timeout in options.
@@ -101,29 +107,56 @@ impl Worker for SingleWorker {
 }
 
 impl SingleWorker {
-    /// Drops the transport if `error` ends the connection, so later calls fail at once,
-    /// and returns the error for the caller.
+    /// Ends the connection for `reason`: records it, and closes the connection, which
+    /// wakes a call blocked reading it. Returns whether this call stopped the connection.
     ///
-    /// The connection ends when the server closed it, or on a [`SecurityViolation`] that
-    /// requires a disconnect; later calls then report that violation.
-    fn _on_error(&self, transport: &mut OnceLock<Box<dyn SmbTransport>>, error: Error) -> Error {
-        match error {
-            Error::ConnectionStopped => {
-                log::error!("Connection closed.");
-                transport.take();
-            }
-            Error::SecurityViolation(violation) if violation.requires_disconnect() => {
-                self.disconnect.set(violation);
-                transport.take();
-            }
-            _ => {}
+    /// `stop`, `disconnect_on` and `_on_error` all end the connection here, then drop the
+    /// transport, so later calls fail at once with the stopped connection's error.
+    fn _close(&self, reason: StopReason) -> bool {
+        let stopped_here = self.stop_state.stop(reason);
+        if let Err(e) = self.connection.shutdown() {
+            log::debug!("Failed to shut down the connection: {e}");
         }
-        error
+        stopped_here
+    }
+
+    /// Drops the transport, once a call blocked reading it has returned.
+    fn _drop_transport(&self) {
+        match self.transport.lock() {
+            Ok(mut transport) => drop(transport.take()),
+            Err(e) => log::debug!("Transport lock poisoned while dropping it: {e}"),
+        }
+    }
+
+    /// Drops the transport if `error` ends the connection, and returns the error for the
+    /// caller: then the stopped connection's error, so a call that `stop` or
+    /// `disconnect_on` woke reports why.
+    ///
+    /// The connection ends when it was closed, or on a [`SecurityViolation`] that should
+    /// end it (see [`SecurityViolation::should_disconnect`]).
+    fn _on_error(&self, transport: &mut OnceLock<Box<dyn SmbTransport>>, error: Error) -> Error {
+        let reason = match error {
+            Error::ConnectionStopped => {
+                if !self.stop_state.is_stopped() {
+                    log::error!("Connection was closed by the server.");
+                }
+                StopReason::ConnectionClosed
+            }
+            Error::SecurityViolation(violation) if violation.should_disconnect() => {
+                StopReason::SecurityViolation(violation)
+            }
+            error => return error,
+        };
+        self._close(reason);
+        transport.take();
+        self.stop_state.error()
     }
 }
 
 impl std::fmt::Debug for SingleWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SingleWorker").finish_non_exhaustive()
+        f.debug_struct("SingleWorker")
+            .field("stop_state", &self.stop_state)
+            .finish_non_exhaustive()
     }
 }

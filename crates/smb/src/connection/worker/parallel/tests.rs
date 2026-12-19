@@ -8,10 +8,13 @@
 
 use super::{Backend, ParallelWorker, backend_trait::MultiWorkerBackend, base};
 use crate::{
-    Error,
+    Error, SecurityViolation,
     connection::worker::{
         Worker,
-        tests::{Step, echo_response, receive_options, serve, start_worker},
+        tests::{
+            LIMIT, Step, echo_response, finish, receive_options, serve, spawn, start_worker,
+            transform_message,
+        },
     },
     msg_handler::OutgoingMessage,
 };
@@ -21,49 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long a stop, or a request on a connection that is gone, may take.
-const LIMIT: Duration = Duration::from_secs(2);
 /// How long a server keeps an idle connection open: longer than any test.
 const HOLD: Duration = Duration::from_secs(20);
-
-/// A call running in the background: a task under `async`, a thread otherwise.
-#[cfg(feature = "async")]
-type Pending<T> = tokio::task::JoinHandle<T>;
-#[cfg(not(feature = "async"))]
-type Pending<T> = std::sync::mpsc::Receiver<T>;
-
-/// Runs `$call` on a clone of the `$worker` Arc in the background and returns a
-/// [`Pending`] for [`finish`]. Write `$call` without `.await`: the macro adds it.
-macro_rules! spawn {
-    ($worker:ident => $call:expr) => {{
-        let $worker = Arc::clone(&$worker);
-        #[cfg(feature = "async")]
-        let pending = tokio::spawn(async move { $call.await });
-        #[cfg(not(feature = "async"))]
-        let pending = {
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || tx.send($call).ok());
-            rx
-        };
-        pending
-    }};
-}
-
-/// Waits for a [`spawn`]ed call. Fails the test if it takes longer than [`LIMIT`], so a
-/// hang is a failure rather than a stuck test run.
-#[cfg(feature = "async")]
-async fn finish<T>(pending: Pending<T>, what: &str) -> T {
-    tokio::time::timeout(LIMIT, pending)
-        .await
-        .unwrap_or_else(|_| panic!("{what} did not return within {LIMIT:?}"))
-        .unwrap()
-}
-#[cfg(not(feature = "async"))]
-fn finish<T>(pending: Pending<T>, what: &str) -> T {
-    pending
-        .recv_timeout(LIMIT)
-        .unwrap_or_else(|_| panic!("{what} did not return within {LIMIT:?}"))
-}
 
 #[cfg(not(feature = "async"))]
 use std::thread::sleep;
@@ -82,12 +44,12 @@ async fn loops_finished(worker: &ParallelWorker) -> bool {
 
 /// Waits until both loops have ended. Fails the test if that takes longer than [`LIMIT`].
 #[maybe_async::maybe_async]
-async fn assert_loops_end(worker: &ParallelWorker) {
+async fn assert_loops_end(worker: &ParallelWorker, what: &str) {
     let start = Instant::now();
     while !loops_finished(worker).await {
         assert!(
             start.elapsed() < LIMIT,
-            "loops still running after {LIMIT:?}"
+            "{what}: loops still running after {LIMIT:?}"
         );
         sleep(Duration::from_millis(10)).await;
     }
@@ -109,6 +71,34 @@ enum End {
     UserStop,
     /// The server closes (or resets) the connection; `stop()` comes after the loops ended.
     ServerCloses,
+    /// A session reports a [`SecurityViolation`] ([`Worker::security_violation`]); the
+    /// client drops the connection. `stop()` comes after the loops ended.
+    ViolationReported,
+    /// The server sends an encrypted message for an unknown session, which the worker
+    /// drops the connection for (MS-SMB2 3.2.5.1.1.1). `stop()` comes after the loops ended.
+    ViolationReceived,
+}
+
+/// The violation of [`End::ViolationReported`] and [`End::ViolationReceived`]. One that
+/// drops the connection with and without `minimal-security-checks`.
+const VIOLATION: SecurityViolation =
+    SecurityViolation::UnknownEncryptedSession { session_id: 0x1234 };
+
+impl End {
+    /// Whether the connection ends without `stop()`, which then only joins the loops.
+    fn ends_by_itself(self) -> bool {
+        !matches!(self, End::UserStop)
+    }
+
+    /// Whether `result` is the error a request on the ended connection gets.
+    fn is_expected_error<T>(self, result: &crate::Result<T>) -> bool {
+        match self {
+            End::UserStop | End::ServerCloses => matches!(result, Err(Error::ConnectionStopped)),
+            End::ViolationReported | End::ViolationReceived => {
+                matches!(result, Err(Error::SecurityViolation(v)) if *v == VIOLATION)
+            }
+        }
+    }
 }
 
 /// What the client does besides waiting for a response.
@@ -128,6 +118,16 @@ struct Case {
     server: Vec<Step>,
     client: Client,
     end: End,
+}
+
+/// A server that sends [`VIOLATION`] once the client is busy, then keeps the connection
+/// open: only the client can end it.
+fn violation_received() -> Vec<Step> {
+    vec![
+        Step::Pause(Duration::from_millis(100)),
+        Step::Write(transform_message(0x1234)),
+        Step::Pause(HOLD),
+    ]
 }
 
 fn cases() -> Vec<Case> {
@@ -175,11 +175,38 @@ fn cases() -> Vec<Case> {
             client: Client::SendBlocks,
             ..case("send blocked", vec![Step::Pause(HOLD)], End::UserStop)
         },
+        case(
+            "violation reported",
+            vec![Step::Pause(HOLD)],
+            End::ViolationReported,
+        ),
+        Case {
+            client: Client::SendBlocks,
+            ..case(
+                "violation reported, send blocked",
+                vec![Step::Pause(HOLD)],
+                End::ViolationReported,
+            )
+        },
+        case(
+            "violation received",
+            violation_received(),
+            End::ViolationReceived,
+        ),
+        Case {
+            client: Client::SendBlocks,
+            ..case(
+                "violation received, send blocked",
+                violation_received(),
+                End::ViolationReceived,
+            )
+        },
     ]
 }
 
-/// A request waiting for a response gets [`Error::ConnectionStopped`] promptly however the
-/// connection ends, both loops end, and `stop()` returns `Ok` promptly.
+/// A request waiting for a response fails promptly however the connection ends, with
+/// [`Error::ConnectionStopped`] or the violation it was dropped for; both loops end, also
+/// with a send blocked on a server that doesn't read; and `stop()` returns `Ok` promptly.
 #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
 async fn stop_and_close_release_waiters_and_end_both_loops() {
     for case in cases() {
@@ -200,19 +227,25 @@ async fn stop_and_close_release_waiters_and_end_both_loops() {
         // Let the waiter register and the server act.
         sleep(Duration::from_millis(200)).await;
 
-        if let End::ServerCloses = case.end {
-            assert_loops_end(&worker).await;
+        if let End::ViolationReported = case.end {
+            let reported = spawn!(worker => worker.security_violation(VIOLATION));
+            let reported = finish(reported, &format!("{name}: security_violation")).await;
+            assert!(matches!(reported, Error::SecurityViolation(v) if v == VIOLATION));
+        }
+        if case.end.ends_by_itself() {
+            assert_loops_end(&worker, name).await;
+            // A dead connection fails fast, with the same error.
+            let later = spawn!(worker => worker.receive_next(&receive_options(2)));
+            let later = finish(later, &format!("{name}: later request")).await;
+            assert!(case.end.is_expected_error(&later), "{name}: {later:?}");
         }
         let stop = spawn!(worker => worker.stop());
         let stop = finish(stop, &format!("{name}: stop")).await;
         assert!(stop.is_ok(), "{name}: {stop:?}");
-        assert_loops_end(&worker).await;
+        assert_loops_end(&worker, name).await;
 
         let waited = finish(waiter, &format!("{name}: waiter")).await;
-        assert!(
-            matches!(waited, Err(Error::ConnectionStopped)),
-            "{name}: {waited:?}"
-        );
+        assert!(case.end.is_expected_error(&waited), "{name}: {waited:?}");
     }
 }
 
@@ -239,7 +272,7 @@ async fn concurrent_stops() {
                 .any(|r| matches!(r, Err(Error::InvalidState(_)))),
             "{results:?}"
         );
-        assert_loops_end(&worker).await;
+        assert_loops_end(&worker, "concurrent stops").await;
     }
 }
 

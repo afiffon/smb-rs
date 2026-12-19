@@ -161,10 +161,11 @@ parallel mode, each call registers a new waiter for the same `msg_id`.
 
 `crates/smb/src/connection/worker/single_worker.rs`
 
-- State: `transport: Mutex<OnceLock<Box<dyn SmbTransport>>>`, `transformer`,
-  `timeout` (`:16-23`).
-- `start` (`:26-33`): `transport.set_read_timeout(timeout)`, so the connection
-  timeout **is** the socket read timeout. It does not split the transport and
+- State: `transport: Mutex<OnceLock<Box<dyn SmbTransport>>>`, `connection`
+  (the transport's shutdown handle), `transformer`, and `stop_state`
+  (`StopState`, section 5).
+- `start`: `transport.set_read_timeout(timeout)`, so the connection
+  timeout **is** the socket read timeout, and `transport.shutdown_handle()`. It does not split the transport and
   starts no threads.
 - `send` (`:43-61`): transforms, locks the transport, and calls
   `transport.send()` inline.
@@ -180,9 +181,14 @@ parallel mode, each call registers a new waiter for the same `msg_id`.
 - `options.timeout.is_some()` hits `unimplemented!()` (`:68-71`).
   `Directory::watch_timeout` (`crates/smb/src/resource/directory.rs:242`) is
   not cfg-gated and sets a per-receive timeout, so it panics in this mode.
-- `stop` (`:35-41`): `take()`s the transport, which drops it and closes the
-  socket. A second stop returns `ConnectionStopped`. Later `send` or
-  `receive_next` calls also return `ConnectionStopped`.
+- `stop` and `disconnect_on` first close the connection through the shutdown
+  handle (`_close`), without the transport lock: a call on another thread
+  blocked in `receive()` holds that lock, and the close wakes it. Then they
+  take the lock and drop the transport. `_on_error`, which a call that sees a
+  closed connection or a violation runs under the lock, ends the connection
+  the same way and returns `stop_state.error()`, so a call that `stop` or
+  `disconnect_on` woke reports why. A second stop returns the stopped
+  connection's error, as do later `send` or `receive_next` calls.
 - Server notifications (msg id `u64::MAX`) are not routed in this mode.
   `receive_next` returns them as `UnexpectedMessageId`.
 
@@ -199,7 +205,7 @@ parallel mode, each call registers a new waiter for the same `msg_id`.
 | `transformer` | Signing, encryption, and compression. |
 | `notify_messages_channel: OnceCell<mpsc::Sender<IncomingMessage>>` | Destination for msg id `u64::MAX` (oplock break and server-to-client notifications). |
 | `sender: mpsc::Sender<B::SendMessage>` | User threads push serialized messages here. The send loop drains it. |
-| `stopped: AtomicBool` | Set by `stop_and_fail_waiters()`, which `ParallelWorker::stop()` and the backends' receive-loop exit call. Checked in `send`, `receive_next` and `outgoing_data_callback`. |
+| `stop_state: StopState` | Whether the connection stopped, and why (`StopReason`: `Requested`, `ConnectionClosed`, or `SecurityViolation(v)`; the first reason wins). Set by `stop_and_fail_waiters(reason)`, which `ParallelWorker::stop()`, `disconnect_on` and the backends' receive-loop exit call, and by `incoming_data_callback` for a violation. `stopped()` reads it in `send` and `receive_next`, and `error()` gives callers `ConnectionStopped` or the violation. |
 | `timeout: AtomicU64` (ms) | Connection timeout, used as the default per-receive wait. |
 
 Ownership: `ParallelWorker.backend_impl -> Arc<Backend>`. The backend does
@@ -267,7 +273,8 @@ The receive loop calls `rtransport.receive()` and passes the result to
 
 `ParallelWorker::receive_next` (`base.rs:278-314`):
 
-1. Under the state lock: if `self.stopped()`, it returns `ConnectionStopped`.
+1. Under the state lock: if `self.stopped()`, it returns the stopped
+   connection's error (`stop_state.error()`).
    If `pending` has the id, it removes and returns that entry. Otherwise it
    creates a notifier/waiter pair and inserts the notifier into `awaiting`.
 2. Outside the lock: `B::wait_on_waiter(rx, timeout)`, where `timeout` is
@@ -287,10 +294,11 @@ The receive loop calls `rtransport.receive()` and passes the result to
 (`base.rs`) before it stops the backend, and the backend calls it again
 when a receive loop exits, for any reason. Releasing waiters in `stop()`
 first means they never wait for the backend's loops to end. Under the `state`
-lock, it sets `ParallelWorker.stopped` and sends `Err(ConnectionStopped)` to
-every registered waiter. Because `receive_next` checks `stopped` under the
-same lock, a racing call either sees the flag or is drained, and later
-`send()` calls fail at once with `ConnectionStopped`. See section 9.
+lock, it records its reason in `ParallelWorker.stop_state` (unless one is
+recorded already) and sends the stopped connection's error to every
+registered waiter. Because `receive_next` checks `stopped()` under the same
+lock, a racing call either sees it or is drained, and later `send()` calls
+fail at once with the same error. See section 9.
 
 ### Notifications
 
@@ -322,8 +330,11 @@ is set or the channel disconnects). The notification path does not use
           Err(e) => log::error!(...),
       }
   }
-  worker.stop_and_fail_waiters(); // stopped = true, fail waiters
-  if closed_by_server { worker.sender.send(SendLoopMessage::Stop); } // wake the send thread
+  worker.stop_and_fail_waiters(StopReason::ConnectionClosed); // fail waiters
+  if closed_by_server {
+      worker.sender.send(SendLoopMessage::Stop); // wake a send thread waiting for a message
+      self.disconnect(); // close the connection: ends a send thread blocked in a write
+  }
   ```
 
   `worker` is the loop's own `Arc<ParallelWorker>`, passed in by `start`.
@@ -351,8 +362,8 @@ is set or the channel disconnects). The notification path does not use
   (the connection died), the channel is closed, and the failed send is
   logged at debug level. It then joins both threads.
 - The backend has its **own** `stopped: AtomicBool`, separate from
-  `ParallelWorker.stopped`. The receive loop's exit sets
-  `ParallelWorker.stopped` through `stop_and_fail_waiters()`.
+  `ParallelWorker.stop_state`. The receive loop's exit sets
+  `ParallelWorker.stop_state` through `stop_and_fail_waiters()`.
 
 ### `AsyncBackend` (`async`): `parallel/async_backend.rs`
 
@@ -527,8 +538,9 @@ Entry points:
   - async (`connection.rs:864-878`): `stop_notify()`, then
     `tokio::task::spawn(async move { worker.stop().await.ok() })`. That call
     requires a running tokio runtime at drop time.
-- `ParallelWorker::stop` (`base.rs`): calls `stop_and_fail_waiters()`
-  (sets `ParallelWorker.stopped` and fails every waiter), `take()`s the backend (a second call returns
+- `ParallelWorker::stop` (`base.rs`): calls
+  `stop_and_fail_waiters(StopReason::Requested)` (records the reason and
+  fails every waiter), `take()`s the backend (a second call returns
   `InvalidState("No backend present for worker.")`), then calls
   `backend.stop()`.
 
@@ -538,7 +550,8 @@ reading) is ended from outside.
 
 `ThreadingBackend`:
 
-1. `ParallelWorker.stopped = true`, and every waiter gets `ConnectionStopped`.
+1. `ParallelWorker.stop_state` records `Requested`, unless it was already
+   stopped, and every waiter gets the stopped connection's error.
 2. `ThreadingBackend.stopped = true`. The handles are taken.
 3. `sender.send(SendLoopMessage::Stop)`, which ends a send thread that
    waits for a message.
@@ -562,14 +575,14 @@ reading) is ended from outside.
 Stop caused by the connection dying (no user stop):
 
 - **multi_threaded**: on `ConnectionStopped`, the receive loop sets
-  `ThreadingBackend.stopped`, exits, and calls `stop_and_fail_waiters()`,
-  which sets `ParallelWorker.stopped` and fails all waiters. Later `send()`
-  and `receive_next()` calls return `ConnectionStopped` at once. It then
-  sends `Stop` to wake the send thread. A send thread waiting on the channel
-  exits and shuts the socket down, so no thread is left waiting for
-  `stop()`. A send thread blocked in `write_all` sees `Stop` only once that
-  write returns; until then, only an explicit `stop()`, which closes the
-  socket through the shutdown handle, ends it. If the **send** loop
+  `ThreadingBackend.stopped`, exits, and calls
+  `stop_and_fail_waiters(StopReason::ConnectionClosed)`, which fails all
+  waiters. Later `send()` and `receive_next()` calls fail at once. It then
+  sends `Stop` to wake a send thread waiting on the channel, and closes the
+  connection through the shutdown handle, which ends a send thread blocked in
+  `write_all`. That matters when the receive loop ended on a security
+  violation: the server is still connected and may not be reading. So no
+  thread is left waiting for `stop()`. If the **send** loop
   sees the closed connection first, it sets `ThreadingBackend.stopped`,
   shuts the connection down (which ends the receive loop), and drops the
   channel receiver. A later `stop()` logs the closed channel at debug level.
@@ -585,7 +598,7 @@ Stop caused by the connection dying (no user stop):
 
 | Error | Meaning / producer |
 | --- | --- |
-| `Error::ConnectionStopped` | The connection is gone: stopped by the user, or closed by the peer. **Every worker reports a dead connection to callers this way.** Produced by `From<TransportError>` for `NotConnected`, by `receive_next` when `stopped` is set, by `send()` when stopped or on a closed channel, by dropped waiters, by the loop-exit drain, by `SingleWorker` after `stop`, and by a backend `stop()` called twice. It is the only error that ends the worker loops. |
+| `Error::ConnectionStopped` | The connection is gone: stopped by the user, or closed by the peer. **Every worker reports a dead connection to callers this way.** Produced by `From<TransportError>` for `NotConnected`, by `receive_next` when the worker is stopped (or the violation it was dropped for, see [signing.md](signing.md) section 6), by `send()` when stopped or on a closed channel, by dropped waiters, by the loop-exit drain, by `SingleWorker` after `stop`, and by a backend `stop()` called twice. It is the only error that ends the worker loops. |
 | `TransportError::NotConnected` | Transport-level: the connection is closed (TCP reset/abort/broken pipe/EOF, QUIC connection lost or stream closed) or a half that is `None` is used. It lives in `smb-transport`, which cannot use `smb::Error`, and converts to `ConnectionStopped`. |
 | `TransportError::ReadTimeout(d)` | A socket read timeout (sync only). Converts to `OperationTimeout(ReceiveNextMessage, d)`. |
 | `Error::TransportError(TransportError::ConnectTimeout(d))` | Connecting timed out. |
@@ -709,10 +722,10 @@ ended. `connection/worker.rs`'s `tests` module has `echo_response(msg_id)`,
 which builds a plain SMB2 ECHO response that the transformer accepts,
 `serve(script)`, a loopback server that runs a script of `Step`s (write
 bytes, pause, wait for client data; it closes at the end, with RST if the
-client sent data it never read), and `start_worker(addr)`. `parallel/tests.rs`
-adds `spawn!` and `finish`, which run a call in a task or thread and fail
-the test if it takes longer than 2 s (the tests use them for `stop()` and
-for waiting requests), so a hang fails instead of stalling
+client sent data it never read), `start_worker(addr)`, and `spawn!` and
+`finish`, which run a call in a task or thread and fail the test if it takes
+longer than `LIMIT` (2 s; the tests use them for `stop()`, for reported
+violations and for waiting requests), so a hang fails instead of stalling
 the run.
 
 ### No mock transport exists

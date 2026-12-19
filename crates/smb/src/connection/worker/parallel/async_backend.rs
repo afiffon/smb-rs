@@ -10,6 +10,7 @@ use tokio::{select, sync::oneshot};
 
 use super::backend_trait::MultiWorkerBackend;
 use super::base::ParallelWorker;
+use crate::connection::worker::StopReason;
 
 #[derive(Debug)]
 pub struct AsyncBackend {
@@ -61,7 +62,9 @@ impl AsyncBackend {
 
         // Cleanup
         log::debug!("Cleaning up worker loop.");
-        worker.stop_and_fail_waiters().await;
+        worker
+            .stop_and_fail_waiters(StopReason::ConnectionClosed)
+            .await;
     }
 
     async fn loop_send(
@@ -209,6 +212,7 @@ impl MultiWorkerBackend for AsyncBackend {
         loop_handles.1.await?;
         Ok(())
     }
+
     fn disconnect(&self) {
         // Cancelling ends both loops at their next step; closing the connection also ends
         // a read or a write pending in the OS. `stopped` stays false, so the loops treat

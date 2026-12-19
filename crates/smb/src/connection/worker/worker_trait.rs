@@ -33,14 +33,28 @@ pub trait Worker: Sized + std::fmt::Debug {
 
     async fn send(&self, msg: OutgoingMessage) -> crate::Result<SendMessageResult>;
 
-    /// Drops the connection because the server broke a security rule, found above the
-    /// worker (for example an unsigned message on a session that requires signing).
+    /// Drops the connection for `violation`, without waiting for the worker's loops;
+    /// [`Worker::stop`] still has to be called to release them. Pending and later calls
+    /// fail with [`Error::SecurityViolation`] carrying `violation`.
     ///
-    /// Pending and later calls fail with [`Error::SecurityViolation`] carrying `violation`.
-    /// Unlike [`Worker::stop`], it doesn't wait for the worker's loops; `stop` still has to
-    /// be called to release them. Violations the worker finds itself, in the transformer,
-    /// take the same path without this call.
+    /// Called only by [`Worker::security_violation`], which decides whether a violation
+    /// needs it.
     async fn disconnect_on(&self, violation: SecurityViolation);
+
+    /// Handles a [`SecurityViolation`] found above the worker, in a session (for example an
+    /// unsigned message on a session that requires signing), and returns the error for the
+    /// caller. Drops the connection first if the violation should end it (see
+    /// [`SecurityViolation::should_disconnect`]).
+    ///
+    /// Violations the worker finds itself, in the transformer, don't come here: the worker
+    /// ends its connection the way a server close does, recording the violation in its
+    /// [`StopState`].
+    async fn security_violation(&self, violation: SecurityViolation) -> Error {
+        if violation.should_disconnect() {
+            self.disconnect_on(violation).await;
+        }
+        violation.into()
+    }
 
     /// (Internal)
     ///
@@ -214,28 +228,88 @@ pub trait Worker: Sized + std::fmt::Debug {
     }
 }
 
-/// Why a worker dropped its connection, if it was a [`SecurityViolation`].
-///
-/// Each worker keeps one, so that every call failing on the dropped connection reports
-/// the violation rather than a bare [`Error::ConnectionStopped`]. The worker loops still
-/// end on `ConnectionStopped`; it is replaced only where an error leaves the worker.
-#[derive(Debug, Default)]
-pub(crate) struct DisconnectReason(OnceLock<SecurityViolation>);
+/// Why a worker's connection stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopReason {
+    /// The user stopped the worker ([`Worker::stop`]).
+    Requested,
+    /// The server closed the connection.
+    ConnectionClosed,
+    /// The client dropped the connection because the server broke a security rule.
+    SecurityViolation(SecurityViolation),
+}
 
-impl DisconnectReason {
-    /// Records the violation the connection is dropped for. The first one wins.
-    pub(crate) fn set(&self, violation: SecurityViolation) {
-        log::error!("Disconnecting: {violation}");
-        if let Err(later) = self.0.set(violation) {
-            log::debug!("Connection already dropped for an earlier violation; also saw: {later}");
+/// Whether a worker's connection has stopped, and why. The first reason wins.
+///
+/// Each worker keeps one, so that every call failing on the stopped connection reports
+/// the same error: [`Error::ConnectionStopped`], or the [`SecurityViolation`] the
+/// connection was dropped for. The worker loops still end on `ConnectionStopped`; it is
+/// replaced only where an error leaves the worker.
+#[derive(Debug, Default)]
+pub(crate) struct StopState(OnceLock<StopReason>);
+
+impl StopState {
+    /// Records why the connection stopped, unless it already had. Returns whether this call
+    /// recorded it.
+    pub(crate) fn stop(&self, reason: StopReason) -> bool {
+        match self.0.set(reason) {
+            Ok(()) => {
+                match reason {
+                    StopReason::SecurityViolation(violation) => {
+                        log::error!("Disconnecting: {violation}")
+                    }
+                    reason => log::debug!("Connection stopped: {reason:?}"),
+                }
+                true
+            }
+            Err(later) => {
+                log::debug!(
+                    "Connection already stopped ({:?}); also: {later:?}",
+                    self.0.get()
+                );
+                false
+            }
         }
+    }
+
+    /// Whether the connection has stopped.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.0.get().is_some()
     }
 
     /// The error for a call on the stopped connection.
     pub(crate) fn error(&self) -> Error {
         match self.0.get() {
-            Some(violation) => Error::SecurityViolation(*violation),
-            None => Error::ConnectionStopped,
+            Some(StopReason::SecurityViolation(violation)) => Error::SecurityViolation(*violation),
+            _ => Error::ConnectionStopped,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StopReason, StopState};
+    use crate::{Error, SecurityViolation};
+
+    /// The first reason wins, and only a violation changes the error calls get.
+    #[test]
+    fn stop_state_keeps_the_first_reason() {
+        let violation = SecurityViolation::DecryptionFailed { session_id: 1 };
+        let state = StopState::default();
+        assert!(!state.is_stopped());
+        assert!(state.stop(StopReason::SecurityViolation(violation)));
+        assert!(!state.stop(StopReason::Requested));
+        assert!(state.is_stopped());
+        assert!(matches!(state.error(), Error::SecurityViolation(v) if v == violation));
+
+        for reason in [StopReason::Requested, StopReason::ConnectionClosed] {
+            let state = StopState::default();
+            assert!(state.stop(reason));
+            assert!(!state.stop(StopReason::SecurityViolation(violation)));
+            assert!(
+                matches!(state.error(), Error::ConnectionStopped),
+                "{reason:?}"
+            );
         }
     }
 }

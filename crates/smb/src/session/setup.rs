@@ -245,7 +245,11 @@ where
             let violation = SecurityViolation::UnsignedMessage {
                 command: Command::SessionSetup,
             };
-            return Err(self.upstream.security_violation(violation).await);
+            // A success reply is only received through the channel handler.
+            let handler = self.handler.as_ref().ok_or_else(|| {
+                Error::InvalidState("Session setup succeeded without a channel handler.".into())
+            })?;
+            return Err(handler.report_violation(violation).await);
         }
         Ok(())
     }

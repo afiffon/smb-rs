@@ -670,7 +670,7 @@ pub(crate) mod tests {
                 (Err(Error::SecurityViolation(actual)), Err(expected)) => {
                     assert_eq!(actual, expected, "{name}");
                     // MS-SMB2 3.2.5.1.1.1 cases disconnect whatever the features.
-                    assert!(actual.requires_disconnect(), "{name}");
+                    assert!(actual.should_disconnect(), "{name}");
                 }
                 (result, expected) => panic!("{name}: got {result:?}, expected {expected:?}"),
             }

@@ -154,8 +154,22 @@ impl ChannelMessageHandler {
             None
         };
         match violation {
-            Some(violation) => Err(self.upstream.security_violation(violation).await),
+            Some(violation) => Err(self.report_violation(violation).await),
             None => Ok(()),
+        }
+    }
+
+    /// Reports a [`SecurityViolation`] found in a message for this channel to the
+    /// connection's worker, which drops the connection if the violation should end it
+    /// ([`Worker::security_violation`]). Returns the error for the caller.
+    #[maybe_async]
+    pub(crate) async fn report_violation(&self, violation: SecurityViolation) -> Error {
+        match self.upstream.worker() {
+            Some(worker) => worker.security_violation(violation).await,
+            None => {
+                log::debug!("No worker to disconnect for: {violation}");
+                violation.into()
+            }
         }
     }
 

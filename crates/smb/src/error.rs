@@ -49,12 +49,12 @@ pub enum SecurityViolation {
 }
 
 impl SecurityViolation {
-    /// Whether the client drops the connection on this violation.
+    /// Whether the client should drop the connection on this violation.
     ///
     /// Always, unless the `minimal-security-checks` feature is enabled. Then only for the
-    /// violations MS-SMB2 3.2.5.1.1.1 requires a disconnect for; the others fail only
-    /// the message or operation they concern.
-    pub(crate) fn requires_disconnect(&self) -> bool {
+    /// violations MS-SMB2 3.2.5.1.1.1 needs a disconnect for; the others fail only the
+    /// message or operation they concern.
+    pub(crate) fn should_disconnect(&self) -> bool {
         !cfg!(feature = "minimal-security-checks") || self.spec_requires_disconnect()
     }
 
@@ -259,6 +259,23 @@ pub enum Error {
 
     #[error("Other error: {0}")]
     Other(&'static str),
+}
+
+impl Error {
+    /// The ID of the message this error is about, if it is about one: a message that failed
+    /// to transform, or a received message with an invalid signature. For a received
+    /// message, the worker fails only the request waiting for it. `SingleWorker` has no
+    /// waiters to pick from: it returns every error to the one caller.
+    #[cfg_attr(feature = "single_threaded", allow(dead_code))]
+    pub(crate) fn associated_msg_id(&self) -> Option<u64> {
+        match self {
+            Error::TranformFailed(e) => e.msg_id,
+            Error::SecurityViolation(SecurityViolation::InvalidSignature {
+                message_id, ..
+            }) => Some(*message_id),
+            _ => None,
+        }
+    }
 }
 
 /// The one place transport errors become [`enum@Error`]s, so callers match on the same

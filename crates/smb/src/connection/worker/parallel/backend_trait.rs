@@ -23,6 +23,7 @@ pub trait MultiWorkerBackend {
         Self: std::fmt::Debug + Sized,
         Self::AwaitingNotifier: std::fmt::Debug;
     async fn stop(&self) -> crate::Result<()>;
+
     /// Closes the connection from outside the loops, as a server close would, so they end
     /// on their own. Unlike [`stop`][Self::stop], it doesn't wait for them. It must not
     /// block, so it can be called from any thread or task.

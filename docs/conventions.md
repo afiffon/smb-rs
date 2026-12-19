@@ -95,8 +95,9 @@ The `smb` crate builds in exactly one of three modes: `async`,
   By default every violation drops the connection, and calls on it then
   fail with that violation, not a bare `ConnectionStopped`. The `minimal-security-checks`
   feature limits disconnects to what MS-SMB2 requires.
-  `SecurityViolation::requires_disconnect` is the only place that decides
-  (#218). See [architecture/signing.md](architecture/signing.md).
+  `SecurityViolation::should_disconnect` is the only place that decides,
+  and `Worker::security_violation` the only place a violation found above
+  the worker drops the connection (#218). See [architecture/signing.md](architecture/signing.md).
 - **Fail, don't guess.** Return an error instead of doing a best-effort
   version of what the caller asked. Unknown enum or bitfield values are
   errors, not a default fallback (#197, #205).

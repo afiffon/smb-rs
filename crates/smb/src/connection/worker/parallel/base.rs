@@ -1,12 +1,12 @@
 use crate::SecurityViolation;
 use crate::connection::transformer::Transformer;
-use crate::connection::worker::{DisconnectReason, Worker};
+use crate::connection::worker::{StopReason, StopState, Worker};
 use crate::msg_handler::ReceiveOptions;
 use crate::sync_helpers::*;
 use maybe_async::*;
 use smb_msg::ResponseContent;
 use smb_transport::{IoVec, SmbTransport, SmbTransportWrite, TransportError};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::{collections::HashMap, sync::Arc};
 
@@ -46,10 +46,8 @@ where
     /// from user threads to the worker send thread.
     pub(crate) sender: mpsc::Sender<BackendImplT::SendMessage>,
 
-    /// A flag that indicates whether the worker is stopped.
-    stopped: AtomicBool,
-    /// The security violation the connection was dropped for, if any.
-    disconnect: DisconnectReason,
+    /// Whether the connection stopped, and why.
+    stop_state: StopState,
     /// The current timeout configured for the worker.
     timeout: AtomicU64,
 }
@@ -90,7 +88,7 @@ where
 {
     /// Returns whether the worker is stopped.
     pub fn stopped(&self) -> bool {
-        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+        self.stop_state.is_stopped()
     }
 
     /// This is a function that should be used by multi worker implementations (async/mtd),
@@ -104,32 +102,27 @@ where
         let message = message?;
 
         // Tranform the message and verify it.
-        let msg = self.transformer.transform_incoming(message).await;
-        let (msg, msg_id) = match msg {
-            // Good flow, message is OK.
+        let (msg, msg_id) = match self.transformer.transform_incoming(message).await {
             Ok(msg) => {
                 let msg_id = msg.message.header.message_id;
                 (Ok(msg), msg_id)
             }
-            // If we have a message ID to notify the error, use it.
-            Err(crate::Error::TranformFailed(e)) => match e.msg_id {
-                Some(msg_id) => (Err(crate::Error::TranformFailed(e)), msg_id),
-                None => return Err(Error::TranformFailed(e)),
-            },
             // End the receive loop as if the server had closed the connection. Its cleanup
             // fails every waiter, including the one for this message, with the violation.
-            Err(Error::SecurityViolation(violation)) if violation.requires_disconnect() => {
-                self.disconnect.set(violation);
+            Err(Error::SecurityViolation(violation)) if violation.should_disconnect() => {
+                self.stop_state
+                    .stop(StopReason::SecurityViolation(violation));
                 return Err(Error::ConnectionStopped);
             }
-            // Only the request this message answers fails (MS-SMB2 3.2.5.1.3: discard it).
-            Err(Error::SecurityViolation(
-                violation @ SecurityViolation::InvalidSignature { message_id, .. },
-            )) => (Err(violation.into()), message_id),
-            Err(e) => {
-                log::error!("Failed to transform message: {e:?}");
-                return Err(e);
-            }
+            // Fail only the request this message answers (for an invalid signature,
+            // MS-SMB2 3.2.5.1.3: discard it).
+            Err(e) => match e.associated_msg_id() {
+                Some(msg_id) => (Err(e), msg_id),
+                None => {
+                    log::error!("Failed to transform message: {e:?}");
+                    return Err(e);
+                }
+            },
         };
 
         // Message ID (-1) is used and valid for notifications -
@@ -180,27 +173,29 @@ where
         Ok(())
     }
 
-    /// Marks the worker as stopped and fails every waiting receiver with
-    /// [`Error::ConnectionStopped`], or with the [`SecurityViolation`] the connection was
-    /// dropped for.
+    /// Marks the worker as stopped for `reason`, unless it already was, and fails every
+    /// waiting receiver with the stopped connection's error: [`Error::ConnectionStopped`],
+    /// or the [`SecurityViolation`] the connection was dropped for.
     ///
     /// Called by [`stop`][Worker::stop] before it stops the backend, so waiters are released
     /// even if a backend thread is stuck (e.g. a send blocked on a peer that stopped reading),
-    /// and by the backends when their receive loop exits, after which no response can arrive.
-    /// Both happen under the state lock, so a [`receive_next`][Worker::receive_next] call
-    /// either sees the stopped flag or is woken here, and never waits for its full timeout on
-    /// a dead connection.
-    pub(crate) async fn stop_and_fail_waiters(&self) {
+    /// by [`disconnect_on`][Worker::disconnect_on], and by the backends when their receive
+    /// loop exits, after which no response can arrive. All happen under the state lock, so a
+    /// [`receive_next`][Worker::receive_next] call either sees the worker stopped or is woken
+    /// here, and never waits for its full timeout on a dead connection.
+    pub(crate) async fn stop_and_fail_waiters(&self, reason: StopReason) {
         match self.state.lock().await {
             Ok(mut state) => {
-                self.stopped.store(true, Ordering::SeqCst);
+                self.stop_state.stop(reason);
                 for (msg_id, tx) in state.awaiting.drain() {
-                    if let Err(e) = T::send_notify(tx, Err(self.disconnect.error())) {
+                    if let Err(e) = T::send_notify(tx, Err(self.stop_state.error())) {
                         log::debug!("Waiter for message {msg_id} already gone: {e}");
                     }
                 }
             }
-            Err(_) => self.stopped.store(true, Ordering::SeqCst),
+            Err(_) => {
+                self.stop_state.stop(reason);
+            }
         }
     }
 
@@ -246,8 +241,7 @@ where
             transformer: Transformer::default(),
             notify_messages_channel: Default::default(),
             sender: tx,
-            stopped: AtomicBool::new(false),
-            disconnect: DisconnectReason::default(),
+            stop_state: StopState::default(),
             timeout: AtomicU64::new(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
         });
 
@@ -261,7 +255,7 @@ where
     }
 
     async fn stop(&self) -> crate::Result<()> {
-        self.stop_and_fail_waiters().await;
+        self.stop_and_fail_waiters(StopReason::Requested).await;
         {
             self.backend_impl
                 .lock()
@@ -276,8 +270,8 @@ where
     }
 
     async fn disconnect_on(&self, violation: SecurityViolation) {
-        self.disconnect.set(violation);
-        self.stop_and_fail_waiters().await;
+        self.stop_and_fail_waiters(StopReason::SecurityViolation(violation))
+            .await;
         // Close the connection as a server would: the loops then end on their own, and
         // `stop` still joins them.
         match self.backend_impl.lock().await {
@@ -292,7 +286,7 @@ where
     async fn send(&self, msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
         log::trace!("ParallelWorker::send({msg:?}) called");
         if self.stopped() {
-            return Err(self.disconnect.error());
+            return Err(self.stop_state.error());
         }
         let return_raw_data = msg.return_raw_data;
 
@@ -312,7 +306,7 @@ where
         self.sender
             .send(message)
             .await
-            .map_err(|_| self.disconnect.error())?;
+            .map_err(|_| self.stop_state.error())?;
 
         Ok(SendMessageResult::new(id, raw_message_copy))
     }
@@ -333,7 +327,7 @@ where
             }
             if self.stopped() {
                 log::trace!("Connection is closed, avoid receiving.");
-                return Err(self.disconnect.error());
+                return Err(self.stop_state.error());
             }
 
             log::trace!(
@@ -353,7 +347,7 @@ where
         let result = T::wait_on_waiter(wait_for_receive, timeout)
             .await
             .map_err(|e| match e {
-                Error::ConnectionStopped => self.disconnect.error(),
+                Error::ConnectionStopped => self.stop_state.error(),
                 e => e,
             })?;
 
@@ -377,7 +371,7 @@ where
             .field("state", &self.state)
             .field("backend", &self.backend_impl)
             .field("sender", &self.sender)
-            .field("stopped", &self.stopped)
+            .field("stop_state", &self.stop_state)
             .finish()
     }
 }
@@ -396,10 +390,7 @@ pub(crate) mod tests {
         msg_handler::{OutgoingMessage, ReceiveOptions},
         sync_helpers::{Mutex, mpsc},
     };
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64},
-    };
+    use std::sync::{Arc, atomic::AtomicU64};
 
     /// Builds a worker with no backend, for unit tests of the worker and its backends.
     pub(crate) fn worker_for_test<T>(sender: mpsc::Sender<T::SendMessage>) -> ParallelWorker<T>
@@ -413,8 +404,7 @@ pub(crate) mod tests {
             transformer: Transformer::default(),
             notify_messages_channel: Default::default(),
             sender,
-            stopped: AtomicBool::new(false),
-            disconnect: Default::default(),
+            stop_state: Default::default(),
             timeout: AtomicU64::new(0),
         }
     }
@@ -454,7 +444,9 @@ pub(crate) mod tests {
             .unwrap()
             .pending
             .insert(1, Err(Error::InvalidState("buffered".to_string())));
-        worker.stop_and_fail_waiters().await;
+        worker
+            .stop_and_fail_waiters(crate::connection::worker::StopReason::ConnectionClosed)
+            .await;
 
         let options = |msg_id| ReceiveOptions {
             msg_id,

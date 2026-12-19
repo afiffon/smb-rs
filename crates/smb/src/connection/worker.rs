@@ -32,6 +32,50 @@ pub(crate) mod tests {
 
     pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 
+    /// How long a stop, or a request on a connection that is gone, may take.
+    pub(crate) const LIMIT: Duration = Duration::from_secs(2);
+
+    /// A call running in the background: a task under `async`, a thread otherwise.
+    #[cfg(feature = "async")]
+    pub(crate) type Pending<T> = tokio::task::JoinHandle<T>;
+    #[cfg(not(feature = "async"))]
+    pub(crate) type Pending<T> = std::sync::mpsc::Receiver<T>;
+
+    /// Runs `$call` on a clone of the `$worker` Arc in the background and returns a
+    /// [`Pending`] for [`finish`]. Write `$call` without `.await`: the macro adds it.
+    macro_rules! spawn {
+        ($worker:ident => $call:expr) => {{
+            let $worker = std::sync::Arc::clone(&$worker);
+            #[cfg(feature = "async")]
+            let pending = tokio::spawn(async move { $call.await });
+            #[cfg(not(feature = "async"))]
+            let pending = {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || tx.send($call).ok());
+                rx
+            };
+            pending
+        }};
+    }
+    #[cfg_attr(feature = "single_threaded", allow(unused_imports))]
+    pub(crate) use spawn;
+
+    /// Waits for a [`spawn`]ed call. Fails the test if it takes longer than [`LIMIT`], so a
+    /// hang is a failure rather than a stuck test run.
+    #[cfg(feature = "async")]
+    pub(crate) async fn finish<T>(pending: Pending<T>, what: &str) -> T {
+        tokio::time::timeout(LIMIT, pending)
+            .await
+            .unwrap_or_else(|_| panic!("{what} did not return within {LIMIT:?}"))
+            .unwrap()
+    }
+    #[cfg(not(feature = "async"))]
+    pub(crate) fn finish<T>(pending: Pending<T>, what: &str) -> T {
+        pending
+            .recv_timeout(LIMIT)
+            .unwrap_or_else(|_| panic!("{what} did not return within {LIMIT:?}"))
+    }
+
     /// The header of a plain, unsigned, successful SMB2 response (SERVER_TO_REDIR, MS-SMB2
     /// 2.2.1.2) with the given fields.
     pub(crate) fn response_header(command: Command, message_id: u64, session_id: u64) -> Header {
@@ -358,5 +402,53 @@ pub(crate) mod tests {
         }
         let stop = worker.stop().await;
         assert!(stop.is_ok() || is_violation(&stop), "{stop:?}");
+    }
+
+    /// A session reports a violation that drops the connection
+    /// ([`Worker::security_violation`]) while another request waits on a server that sends
+    /// nothing. The waiting request and later ones fail promptly with the violation, and
+    /// `stop()` returns promptly: none of them waits for the server or a timeout.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn violation_reported_while_a_request_waits() {
+        let violation = SecurityViolation::DecryptionFailed { session_id: 1 };
+        let is_violation = |result: &crate::Result<()>| matches!(result, Err(Error::SecurityViolation(v)) if *v == violation);
+        let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(20))])).await;
+        let waiter = spawn!(worker => worker.receive_next(&receive_options(1)));
+        // Let the waiter start waiting.
+        std::thread::sleep(Duration::from_millis(200));
+
+        let reported = spawn!(worker => worker.security_violation(violation));
+        let reported = finish(reported, "security_violation").await;
+        assert!(matches!(reported, Error::SecurityViolation(v) if v == violation));
+        let waited = finish(waiter, "waiting request").await.map(|_| ());
+        assert!(is_violation(&waited), "{waited:?}");
+
+        let later = spawn!(worker => worker.send(OutgoingMessage::new(smb_msg::EchoRequest::default().into())));
+        let later = finish(later, "later request").await.map(|_| ());
+        assert!(is_violation(&later), "{later:?}");
+        let stop = spawn!(worker => worker.stop());
+        let stop = finish(stop, "stop").await;
+        assert!(stop.is_ok() || is_violation(&stop), "{stop:?}");
+    }
+
+    /// `stop()` while a request waits on a server that sends nothing returns promptly, and
+    /// releases the request with `ConnectionStopped`. In `single_threaded`, the waiting
+    /// request holds the transport while it reads, so `stop()` must close the connection
+    /// without it.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn stop_while_a_request_waits_returns_promptly() {
+        let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(20))])).await;
+        let waiter = spawn!(worker => worker.receive_next(&receive_options(1)));
+        // Let the waiter start waiting.
+        std::thread::sleep(Duration::from_millis(200));
+
+        let stop = spawn!(worker => worker.stop());
+        let stop = finish(stop, "stop").await;
+        assert!(stop.is_ok(), "{stop:?}");
+        let waited = finish(waiter, "waiting request").await;
+        assert!(
+            matches!(waited, Err(Error::ConnectionStopped)),
+            "{waited:?}"
+        );
     }
 }
