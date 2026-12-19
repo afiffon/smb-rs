@@ -702,14 +702,6 @@ impl ConnectionMessageHandler {
         Ok(())
     }
 
-    /// Names the connection in the notification job's log lines: the server's name and
-    /// address. The client GUID is shared by all of a client's connections, and the
-    /// transport doesn't expose the local address.
-    #[cfg(not(feature = "single_threaded"))]
-    fn _notify_log_label(conn_info: &ConnectionInfo) -> String {
-        format!("{} ({})", conn_info.server_name, conn_info.server_address)
-    }
-
     /// Handles one notification for the notification job, logging a failure with the
     /// connection's `label` and the notification's session.
     #[cfg(not(feature = "single_threaded"))]
@@ -730,7 +722,7 @@ impl ConnectionMessageHandler {
         worker.start_notify_channel(tx)?;
         let stop_notification = self.stop_notifications.clone();
         let self_clone = self.clone();
-        let label = Self::_notify_log_label(conn_info);
+        let label = conn_info.endpoint_label();
         tokio::spawn(async move {
             loop {
                 // `else` in `select!` only runs once every branch is disabled, so each
@@ -763,7 +755,7 @@ impl ConnectionMessageHandler {
         const POLLING_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
         let stopped_ref = self.stop_notifications.clone();
         let self_clone = self.clone();
-        let label = Self::_notify_log_label(conn_info);
+        let label = conn_info.endpoint_label();
         std::thread::spawn(move || {
             while !stopped_ref.load(Ordering::SeqCst) {
                 match rx.recv_timeout(POLLING_INTERVAL) {
@@ -787,10 +779,7 @@ impl ConnectionMessageHandler {
         #[cfg(not(feature = "async"))]
         self.stop_notifications.store(true, Ordering::SeqCst);
         match self.conn_info.get() {
-            Some(info) => log::info!(
-                "[{}] Notification handler stopped.",
-                Self::_notify_log_label(info)
-            ),
+            Some(info) => log::info!("[{}] Notification handler stopped.", info.endpoint_label()),
             None => log::info!("Notification handler stopped."),
         }
     }

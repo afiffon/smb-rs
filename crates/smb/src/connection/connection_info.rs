@@ -88,6 +88,14 @@ impl ConnectionInfo {
     pub(crate) fn can_sign(&self) -> bool {
         crypto::SIGNING_ALGOS.contains(&self.signing_algorithm())
     }
+
+    /// Names the connection in log lines: the server's name and address. The client GUID
+    /// is shared by all of a client's connections, and the transport doesn't expose the
+    /// local address.
+    #[cfg(not(feature = "single_threaded"))]
+    pub(crate) fn endpoint_label(&self) -> String {
+        format!("{} ({})", self.server_name, self.server_address)
+    }
 }
 
 #[cfg(test)]
