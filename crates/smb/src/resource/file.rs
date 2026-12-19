@@ -346,39 +346,32 @@ impl File {
 
 // Moves the position that the std::io Read and Write impls use. The other methods take an
 // explicit offset and ignore it.
+//
+// Fails with `InvalidInput`, leaving the position, if the target is negative, does not fit
+// in a `u64`, or is past `end_of_file`. `end_of_file` comes from the server, so it may be
+// any `u64`.
 #[cfg(not(feature = "async"))]
 impl Seek for File {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.pos = seek_target(self.pos, self.end_of_file, pos)?;
-        Ok(self.pos)
+        let next_pos = match pos {
+            std::io::SeekFrom::Start(pos) => Some(pos),
+            std::io::SeekFrom::End(pos) => self.end_of_file.checked_add_signed(pos),
+            std::io::SeekFrom::Current(pos) => self.pos.checked_add_signed(pos),
+        };
+        match next_pos {
+            Some(next_pos) if next_pos <= self.end_of_file => {
+                self.pos = next_pos;
+                Ok(self.pos)
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Invalid seek position: {pos:?} from position {} with end of file {}",
+                    self.pos, self.end_of_file
+                ),
+            )),
+        }
     }
-}
-
-/// Computes the position [`Seek::seek`] moves to, from the current position
-/// and the file's end.
-///
-/// Fails with [`std::io::ErrorKind::InvalidInput`] if the target is negative,
-/// does not fit in a `u64`, or is past `end_of_file`. `end_of_file` comes from
-/// the server, so it may be any `u64`.
-#[cfg(not(feature = "async"))]
-fn seek_target(current: u64, end_of_file: u64, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-    let invalid = || {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "Invalid seek position: {pos:?} from position {current} with end of file {end_of_file}"
-            ),
-        )
-    };
-    let next_pos = match pos {
-        std::io::SeekFrom::Start(pos) => pos,
-        std::io::SeekFrom::End(pos) => end_of_file.checked_add_signed(pos).ok_or_else(invalid)?,
-        std::io::SeekFrom::Current(pos) => current.checked_add_signed(pos).ok_or_else(invalid)?,
-    };
-    if next_pos > end_of_file {
-        return Err(invalid());
-    }
-    Ok(next_pos)
 }
 
 #[cfg(not(feature = "async"))]
@@ -476,7 +469,7 @@ impl DerefMut for File {
 
 #[cfg(all(test, not(feature = "async")))]
 mod tests {
-    use super::{File, seek_target};
+    use super::File;
     use std::io::{ErrorKind, Seek, SeekFrom};
 
     /// `Seek` moves the position that `Read` and `Write` use, and a failed seek leaves it.
@@ -494,24 +487,36 @@ mod tests {
         assert_eq!(file.stream_position().unwrap(), 99);
     }
 
+    /// Seeks that are negative, overflow a `u64`, or pass the end of file fail with
+    /// `InvalidInput` and leave the position.
     #[test]
-    fn seek_target_rejects_overflow_and_negative() {
-        // Current(i64::MAX) from a non-zero position.
-        let err = seek_target(10, 100, SeekFrom::Current(i64::MAX)).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        // End(1) with a server-reported end of file near u64::MAX.
-        let err = seek_target(0, u64::MAX, SeekFrom::End(1)).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        // An end of file of 2^63 or more must not wrap to a negative value.
-        assert_eq!(
-            seek_target(0, u64::MAX, SeekFrom::End(-1)).unwrap(),
-            u64::MAX - 1
-        );
-        // Seeking before the start is an error.
-        let err = seek_target(5, 100, SeekFrom::Current(-6)).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    fn seek_rejects_overflow_and_negative() {
+        let handle = || crate::resource::tests::closed_handle_for_test("file");
 
-        assert_eq!(seek_target(10, 100, SeekFrom::Current(-10)).unwrap(), 0);
-        assert_eq!(seek_target(10, 100, SeekFrom::End(-50)).unwrap(), 50);
+        let mut file = File::new(handle(), 100);
+        file.seek(SeekFrom::Start(10)).unwrap();
+        // Current(i64::MAX) from a non-zero position.
+        let err = file.seek(SeekFrom::Current(i64::MAX)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(file.stream_position().unwrap(), 10);
+        // Past the end of file.
+        let err = file.seek(SeekFrom::Start(101)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(file.seek(SeekFrom::Current(-10)).unwrap(), 0);
+        assert_eq!(file.seek(SeekFrom::End(-50)).unwrap(), 50);
+        // Seeking before the start is an error.
+        file.seek(SeekFrom::Start(5)).unwrap();
+        let err = file.seek(SeekFrom::Current(-6)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(file.stream_position().unwrap(), 5);
+
+        // A server-reported end of file near u64::MAX.
+        let mut file = File::new(handle(), u64::MAX);
+        // End(1) does not fit in a u64.
+        let err = file.seek(SeekFrom::End(1)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(file.stream_position().unwrap(), 0);
+        // An end of file of 2^63 or more must not wrap to a negative value.
+        assert_eq!(file.seek(SeekFrom::End(-1)).unwrap(), u64::MAX - 1);
     }
 }
