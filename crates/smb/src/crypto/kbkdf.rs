@@ -30,3 +30,32 @@ pub fn kbkdf_hmacsha256(
 
     Ok(result.into())
 }
+
+/// The type of 256-bit derived keys (AES-256-CCM / AES-256-GCM encryption keys).
+pub type DerivedKey256 = [u8; 32];
+
+/// SP800-108 counter-mode KDF with HMAC-SHA256 and `L` = 256, as required by
+/// [MS-SMB2] 3.1.4.2 / 3.2.5.3.1 for the encryption and decryption keys when
+/// `Connection.CipherId` is AES-256-CCM or AES-256-GCM.
+///
+/// `key` is `Session.FullSessionKey` (the whole session key returned by the
+/// security package, which may be longer than 16 bytes, e.g. with Kerberos).
+pub fn kbkdf_hmacsha256_l256(
+    key: &[u8],
+    label: &[u8],
+    context: &[u8],
+) -> Result<DerivedKey256, CryptoError> {
+    // `Aes256` only sets the output size (`L` = 256 bits, one HMAC-SHA256 block).
+    let counter = Counter::<HmacSha256, aes::Aes256>::default();
+
+    let result = counter
+        .derive(
+            Params::builder(key)
+                .with_label(label)
+                .with_context(context)
+                .build(),
+        )
+        .expect("a 32-byte key takes one HMAC-SHA256 round, well within the 32-bit counter");
+
+    Ok(result.into())
+}
