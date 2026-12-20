@@ -19,7 +19,8 @@ pub struct SingleWorker {
     // which is useful in the async worker.
     transport: Mutex<OnceLock<Box<dyn SmbTransport>>>,
     transformer: Transformer,
-    credits: OnceLock<Arc<crate::sync_helpers::Semaphore>>,
+    // None records shutdown if it wins the race with credit registration.
+    credits: OnceLock<Option<Arc<crate::sync_helpers::Semaphore>>>,
     /// The connection's read timeout. A receive with its own timeout restores it afterwards.
     timeout: Duration,
 }
@@ -94,11 +95,13 @@ impl Worker for SingleWorker {
 
 impl SingleWorker {
     pub(crate) fn watch_credits(&self, credits: Arc<crate::sync_helpers::Semaphore>) {
-        let _ = self.credits.set(credits);
+        if self.credits.get_or_init(|| Some(credits.clone())).is_none() {
+            credits.close();
+        }
     }
 
     fn close_credits(&self) {
-        if let Some(credits) = self.credits.get() {
+        if let Some(credits) = self.credits.get_or_init(|| None) {
             credits.close();
         }
     }
@@ -155,5 +158,24 @@ impl SingleWorker {
 impl std::fmt::Debug for SingleWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SingleWorker").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::connection::worker::tests::{serve, start_worker};
+    use crate::sync_helpers::Semaphore;
+    use std::sync::Arc;
+
+    #[test]
+    fn late_credit_registration_during_shutdown_closes_semaphore() {
+        let worker = start_worker(serve(vec![]));
+        let credits = Arc::new(Semaphore::new(1));
+
+        // Pause stop() after closing credits, before removing the transport.
+        worker.close_credits();
+        worker.watch_credits(credits.clone());
+
+        assert!(credits.is_closed());
     }
 }
