@@ -65,6 +65,7 @@ where
     pub awaiting: HashMap<u64, T::AwaitingNotifier>,
     /// Stores the pending messages, waiting to be receive()-d.
     pub pending: HashMap<u64, crate::Result<IncomingMessage>>,
+    adaptive: std::collections::HashSet<u64>,
 }
 
 impl<T> WorkerAwaitState<T>
@@ -76,6 +77,7 @@ where
         Self {
             awaiting: HashMap::new(),
             pending: HashMap::new(),
+            adaptive: Default::default(),
         }
     }
 }
@@ -86,6 +88,15 @@ where
     T: MultiWorkerBackend + std::fmt::Debug,
     T::AwaitingNotifier: std::fmt::Debug,
 {
+    pub(crate) async fn track_adaptive(&self, id: u64) -> crate::Result<()> {
+        let mut state = self.state.lock().await?;
+        if self.stopped() {
+            return Err(Error::ConnectionStopped);
+        }
+        state.adaptive.insert(id);
+        Ok(())
+    }
+
     pub(crate) fn watch_credits(&self, credits: Arc<Semaphore>) {
         let credits = self.credits.get_or_init(|| credits);
         if self.stopped() {
@@ -168,6 +179,36 @@ where
 
         // Update the state: If awaited, wake up the task. Else, store it.
         let mut state = self.state.lock().await?;
+        let msg = if state.adaptive.contains(&msg_id) {
+            let msg = match state.pending.remove(&msg_id) {
+                Some(Ok(early)) => msg.and_then(|mut next| {
+                    let first = &early.message.header;
+                    let later = &mut next.message.header;
+                    if first.async_id.unwrap_or(0) == 0
+                        || first.async_id != later.async_id
+                        || !later.flags.async_command()
+                        || first.session_id != later.session_id
+                        || first.command != later.command
+                    {
+                        return Err(Error::InvalidMessage("Mismatched pending response".into()));
+                    }
+                    // A detached receiver may not have polled yet. Preserve the interim
+                    // grant in the buffered reply, leaving credit accounting to receive.
+                    later.credit_request =
+                        later.credit_request.saturating_add(first.credit_request);
+                    Ok(next)
+                }),
+                Some(Err(error)) => Err(error),
+                None => msg,
+            };
+            if !matches!(&msg,Ok(m) if m.message.header.status == smb_msg::Status::Pending as u32 && m.message.header.flags.async_command())
+            {
+                state.adaptive.remove(&msg_id);
+            }
+            msg
+        } else {
+            msg
+        };
         let message_waiter = state.awaiting.remove(&msg_id);
         match message_waiter {
             Some(tx) => {
@@ -195,6 +236,7 @@ where
         match self.state.lock().await {
             Ok(mut state) => {
                 self.mark_stopped();
+                state.adaptive.clear();
                 for (msg_id, tx) in state.awaiting.drain() {
                     if let Err(e) = T::send_notify(tx, Err(Error::ConnectionStopped)) {
                         log::debug!("Waiter for message {msg_id} already gone: {e}");

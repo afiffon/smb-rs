@@ -322,12 +322,16 @@ impl SessionMessageHandler {
             _ => return t.work(&self.primary_channel).await,
         };
 
-        let handlers = self.channel_handlers.read().await?;
-        if let Some(handler) = handlers.get(&channel_id) {
-            t.work(handler).await
-        } else {
-            Err(Error::ChannelNotFound(self.session_id, channel_id))
-        }
+        // A pending bind needs the write lock. Holding a read guard over the
+        // credit wait can block the receiver that would replenish those credits.
+        let handler = self
+            .channel_handlers
+            .read()
+            .await?
+            .get(&channel_id)
+            .cloned()
+            .ok_or(Error::ChannelNotFound(self.session_id, channel_id))?;
+        t.work(&handler).await
     }
 }
 
@@ -430,5 +434,43 @@ impl Drop for SessionMessageHandler {
         if let Err(e) = spawned {
             log::warn!("Session {session_id} was not logged off: {e}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "async"))]
+mod adaptive_tests {
+    use super::*;
+    struct WaitForCredits;
+    impl WithChannel for WaitForCredits {
+        type Result = ();
+        async fn work(self, _: &HandlerReference<ChannelMessageHandler>) -> crate::Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn adaptive_wait_does_not_block_binding_and_receiving() {
+        let connection = crate::connection::tests::handler_for_test();
+        let info = Arc::new(RwLock::new(SessionInfo::new(1)));
+        let setup = Arc::new(RwLock::new(SessionAndChannel::new(1, info)));
+        let channel = HandlerReference::new(
+            ChannelMessageHandler::make_for_setup(&setup, &connection)
+                .await
+                .unwrap(),
+        );
+        let session = SessionMessageHandler::new(channel.clone());
+        session
+            .channel_handlers
+            .write()
+            .await
+            .unwrap()
+            .insert(1, channel);
+        let mut sending = Box::pin(session._with_channel(Some(1), WaitForCredits));
+        assert!(futures::poll!(sending.as_mut()).is_pending());
+        let mut binding = Box::pin(session.channel_handlers.write());
+        let mut receiving = Box::pin(session.channel_handlers.read());
+        let bound = futures::poll!(binding.as_mut()).is_ready();
+        let received = futures::poll!(receiving.as_mut()).is_ready();
+        assert!(bound && received);
     }
 }

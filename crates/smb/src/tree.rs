@@ -354,10 +354,7 @@ impl TreeMessageHandler {
     ) -> crate::Result<(crate::msg_handler::IncomingMessage, usize)> {
         let response = self.recvo(options.with_msg_id(sent.id)).await;
         let length = sent.length;
-        if matches!(
-            response,
-            Ok(_) | Err(Error::UnexpectedMessageStatus(_) | Error::ReceivedErrorMessage(_, _))
-        ) {
+        if crate::connection::Dispatched::is_terminal(&response) {
             sent.complete();
         }
         response.map(|msg| (msg, length))

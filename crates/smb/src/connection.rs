@@ -673,7 +673,11 @@ impl ConnectionMessageHandler {
 
                 // First, acquire credits from the semaphore, and forget them.
                 // They may be returned via the response message, at `process_sequence_incoming` below.
-                self.curr_credits.acquire_many(cost as u32).await?.forget();
+                self.curr_credits
+                    .acquire_many(cost as u32)
+                    .await
+                    .map_err(|_| Error::ConnectionStopped)?
+                    .forget();
 
                 self.request_credits(msg, cost);
                 msg.message.header.message_id =
@@ -689,7 +693,8 @@ impl ConnectionMessageHandler {
         // which will make the client wait for next response before allowing next request.
         self.curr_credits
             .acquire_many(Self::CREDITS_PER_MSG_NO_LARGE_MTU)
-            .await?
+            .await
+            .map_err(|_| Error::ConnectionStopped)?
             .forget();
         debug_assert!(
             self.curr_credits.available_permits() == 0,

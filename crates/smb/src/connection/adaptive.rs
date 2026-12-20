@@ -10,6 +10,16 @@ pub(crate) struct Dispatched {
 }
 
 impl Dispatched {
+    pub(crate) fn is_terminal(response: &crate::Result<IncomingMessage>) -> bool {
+        match response {
+            Ok(msg) => msg.message.header.status != smb_msg::Status::Pending as u32,
+            Err(
+                Error::UnexpectedMessageStatus(status) | Error::ReceivedErrorMessage(status, _),
+            ) => *status != smb_msg::Status::Pending as u32,
+            Err(_) => false,
+        }
+    }
+
     pub(crate) fn complete(mut self) {
         self.worker = None;
     }
@@ -50,6 +60,8 @@ impl ConnectionMessageHandler {
             id: msg.message.header.message_id,
             length,
         };
+        #[cfg(not(feature = "single_threaded"))]
+        worker.track_adaptive(sent.id).await?;
         worker.send(msg).await?;
         Ok(sent)
     }
@@ -76,7 +88,17 @@ impl ConnectionMessageHandler {
                 ));
             }
         };
-        let limit = (*length).min(maximum);
+        // MS-SMB2 2.1: allow for the larger data header (WRITE) and encryption transform.
+        let frame = SmbTcpMessageHeader::MAX_LENGTH;
+        let capacity = frame - 112 - 52;
+        #[cfg(feature = "compress_lz4")]
+        let capacity = if n.compression.is_some() {
+            let max_output = lz4_flex::block::get_maximum_output_size(frame as usize) as u32;
+            capacity - 16 - (max_output - frame)
+        } else {
+            capacity
+        };
+        let limit = (*length).min(maximum).min(capacity);
         if limit == 0 {
             return Err(Error::InvalidArgument("Empty transfer window".into()));
         }
@@ -398,6 +420,90 @@ mod async_tests {
         assert_eq!(handler.curr_credits.available_permits(), 0);
     }
 
+    fn replies() -> (Vec<u8>, Vec<u8>) {
+        let mut frame = echo_response(0);
+        frame.resize(84, 0);
+        frame[..4].copy_from_slice(&80u32.to_be_bytes());
+        frame[10] = 1;
+        frame[16] = 9;
+        frame[18] = 2;
+        frame[20] = 3; // SERVER_TO_REDIR | ASYNC_COMMAND
+        frame[36] = 1; // AsyncId
+        frame[44] = 1;
+        // All credits arrive on STATUS_PENDING, none on the final reply.
+        let mut interim = frame[..77].to_vec();
+        interim[..4].copy_from_slice(&73u32.to_be_bytes());
+        interim[12..16].copy_from_slice(&(smb_msg::Status::Pending as u32).to_le_bytes());
+        interim[68] = 9;
+
+        frame[18] = 0;
+        frame[68] = 17;
+        frame[72] = 7;
+        (interim, frame)
+    }
+
+    #[tokio::test]
+    async fn adaptive_early_interim_and_final_both_survive_before_receive() {
+        let handler = negotiated(1, true, 1 << 20, 1 << 20);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let worker = start_worker(listener.local_addr().unwrap()).await;
+        handler.attach_worker(worker.clone()).unwrap();
+        let msg = OutgoingMessage::new(
+            smb_msg::WriteRequest::new(0, smb_msg::FileId::FULL, smb_msg::WriteFlags::new(), 1)
+                .into(),
+        );
+        let sent = handler.send_adaptive(msg, Some(&[1])).await.unwrap();
+        let (interim, frame) = replies();
+        for response in [interim, frame] {
+            worker
+                .incoming_data_callback(Ok(response[4..].to_vec()))
+                .await
+                .unwrap();
+        }
+        handler
+            .recvo(
+                ReceiveOptions::default()
+                    .with_msg_id(sent.id)
+                    .with_allow_async(true),
+            )
+            .await
+            .unwrap();
+        sent.complete();
+        assert_eq!(handler.curr_credits.available_permits(), 2);
+        worker.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn adaptive_stop_reports_connection_stopped_to_legacy_senders() {
+        for large in [false, true] {
+            let handler = negotiated(1, large, 65536, 65536);
+            handler.curr_credits.close();
+            let result = handler.process_sequence_outgoing(&mut read(1)).await;
+            assert!(matches!(result, Err(Error::ConnectionStopped)));
+        }
+    }
+
+    #[tokio::test]
+    async fn adaptive_unresolved_pending_does_not_complete_dispatch() {
+        let response = Err(Error::UnexpectedMessageStatus(
+            smb_msg::Status::Pending as u32,
+        ));
+        assert!(!Dispatched::is_terminal(&response));
+        let eof = Err(Error::UnexpectedMessageStatus(
+            smb_msg::Status::U32_END_OF_FILE,
+        ));
+        assert!(Dispatched::is_terminal(&eof));
+    }
+
+    #[tokio::test]
+    async fn adaptive_large_frames_fit_transport() {
+        let handler = negotiated(256, true, 1 << 24, 1 << 24);
+        let mut msg = read(1 << 24);
+        msg.encrypt = true;
+        let length = handler.prepare_adaptive(&mut msg, None).await.unwrap();
+        assert!(length > 1 << 20 && length + 80 + 52 < 1 << 24);
+    }
+
     #[tokio::test]
     async fn adaptive_late_write_response_replenishes_credits_after_drop() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -455,24 +561,8 @@ mod async_tests {
             assert_eq!(&payload[68..72], &65536u32.to_le_bytes());
             assert_eq!(&payload[72..80], &(1u64 << 32).to_le_bytes());
             assert_eq!(&payload[112..], &data[..65536]);
-            let mut frame = echo_response(0);
-            frame.resize(84, 0);
-            frame[..4].copy_from_slice(&80u32.to_be_bytes());
-            frame[10] = 1;
-            frame[16] = 9;
-            frame[18] = 2;
-            frame[20] = 3; // SERVER_TO_REDIR | ASYNC_COMMAND
-            frame[36] = 1; // AsyncId
-            frame[44] = 1;
-            // All credits arrive on STATUS_PENDING, none on the final reply.
-            let mut interim = frame[..77].to_vec();
-            interim[..4].copy_from_slice(&73u32.to_be_bytes());
-            interim[12..16].copy_from_slice(&(smb_msg::Status::Pending as u32).to_le_bytes());
-            interim[68] = 9;
+            let (interim, frame) = replies();
             socket.write_all(&interim).unwrap();
-            frame[18] = 0;
-            frame[68] = 17;
-            frame[72] = 7;
             socket.write_all(&frame).unwrap();
             socket
         })
