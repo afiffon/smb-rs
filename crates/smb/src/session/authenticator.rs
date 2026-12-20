@@ -76,6 +76,13 @@ impl Authenticator {
         }
     }
 
+    /// Returns the whole session key from the security package
+    /// (`Session.FullSessionKey` in [MS-SMB2] 3.2.5.3.1).
+    pub fn full_session_key(&self) -> crate::Result<Vec<u8>> {
+        let key_info = self.ssp.query_context_session_key()?;
+        Ok(key_info.session_key.as_ref().to_vec())
+    }
+
     pub fn session_key(&self) -> crate::Result<[u8; 16]> {
         // Use the first 16 bytes of the session key.
         let key_info = self.ssp.query_context_session_key()?;
