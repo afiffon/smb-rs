@@ -443,6 +443,73 @@ mod async_tests {
     }
 
     #[tokio::test]
+    async fn adaptive_drop_after_id_before_enqueue_sends_nothing() {
+        let handler = negotiated(1, true, 1 << 20, 1 << 20);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let worker = start_worker(listener.local_addr().unwrap()).await;
+        handler.attach_worker(worker.clone()).unwrap();
+        let mut socket = listener.accept().unwrap().0;
+        let guard = worker.state.lock().await.unwrap();
+        let msg = OutgoingMessage::new(
+            smb_msg::WriteRequest::new(0, smb_msg::FileId::FULL, smb_msg::WriteFlags::new(), 1)
+                .into(),
+        );
+        let mut pending = Box::pin(handler.send_adaptive(msg, Some(&[1])));
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        assert_eq!(handler.curr_msg_id.load(Ordering::SeqCst), 1);
+        assert_eq!(handler.curr_credits.available_permits(), 0);
+        drop(pending);
+        assert!(worker.stopped() && handler.curr_credits.is_closed());
+        drop(guard);
+        let received = tokio::task::spawn_blocking(move || {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            socket.read(&mut [0]).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(received, 0);
+    }
+
+    #[tokio::test]
+    async fn adaptive_duplicate_final_does_not_double_grants() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let worker = start_worker(listener.local_addr().unwrap()).await;
+        worker.track_adaptive(0).await.unwrap();
+        let (_, mut frame) = replies();
+        frame[18] = 1;
+        for _ in 0..2 {
+            worker
+                .incoming_data_callback(Ok(frame[4..].to_vec()))
+                .await
+                .unwrap();
+        }
+        let response = worker.receive_next(&ReceiveOptions::default()).await;
+        assert!(matches!(response, Err(Error::InvalidMessage(_))));
+        worker.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn adaptive_mismatched_pending_is_not_overwritten_by_final() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let worker = start_worker(listener.local_addr().unwrap()).await;
+        worker.track_adaptive(0).await.unwrap();
+        let (interim, frame) = replies();
+        let mut wrong = interim.clone();
+        wrong[36] = 2;
+        for response in [interim, wrong, frame] {
+            worker
+                .incoming_data_callback(Ok(response[4..].to_vec()))
+                .await
+                .unwrap();
+        }
+        let response = worker.receive_next(&ReceiveOptions::default()).await;
+        assert!(matches!(response, Err(Error::InvalidMessage(_))));
+        worker.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn adaptive_early_interim_and_final_both_survive_before_receive() {
         let handler = negotiated(1, true, 1 << 20, 1 << 20);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

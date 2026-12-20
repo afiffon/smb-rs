@@ -73,6 +73,13 @@ where
     T: MultiWorkerBackend,
     T::AwaitingNotifier: std::fmt::Debug,
 {
+    fn delivering(&mut self, id: u64, result: &crate::Result<IncomingMessage>) {
+        if !matches!(result, Ok(m) if m.message.header.status == smb_msg::Status::Pending as u32 && m.message.header.flags.async_command())
+        {
+            self.adaptive.remove(&id);
+        }
+    }
+
     fn new() -> Self {
         Self {
             awaiting: HashMap::new(),
@@ -180,11 +187,12 @@ where
         // Update the state: If awaited, wake up the task. Else, store it.
         let mut state = self.state.lock().await?;
         let msg = if state.adaptive.contains(&msg_id) {
-            let msg = match state.pending.remove(&msg_id) {
+            match state.pending.remove(&msg_id) {
                 Some(Ok(early)) => msg.and_then(|mut next| {
                     let first = &early.message.header;
                     let later = &mut next.message.header;
-                    if first.async_id.unwrap_or(0) == 0
+                    if first.status != smb_msg::Status::Pending as u32
+                        || first.async_id.unwrap_or(0) == 0
                         || first.async_id != later.async_id
                         || !later.flags.async_command()
                         || first.session_id != later.session_id
@@ -200,12 +208,7 @@ where
                 }),
                 Some(Err(error)) => Err(error),
                 None => msg,
-            };
-            if !matches!(&msg,Ok(m) if m.message.header.status == smb_msg::Status::Pending as u32 && m.message.header.flags.async_command())
-            {
-                state.adaptive.remove(&msg_id);
             }
-            msg
         } else {
             msg
         };
@@ -213,6 +216,7 @@ where
         match message_waiter {
             Some(tx) => {
                 log::trace!("Waking up awaiting task for key {msg_id}.");
+                state.delivering(msg_id, &msg);
                 T::send_notify(tx, msg)?;
             }
             None => {
@@ -355,6 +359,7 @@ where
                     "Message with ID {} is already received, remove from pending.",
                     options.msg_id
                 );
+                state.delivering(options.msg_id, &data);
                 return data;
             }
             if self.stopped() {
