@@ -6,7 +6,9 @@ use crate::crypto::CryptoError;
 
 use super::*;
 
+#[cfg(feature = "encrypt_aes128gcm")]
 pub type Aes128GcmEncryptor = AesGcmEncryptor<aes::Aes128>;
+#[cfg(feature = "encrypt_aes256gcm")]
 pub type Aes256GcmEncryptor = AesGcmEncryptor<aes::Aes256>;
 
 #[derive(Clone)]

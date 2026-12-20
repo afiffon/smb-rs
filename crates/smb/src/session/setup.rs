@@ -521,7 +521,7 @@ impl SessionSetupProperties for SmbSessionNew {
             .write()
             .await?
             .setup(
-                &setup.session_key()?,
+                &setup.authenticator.full_session_key()?,
                 &setup.preauth_hash_value(),
                 setup.conn_info,
             )

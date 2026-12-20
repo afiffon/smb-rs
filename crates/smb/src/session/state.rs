@@ -7,7 +7,8 @@ use crate::dialects::DialectImpl;
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
 use crate::crypto::{
-    CryptoError, DerivedKey, KeyToDerive, kbkdf_hmacsha256, make_encrypting_algo, make_signing_algo,
+    CryptoError, DerivedKey, KeyToDerive, kbkdf_hmacsha256, kbkdf_hmacsha256_l256,
+    make_encrypting_algo, make_signing_algo,
 };
 use smb_msg::{Dialect, EncryptionCipher, SessionFlags, SigningAlgorithmId};
 
@@ -34,10 +35,18 @@ impl SessionAlgosFactory {
     const NO_PREAUTH_HASH_DERIVE_ENCRYPT_C2S_CTX: &'static [u8] = b"ServerIn \x00";
 
     pub fn new_session(
-        session_key: &KeyToDerive,
+        full_session_key: &[u8],
         preauth_hash: &Option<PreauthHashValue>,
         info: &ConnectionInfo,
     ) -> crate::Result<SessionAlgos> {
+        // [MS-SMB2] 3.2.5.3.1: Session.SessionKey is the first 16 bytes of the
+        // cryptographic key from GSS, right-padded with zeros if shorter;
+        // Session.FullSessionKey is the whole key (used for AES-256 ciphers).
+        let mut session_key: KeyToDerive = [0; 16];
+        let n = full_session_key.len().min(16);
+        session_key[..n].copy_from_slice(&full_session_key[..n]);
+        let session_key = &session_key;
+
         if (info.negotiation.dialect_rev == Dialect::Smb0311) != preauth_hash.is_some() {
             return Err(crate::Error::InvalidMessage(
                 "Preauth hash must be present for SMB3.1.1, and not present for SMB3.0.2 or older revisions."
@@ -55,7 +64,7 @@ impl SessionAlgosFactory {
         }
 
         if info.negotiation.dialect_rev.is_smb3() {
-            Self::smb3xx_make_ciphers(session_key, preauth_hash, info)
+            Self::smb3xx_make_ciphers(session_key, full_session_key, preauth_hash, info)
         } else {
             Ok(SessionAlgos {
                 encryptor: None,
@@ -97,13 +106,14 @@ impl SessionAlgosFactory {
 
     fn smb3xx_make_ciphers(
         session_key: &KeyToDerive,
+        full_session_key: &[u8],
         preauth_hash: &Option<PreauthHashValue>,
         info: &ConnectionInfo,
     ) -> crate::Result<SessionAlgos> {
         let deriver = KeyDeriver::new(session_key);
 
         let (enc, dec) = if let Some((e, d)) =
-            Self::smb3xx_make_cipher_pair(&deriver, info, preauth_hash)?
+            Self::smb3xx_make_cipher_pair(&deriver, full_session_key, info, preauth_hash)?
         {
             (Some(e), Some(d))
         } else {
@@ -145,6 +155,7 @@ impl SessionAlgosFactory {
 
     fn smb3xx_make_cipher_pair(
         deriver: &KeyDeriver,
+        full_session_key: &[u8],
         info: &ConnectionInfo,
         preauth_hash: &Option<PreauthHashValue>,
     ) -> Result<Option<(MessageEncryptor, MessageDecryptor)>, CryptoError> {
@@ -173,19 +184,40 @@ impl SessionAlgosFactory {
             return Ok(None);
         }
 
+        let c2s_label = info.dialect.c2s_encrypt_key_derive_label();
+        let c2s_ctx =
+            Self::preauth_hash_or(preauth_hash, Self::NO_PREAUTH_HASH_DERIVE_ENCRYPT_C2S_CTX);
+        let s2c_label = info.dialect.s2c_encrypt_key_derive_label();
+        let s2c_ctx =
+            Self::preauth_hash_or(preauth_hash, Self::NO_PREAUTH_HASH_DERIVE_ENCRYPT_S2C_CTX);
+
         // Make the keys.
-        let enc_key = deriver.derive(
-            info.dialect.c2s_encrypt_key_derive_label(),
-            Self::preauth_hash_or(preauth_hash, Self::NO_PREAUTH_HASH_DERIVE_ENCRYPT_C2S_CTX),
-        )?;
-        let dec_key = deriver.derive(
-            info.dialect.s2c_encrypt_key_derive_label(),
-            Self::preauth_hash_or(preauth_hash, Self::NO_PREAUTH_HASH_DERIVE_ENCRYPT_S2C_CTX),
-        )?;
+        // [MS-SMB2] 3.1.4.2 / 3.2.5.3.1: with AES-256-CCM or AES-256-GCM, the
+        // encryption/decryption keys are derived from Session.FullSessionKey with L = 256
+        // (32-byte keys). Otherwise, from Session.SessionKey with L = 128 (16-byte keys).
+        // Signing keys always use Session.SessionKey and L = 128.
+        let (encryptor, decryptor) = match cipher {
+            EncryptionCipher::Aes256Ccm | EncryptionCipher::Aes256Gcm => {
+                let enc_key = kbkdf_hmacsha256_l256(full_session_key, c2s_label, c2s_ctx)?;
+                let dec_key = kbkdf_hmacsha256_l256(full_session_key, s2c_label, s2c_ctx)?;
+                (
+                    make_encrypting_algo(cipher, &enc_key)?,
+                    make_encrypting_algo(cipher, &dec_key)?,
+                )
+            }
+            _ => {
+                let enc_key = deriver.derive(c2s_label, c2s_ctx)?;
+                let dec_key = deriver.derive(s2c_label, s2c_ctx)?;
+                (
+                    make_encrypting_algo(cipher, &enc_key)?,
+                    make_encrypting_algo(cipher, &dec_key)?,
+                )
+            }
+        };
 
         Ok(Some((
-            MessageEncryptor::new(make_encrypting_algo(cipher, &enc_key)?),
-            MessageDecryptor::new(make_encrypting_algo(cipher, &dec_key)?),
+            MessageEncryptor::new(encryptor),
+            MessageDecryptor::new(decryptor),
         )))
     }
 
@@ -304,7 +336,7 @@ impl SessionInfo {
     /// Starts the session setup process.
     pub fn setup(
         &mut self,
-        session_key: &KeyToDerive,
+        session_key: &[u8],
         preauth_hash: &Option<PreauthHashValue>,
         info: &ConnectionInfo,
     ) -> crate::Result<()> {
@@ -501,5 +533,53 @@ mod tests {
         let d = KeyDeriver::new(&SESSION_KEY);
         let k = d.derive(b"SMBSigningKey\x00", &PREAUTH_HASH).unwrap();
         assert_eq!(k, SIGNING_KEY);
+    }
+
+    // Expected values computed independently (Python hmac/hashlib, SP800-108 counter mode,
+    // HMAC-SHA256, i = 1, L = 256); same construction reproduces SIGNING_KEY with L = 128.
+    static C2S_KEY_256: [u8; 32] = [
+        0x3B, 0xE0, 0x7D, 0xBF, 0x98, 0x1B, 0xEC, 0xFE, 0x53, 0xC9, 0xC6, 0x7A, 0xF1, 0x65, 0x94,
+        0xE4, 0xD9, 0x91, 0x3D, 0x9C, 0x2D, 0x15, 0xF4, 0xEF, 0x66, 0x7F, 0xC7, 0xCB, 0x8C, 0x19,
+        0x17, 0xFC,
+    ];
+    static S2C_KEY_256: [u8; 32] = [
+        0xC3, 0x14, 0x20, 0x51, 0x82, 0x2B, 0xC1, 0x65, 0xEB, 0x0C, 0x1E, 0xAC, 0xDC, 0xCE, 0x18,
+        0x42, 0x91, 0x43, 0x01, 0x9E, 0x81, 0x41, 0xC6, 0xC9, 0xF8, 0x47, 0xD7, 0x1A, 0xB5, 0x2F,
+        0xA1, 0xB2,
+    ];
+
+    #[test]
+    pub fn test_key_derive_l256() {
+        use crate::crypto::kbkdf_hmacsha256_l256;
+        let k = kbkdf_hmacsha256_l256(&SESSION_KEY, b"SMBC2SCipherKey\x00", &PREAUTH_HASH).unwrap();
+        assert_eq!(k, C2S_KEY_256);
+        let k = kbkdf_hmacsha256_l256(&SESSION_KEY, b"SMBS2CCipherKey\x00", &PREAUTH_HASH).unwrap();
+        assert_eq!(k, S2C_KEY_256);
+        // L is part of the PRF input: a 256-bit key is not a 128-bit key plus 16 more bytes.
+        let k128 = KeyDeriver::new(&SESSION_KEY)
+            .derive(b"SMBC2SCipherKey\x00", &PREAUTH_HASH)
+            .unwrap();
+        assert_ne!(k128[..], C2S_KEY_256[..16]);
+    }
+
+    #[cfg(all(feature = "encrypt_aes256ccm", feature = "encrypt_aes256gcm"))]
+    #[test]
+    pub fn test_aes256_algos_accept_derived_keys() {
+        use crate::crypto::make_encrypting_algo;
+        use smb_msg::EncryptionCipher;
+        for cipher in [EncryptionCipher::Aes256Ccm, EncryptionCipher::Aes256Gcm] {
+            let mut enc = make_encrypting_algo(cipher, &C2S_KEY_256).unwrap();
+            let mut dec = make_encrypting_algo(cipher, &C2S_KEY_256).unwrap();
+            let nonce = Default::default();
+            let mut payload = *b"hello, smb3 aes-256";
+            let header = [0x42u8; 32];
+            let r = enc.encrypt(&mut payload, &header, &nonce).unwrap();
+            assert_ne!(&payload, b"hello, smb3 aes-256");
+            dec.decrypt(&mut payload, &header, &nonce, r.signature)
+                .unwrap();
+            assert_eq!(&payload, b"hello, smb3 aes-256");
+            // A 16-byte key (the 0.12.x behaviour) must be rejected for AES-256.
+            assert!(make_encrypting_algo(cipher, &C2S_KEY_256[..16]).is_err());
+        }
     }
 }
