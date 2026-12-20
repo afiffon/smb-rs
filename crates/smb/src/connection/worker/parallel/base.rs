@@ -47,6 +47,7 @@ where
 
     /// A flag that indicates whether the worker is stopped.
     stopped: AtomicBool,
+    credits: std::sync::OnceLock<Arc<Semaphore>>,
     /// The current timeout configured for the worker.
     timeout: AtomicU64,
 }
@@ -85,6 +86,20 @@ where
     T: MultiWorkerBackend + std::fmt::Debug,
     T::AwaitingNotifier: std::fmt::Debug,
 {
+    pub(crate) fn watch_credits(&self, credits: Arc<Semaphore>) {
+        let credits = self.credits.get_or_init(|| credits);
+        if self.stopped() {
+            credits.close();
+        }
+    }
+
+    pub(crate) fn mark_stopped(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(credits) = self.credits.get() {
+            credits.close();
+        }
+    }
+
     /// Returns whether the worker is stopped.
     pub fn stopped(&self) -> bool {
         self.stopped.load(std::sync::atomic::Ordering::SeqCst)
@@ -179,14 +194,14 @@ where
     pub(crate) async fn stop_and_fail_waiters(&self) {
         match self.state.lock().await {
             Ok(mut state) => {
-                self.stopped.store(true, Ordering::SeqCst);
+                self.mark_stopped();
                 for (msg_id, tx) in state.awaiting.drain() {
                     if let Err(e) = T::send_notify(tx, Err(Error::ConnectionStopped)) {
                         log::debug!("Waiter for message {msg_id} already gone: {e}");
                     }
                 }
             }
-            Err(_) => self.stopped.store(true, Ordering::SeqCst),
+            Err(_) => self.mark_stopped(),
         }
     }
 
@@ -233,6 +248,7 @@ where
             notify_messages_channel: Default::default(),
             sender: tx,
             stopped: AtomicBool::new(false),
+            credits: Default::default(),
             timeout: AtomicU64::new(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
         });
 
@@ -376,6 +392,7 @@ pub(crate) mod tests {
             notify_messages_channel: Default::default(),
             sender,
             stopped: AtomicBool::new(false),
+            credits: Default::default(),
             timeout: AtomicU64::new(0),
         }
     }

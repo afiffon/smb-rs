@@ -84,6 +84,7 @@ impl<T> Mutex<T> {
 #[cfg(not(feature = "async"))]
 pub struct Semaphore {
     inner: std::sync::Mutex<u32>,
+    closed: std::sync::atomic::AtomicBool,
     condvar: std::sync::Condvar,
 }
 
@@ -111,6 +112,7 @@ impl Semaphore {
     pub fn new(value: u32) -> Self {
         Self {
             inner: std::sync::Mutex::new(value),
+            closed: Default::default(),
             condvar: std::sync::Condvar::new(),
         }
     }
@@ -126,9 +128,31 @@ impl Semaphore {
     pub fn acquire_many(&self, count: u32) -> Result<SemaphorePermit<'_>, AcquireError> {
         let mut guard = self
             .condvar
-            .wait_while(self.lock(), |c| *c < count)
+            .wait_while(self.lock(), |c| *c < count && !self.is_closed())
             .unwrap_or_else(PoisonError::into_inner);
+        if self.is_closed() {
+            return Err(AcquireError);
+        }
         *guard -= count;
+        Ok(SemaphorePermit { sem: self, count })
+    }
+
+    pub(crate) fn close(&self) {
+        let _guard = self.lock();
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.condvar.notify_all();
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn try_acquire_many(&self, count: u32) -> Result<SemaphorePermit<'_>, AcquireError> {
+        let mut guard = self.lock();
+        if self.is_closed() {
+            return Err(AcquireError);
+        }
+        *guard = guard.checked_sub(count).ok_or(AcquireError)?;
         Ok(SemaphorePermit { sem: self, count })
     }
 

@@ -312,6 +312,57 @@ impl TreeMessageHandler {
         Self::_disconnect(self.upstream.clone(), tree_id, encrypt).await
     }
 
+    fn prepare_outgoing(&self, msg: &mut OutgoingMessage) -> crate::Result<()> {
+        self.info()?;
+        if !msg.message.header.flags.async_command() {
+            msg.message.header.tree_id = self.tree_id.load(Ordering::SeqCst).into();
+            if self.info.share_flags.encrypt_data() {
+                msg.encrypt = true;
+            }
+        }
+
+        Ok(())
+    }
+
+    #[maybe_async]
+    pub(crate) async fn adaptive_io(
+        self: &Arc<Self>,
+        mut msg: OutgoingMessage,
+        data: Option<&[u8]>,
+    ) -> crate::Result<(crate::msg_handler::IncomingMessage, usize)> {
+        self.prepare_outgoing(&mut msg)?;
+        let options = crate::msg_handler::ReceiveOptions::default()
+            .with_cmd(Some(msg.message.header.command))
+            .with_allow_async(true)
+            .with_channel_id(msg.channel_id);
+        let sent = self.upstream.send_adaptive(msg, data).await?;
+        // Never detach a send. Once enqueued, drain its response even if the caller goes away.
+        #[cfg(feature = "async")]
+        {
+            let tree = self.clone();
+            tokio::spawn(async move { tree.finish_adaptive(sent, options).await }).await?
+        }
+        #[cfg(not(feature = "async"))]
+        self.finish_adaptive(sent, options)
+    }
+
+    #[maybe_async]
+    async fn finish_adaptive(
+        &self,
+        sent: crate::connection::Dispatched,
+        options: crate::msg_handler::ReceiveOptions<'static>,
+    ) -> crate::Result<(crate::msg_handler::IncomingMessage, usize)> {
+        let response = self.recvo(options.with_msg_id(sent.id)).await;
+        let length = sent.length;
+        if matches!(
+            response,
+            Ok(_) | Err(Error::UnexpectedMessageStatus(_) | Error::ReceivedErrorMessage(_, _))
+        ) {
+            sent.complete();
+        }
+        response.map(|msg| (msg, length))
+    }
+
     pub fn info(&self) -> crate::Result<&TreeConnectInfo> {
         if self.tree_id.load(Ordering::Relaxed) == Self::INVALID_TREE_ID {
             return Err(Error::InvalidState("Tree is closed".to_string()));
@@ -327,14 +378,7 @@ impl MessageHandler for TreeMessageHandler {
         &self,
         mut msg: crate::msg_handler::OutgoingMessage,
     ) -> crate::Result<crate::msg_handler::SendMessageResult> {
-        self.info()?;
-        if !msg.message.header.flags.async_command() {
-            msg.message.header.tree_id = self.tree_id.load(Ordering::SeqCst).into();
-            if self.info.share_flags.encrypt_data() {
-                msg.encrypt = true;
-            }
-        }
-
+        self.prepare_outgoing(&mut msg)?;
         self.upstream.sendo(msg).await
     }
 
@@ -409,6 +453,13 @@ impl Drop for TreeMessageHandler {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(feature = "async")]
+    pub(crate) fn open_tree(upstream: &Upstream) -> HandlerReference<TreeMessageHandler> {
+        let tree = handler_for_test(upstream);
+        tree.tree_id.store(1, Ordering::SeqCst);
+        tree
+    }
 
     /// A disk tree handler that is already disconnected, so dropping it sends nothing.
     pub(crate) fn handler_for_test(upstream: &Upstream) -> HandlerReference<TreeMessageHandler> {

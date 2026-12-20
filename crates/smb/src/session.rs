@@ -302,6 +302,15 @@ impl SessionMessageHandler {
         });
     }
 
+    pub(crate) async fn send_adaptive(
+        &self,
+        msg: OutgoingMessage,
+        data: Option<&[u8]>,
+    ) -> crate::Result<crate::connection::Dispatched> {
+        self._with_channel(msg.channel_id, AdaptiveSend(msg, data))
+            .await
+    }
+
     #[inline]
     async fn _with_channel<T: WithChannel>(
         &self,
@@ -342,6 +351,20 @@ trait WithChannel {
         self,
         href: &HandlerReference<ChannelMessageHandler>,
     ) -> crate::Result<Self::Result>;
+}
+
+struct AdaptiveSend<'a>(OutgoingMessage, Option<&'a [u8]>);
+
+#[maybe_async(AFIT)]
+impl WithChannel for AdaptiveSend<'_> {
+    type Result = crate::connection::Dispatched;
+
+    async fn work(
+        self,
+        href: &HandlerReference<ChannelMessageHandler>,
+    ) -> crate::Result<Self::Result> {
+        href.send_adaptive(self.0, self.1).await
+    }
 }
 
 struct SendoWithChannel(OutgoingMessage);
