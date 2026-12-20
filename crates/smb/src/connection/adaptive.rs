@@ -132,12 +132,14 @@ impl ConnectionMessageHandler {
         if self.curr_credits.is_closed() {
             return Err(Error::ConnectionStopped);
         }
-        msg.message.header.message_id = self
+        #[allow(deprecated)]
+        let id = self
             .curr_msg_id
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |id| {
                 id.checked_add(cost.into())
             })
             .map_err(|_| Error::InvalidState("Message ID space exhausted".into()))?;
+        msg.message.header.message_id = id;
         #[cfg(not(feature = "async"))]
         let (mut first, mut more) = (first, more);
         first.forget();
