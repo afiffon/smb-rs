@@ -370,6 +370,21 @@ impl Transformer {
 
         // Verify signature (if required, according to the spec)
         let session_id = message.header.session_id;
+        // A single-round session setup (Kerberos: AP-REQ answered by SUCCESS + AP-REP) is
+        // signed with keys that only exist once the client has processed the reply's token.
+        // Such a reply is passed up unverified (`form.signed` stays false); the session setup
+        // verifies its signature itself after deriving the keys, and refuses it otherwise.
+        if message.header.command == Command::SessionSetup
+            && message.header.status == Status::Success as u32
+        {
+            let has_channel = self
+                ._with_channel(session_id, |session| Ok(session.channel.is_some()))
+                .await
+                .unwrap_or(false);
+            if !has_channel {
+                return Ok(());
+            }
+        }
         let mut signer = self
             ._with_channel(session_id, |session| {
                 let channel_info = session

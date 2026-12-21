@@ -147,6 +147,14 @@ where
             }
 
             let response = self.receive_setup_response(request.msg_id).await?;
+            if !expecting_final_exchange && response.message.header.status == Status::Success as u32
+            {
+                // Single-round mechanism (Kerberos AP-REQ → SUCCESS + AP-REP), external
+                // security context only: the reply's signature is checked once the keys
+                // exist (`complete_single_round`).
+                self.complete_single_round(response).await?;
+                break;
+            }
             self.validate_setup_response(&response)?;
             self.last_setup_response = Some(response.message.content.to_sessionsetup()?);
 
@@ -168,6 +176,77 @@ where
 
         log::trace!("setup success, finishing up.");
         T::on_setup_success(self).await?;
+        Ok(())
+    }
+
+    /// Completes a session setup whose first non-final request was answered with
+    /// STATUS_SUCCESS (Kerberos: the reply carries the AP-REP). Only allowed with an
+    /// external security context. The reply arrived before any key existed, so it was
+    /// received without security validation; it is accepted only after the context
+    /// completes on its token, the channel keys are derived (preauthentication hash
+    /// covering the requests only, MS-SMB2 3.2.5.3.1) and its signature verifies.
+    async fn complete_single_round(&mut self, response: IncomingMessage) -> crate::Result<()> {
+        if !self.authenticator.is_external() {
+            return Err(Error::UnexpectedMessageStatus(
+                response.message.header.status,
+            ));
+        }
+        let session_id = response.message.header.session_id;
+        if session_id == 0 {
+            return Err(Error::InvalidMessage(
+                "Session setup response has no session ID.".into(),
+            ));
+        }
+        let setup_response = response.message.content.as_sessionsetup()?;
+        if setup_response.session_flags.is_guest_or_null_session() {
+            return Err(Error::InvalidMessage(
+                "Guest or anonymous session refused after Kerberos authentication.".into(),
+            ));
+        }
+        let output = self.authenticator.next(&setup_response.buffer).await?;
+        if !output.is_empty() || !self.authenticator.authentication_completed()? {
+            return Err(Error::InvalidState(
+                "The security context did not complete on the server's final token.".into(),
+            ));
+        }
+        match &self.session_state {
+            Some(_) => {
+                if self
+                    .handler
+                    .as_ref()
+                    .is_some_and(|handler| handler.session_id() != session_id)
+                {
+                    return Err(Error::InvalidMessage(
+                        "Session setup response has a mismatched session ID.".into(),
+                    ));
+                }
+            }
+            None => {
+                self.set_session(T::init_session(self, session_id).await?)
+                    .await?;
+            }
+        }
+        self.preauth_hash = self.preauth_hash.clone().finish();
+        self.make_channel().await?;
+        if !response.form.encrypted {
+            let mut signer = self
+                .session_state
+                .as_ref()
+                .expect("set above")
+                .read()
+                .await?
+                .channel
+                .as_ref()
+                .ok_or_else(|| Error::InvalidState("Channel not set up.".into()))?
+                .signer()?
+                .clone();
+            if !response.message.header.flags.signed() {
+                return Err(Error::InvalidMessage("Expected a signed message!".into()));
+            }
+            let mut header = response.message.header.clone();
+            signer.verify_signature(&mut header, &response.raw)?;
+        }
+        self.flags = Some(setup_response.session_flags);
         Ok(())
     }
 
@@ -270,9 +349,17 @@ where
 
     async fn receive_setup_response(&mut self, for_msg_id: u64) -> crate::Result<IncomingMessage> {
         let expected_status = self.expected_setup_status()?;
-        let expected_statuses = [expected_status];
+        // An external context (Kerberos) may finish in a single round: SUCCESS is then also
+        // accepted for a non-final request (see `complete_single_round`).
+        let single_round =
+            expected_status == Status::MoreProcessingRequired && self.authenticator.is_external();
+        let expected_statuses: &[Status] = if single_round {
+            &[Status::MoreProcessingRequired, Status::Success]
+        } else {
+            std::slice::from_ref(&expected_status)
+        };
         let roptions = ReceiveOptions::default()
-            .with_status(&expected_statuses)
+            .with_status(expected_statuses)
             .with_cmd(Some(smb_msg::Command::SessionSetup))
             .with_msg_id(for_msg_id);
 

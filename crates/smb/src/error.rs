@@ -104,6 +104,9 @@ pub enum Error {
     /// For more references, see the [`sspi` crate documentation][sspi]
     #[error("Sspi error: {0}")]
     SspiError(#[from] sspi::Error),
+    /// Error reported by an external security context provider (system GSS-API / SSPI).
+    #[error("External authentication error: {0}")]
+    ExternalAuth(String),
 
     #[error("Provided buffer size too small to contain {data_type}")]
     BufferTooSmall {
