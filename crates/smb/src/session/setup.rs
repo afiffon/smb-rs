@@ -224,6 +224,30 @@ where
             .last_setup_response
             .take()
             .ok_or_else(|| Error::InvalidState("Missing final session setup response.".into()))?;
+        // A guest or null session has no session key to protect, and servers may
+        // answer STATUS_SUCCESS before the NTLM exchange completes. Samba does
+        // this when it maps an unknown user to the guest account. Accept that
+        // early return only when the client identity is guest, anonymous, or
+        // empty: a credentialed identity must still complete authentication
+        // and validate its session key, even if the server sets the guest flag.
+        let user_name = self.authenticator.user_name().inner();
+        let guest_identity = user_name.is_empty()
+            || user_name.eq_ignore_ascii_case("guest")
+            || user_name.eq_ignore_ascii_case("anonymous");
+        if guest_identity && response.session_flags.is_guest_or_null_session() {
+            // A successful SMB reply may still carry the last SPNEGO token.
+            // Consume it if present, but do not require the exchange to complete.
+            if !self.authenticator.authentication_completed()? && !response.buffer.is_empty() {
+                let output = self.authenticator.next(&response.buffer).await?;
+                if !output.is_empty() {
+                    return Err(Error::InvalidState(
+                        "SSPI produced another token after SMB session setup succeeded.".into(),
+                    ));
+                }
+            }
+            self.flags = Some(response.session_flags);
+            return Ok(());
+        }
         let session_key = self.authenticator.session_key()?;
         // A successful SMB reply may carry the last SPNEGO token. Consume it
         // locally; sending another setup request would restart a completed exchange.
