@@ -200,9 +200,7 @@ impl MultiWorkerBackend for ThreadingBackend {
         // The send thread may be blocked in a write (the peer stopped reading) and never see
         // the message, and the receive thread is blocked in a read. Closing the connection
         // from here ends both, without relying on either loop to make progress.
-        if let Err(e) = self.connection.shutdown() {
-            log::debug!("Failed to shut down the connection: {e}");
-        }
+        self.disconnect();
 
         // Join both threads, also when the first one panicked.
         join_all(ThreadGroupTag::WorkerThreads, [handles.0, handles.1])?;
