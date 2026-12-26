@@ -1,11 +1,13 @@
+use crate::SecurityViolation;
 use crate::connection::transformer::Transformer;
-use crate::connection::worker::Worker;
-use crate::msg_handler::ReceiveOptions;
+use crate::connection::worker::{StopReason, StopState, Worker};
+use crate::msg_handler::{ReceiveOptions, UNSOLICITED_MESSAGE_ID};
 use crate::sync_helpers::*;
 use maybe_async::*;
 use smb_msg::ResponseContent;
 use smb_transport::{IoVec, SmbTransport, SmbTransportWrite, TransportError};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::PoisonError;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::{collections::HashMap, sync::Arc};
 
@@ -37,16 +39,19 @@ where
 
     transformer: Transformer,
 
-    /// A channel that is being used to pass on messages that are being received from the server with
-    /// no associated message ID (message id -1 - oplock break/server to client notification).
-    notify_messages_channel: OnceCell<mpsc::Sender<IncomingMessage>>,
+    /// The notification job's channel, for messages that the server sends with no associated
+    /// message ID (message id -1: oplock break, server to client notification). Dropped when
+    /// the connection stops, which ends the job.
+    ///
+    /// A `std` mutex in every mode: it is never held across an `.await`.
+    notify_messages_channel: std::sync::Mutex<Option<mpsc::Sender<IncomingMessage>>>,
 
     /// The channel that is being used to pass on messages that are being sent to the server,
     /// from user threads to the worker send thread.
     pub(crate) sender: mpsc::Sender<BackendImplT::SendMessage>,
 
-    /// A flag that indicates whether the worker is stopped.
-    stopped: AtomicBool,
+    /// Whether the connection stopped, and why.
+    stop_state: StopState,
     /// The current timeout configured for the worker.
     timeout: AtomicU64,
 }
@@ -87,7 +92,12 @@ where
 {
     /// Returns whether the worker is stopped.
     pub fn stopped(&self) -> bool {
-        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+        self.stop_state.is_stopped()
+    }
+
+    /// Whether the connection stopped, and why.
+    pub(crate) fn stop_state(&self) -> &StopState {
+        &self.stop_state
     }
 
     /// This is a function that should be used by multi worker implementations (async/mtd),
@@ -101,27 +111,32 @@ where
         let message = message?;
 
         // Tranform the message and verify it.
-        let msg = self.transformer.transform_incoming(message).await;
-        let (msg, msg_id) = match msg {
-            // Good flow, message is OK.
+        let (msg, msg_id) = match self.transformer.transform_incoming(message).await {
             Ok(msg) => {
                 let msg_id = msg.message.header.message_id;
                 (Ok(msg), msg_id)
             }
-            // If we have a message ID to notify the error, use it.
-            Err(crate::Error::TranformFailed(e)) => match e.msg_id {
-                Some(msg_id) => (Err(crate::Error::TranformFailed(e)), msg_id),
-                None => return Err(Error::TranformFailed(e)),
-            },
-            Err(e) => {
-                log::error!("Failed to transform message: {e:?}");
-                return Err(e);
+            // End the receive loop as if the server had closed the connection. Its cleanup
+            // fails every waiter, including the one for this message, with the violation.
+            Err(Error::SecurityViolation(violation)) if violation.should_disconnect() => {
+                self.stop_state
+                    .stop(StopReason::SecurityViolation(violation));
+                return Err(Error::ConnectionStopped);
             }
+            // Fail only the request this message answers (for an invalid signature,
+            // MS-SMB2 3.2.5.1.3: discard it).
+            Err(e) => match e.associated_msg_id() {
+                Some(msg_id) => (Err(e), msg_id),
+                None => {
+                    log::error!("Failed to transform message: {e:?}");
+                    return Err(e);
+                }
+            },
         };
 
-        // Message ID (-1) is used and valid for notifications -
-        // OPLOCK_BREAK or SERVER_TO_CLIENT_NOTIFICATION only.
-        if msg_id == u64::MAX {
+        // Only unsolicited messages, OPLOCK_BREAK or SERVER_TO_CLIENT_NOTIFICATION,
+        // use this message ID.
+        if msg_id == UNSOLICITED_MESSAGE_ID {
             // Nothing's waiting, so if there was an error, return it --
             // no need to notify anyone else.
             let msg = msg?;
@@ -138,13 +153,21 @@ where
                 ));
             }
 
-            if let Some(s2c_channel) = self.notify_messages_channel.get() {
+            // Clone the sender, so the lock isn't held while the send waits for room.
+            let s2c_channel = self
+                .notify_messages_channel
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(s2c_channel) = s2c_channel {
                 log::trace!("Sending notification message to notify channel.");
                 s2c_channel.send(msg).await.map_err(|_| {
                     Error::MessageProcessingError(
                         "Failed to send notification message to notify channel.".to_string(),
                     )
                 })?;
+            } else if self.stopped() {
+                log::debug!("Connection stopped; dropping a notification message.");
             } else {
                 log::warn!("Received notification message, but no notify channel is set.");
             }
@@ -167,37 +190,60 @@ where
         Ok(())
     }
 
-    /// Marks the worker as stopped and fails every waiting receiver with
-    /// [`Error::ConnectionStopped`].
+    /// Marks the worker as stopped for `reason`, unless it already was, and fails every
+    /// waiting receiver with the stopped connection's error: [`Error::ConnectionStopped`],
+    /// or the [`SecurityViolation`] the connection was dropped for. Also closes the
+    /// notification channel, which ends the connection's notification job.
     ///
     /// Called by [`stop`][Worker::stop] before it stops the backend, so waiters are released
     /// even if a backend thread is stuck (e.g. a send blocked on a peer that stopped reading),
-    /// and by the backends when their receive loop exits, after which no response can arrive.
-    /// Both happen under the state lock, so a [`receive_next`][Worker::receive_next] call
-    /// either sees the stopped flag or is woken here, and never waits for its full timeout on
-    /// a dead connection.
-    pub(crate) async fn stop_and_fail_waiters(&self) {
+    /// by [`disconnect_on`][Worker::disconnect_on], and by the backends when their receive
+    /// loop exits, after which no response can arrive. All happen under the state lock, so a
+    /// [`receive_next`][Worker::receive_next] call either sees the worker stopped or is woken
+    /// here, and never waits for its full timeout on a dead connection.
+    pub(crate) async fn stop_and_fail_waiters(&self, reason: StopReason) {
         match self.state.lock().await {
             Ok(mut state) => {
-                self.stopped.store(true, Ordering::SeqCst);
+                self.stop_state.stop(reason);
                 for (msg_id, tx) in state.awaiting.drain() {
-                    if let Err(e) = T::send_notify(tx, Err(Error::ConnectionStopped)) {
+                    if let Err(e) = T::send_notify(tx, Err(self.stop_state.error())) {
                         log::debug!("Waiter for message {msg_id} already gone: {e}");
                     }
                 }
             }
-            Err(_) => self.stopped.store(true, Ordering::SeqCst),
+            Err(_) => {
+                self.stop_state.stop(reason);
+            }
         }
+        // After the stop is recorded, so `start_notify_channel` either sees it or its
+        // channel is closed here.
+        drop(
+            self.notify_messages_channel
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
     }
 
-    /// This function is used to set the notify channel for the worker.
+    /// Sets the channel that notifications are passed to, until the connection stops.
+    /// Fails if the connection already stopped, or a channel is already set.
     pub fn start_notify_channel(
         self: &Arc<Self>,
         notify_channel: mpsc::Sender<IncomingMessage>,
     ) -> crate::Result<()> {
-        self.notify_messages_channel
-            .set(notify_channel)
-            .map_err(|_| Error::InvalidState("Notify channel is already set.".to_string()))?;
+        let mut channel = self
+            .notify_messages_channel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.stopped() {
+            return Err(self.stop_state.error());
+        }
+        if channel.is_some() {
+            return Err(Error::InvalidState(
+                "Notify channel is already set.".to_string(),
+            ));
+        }
+        *channel = Some(notify_channel);
         Ok(())
     }
 
@@ -232,7 +278,7 @@ where
             transformer: Transformer::default(),
             notify_messages_channel: Default::default(),
             sender: tx,
-            stopped: AtomicBool::new(false),
+            stop_state: StopState::default(),
             timeout: AtomicU64::new(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
         });
 
@@ -246,7 +292,7 @@ where
     }
 
     async fn stop(&self) -> crate::Result<()> {
-        self.stop_and_fail_waiters().await;
+        self.stop_and_fail_waiters(StopReason::Requested).await;
         {
             self.backend_impl
                 .lock()
@@ -260,10 +306,24 @@ where
         .await
     }
 
+    async fn disconnect_on(&self, violation: SecurityViolation) {
+        self.stop_and_fail_waiters(StopReason::SecurityViolation(violation))
+            .await;
+        // Close the connection as a server would: the loops then end on their own, and
+        // `stop` still joins them.
+        match self.backend_impl.lock().await {
+            Ok(backend) => match backend.as_ref() {
+                Some(backend) => backend.disconnect(),
+                None => log::debug!("Worker already stopped; nothing to disconnect."),
+            },
+            Err(e) => log::debug!("Backend lock poisoned while disconnecting: {e}"),
+        }
+    }
+
     async fn send(&self, msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
         log::trace!("ParallelWorker::send({msg:?}) called");
         if self.stopped() {
-            return Err(Error::ConnectionStopped);
+            return Err(self.stop_state.error());
         }
         let return_raw_data = msg.return_raw_data;
 
@@ -283,12 +343,15 @@ where
         self.sender
             .send(message)
             .await
-            .map_err(|_| Error::ConnectionStopped)?;
+            .map_err(|_| self.stop_state.error())?;
 
         Ok(SendMessageResult::new(id, raw_message_copy))
     }
 
-    async fn receive_next(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
+    async fn receive_next<'a>(
+        &self,
+        options: &'a ReceiveOptions<'a>,
+    ) -> crate::Result<IncomingMessage> {
         let wait_for_receive = {
             let mut state = self.state.lock().await?;
             // A response that arrived before the connection stopped is still returned.
@@ -301,7 +364,7 @@ where
             }
             if self.stopped() {
                 log::trace!("Connection is closed, avoid receiving.");
-                return Err(Error::ConnectionStopped);
+                return Err(self.stop_state.error());
             }
 
             log::trace!(
@@ -317,7 +380,13 @@ where
         let timeout = options
             .timeout
             .unwrap_or_else(|| Duration::from_millis(self.timeout.load(Ordering::Relaxed)));
-        let result = T::wait_on_waiter(wait_for_receive, timeout).await?;
+        // A waiter released by a stop already carries the error; a dropped one doesn't.
+        let result = T::wait_on_waiter(wait_for_receive, timeout)
+            .await
+            .map_err(|e| match e {
+                Error::ConnectionStopped => self.stop_state.error(),
+                e => e,
+            })?;
 
         log::trace!("Received message {result:?}");
 
@@ -339,7 +408,7 @@ where
             .field("state", &self.state)
             .field("backend", &self.backend_impl)
             .field("sender", &self.sender)
-            .field("stopped", &self.stopped)
+            .field("stop_state", &self.stop_state)
             .finish()
     }
 }
@@ -358,10 +427,7 @@ pub(crate) mod tests {
         msg_handler::{OutgoingMessage, ReceiveOptions},
         sync_helpers::{Mutex, mpsc},
     };
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64},
-    };
+    use std::sync::{Arc, atomic::AtomicU64};
 
     /// Builds a worker with no backend, for unit tests of the worker and its backends.
     pub(crate) fn worker_for_test<T>(sender: mpsc::Sender<T::SendMessage>) -> ParallelWorker<T>
@@ -375,7 +441,7 @@ pub(crate) mod tests {
             transformer: Transformer::default(),
             notify_messages_channel: Default::default(),
             sender,
-            stopped: AtomicBool::new(false),
+            stop_state: Default::default(),
             timeout: AtomicU64::new(0),
         }
     }
@@ -415,7 +481,9 @@ pub(crate) mod tests {
             .unwrap()
             .pending
             .insert(1, Err(Error::InvalidState("buffered".to_string())));
-        worker.stop_and_fail_waiters().await;
+        worker
+            .stop_and_fail_waiters(crate::connection::worker::StopReason::ConnectionClosed)
+            .await;
 
         let options = |msg_id| ReceiveOptions {
             msg_id,

@@ -4,7 +4,10 @@ use smb::Dialect;
 use smb::connection::MultiChannelConfig;
 use smb::rpc::ndr::NdrSyntaxes;
 use smb::transport::config::*;
-use smb::{ClientConfig, ConnectionConfig, connection::AuthMethodsConfig};
+use smb::{
+    ClientConfig, ConnectionConfig,
+    connection::{AuthMethodsConfig, SigningMode},
+};
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -48,10 +51,9 @@ pub struct Cli {
     #[arg(short, long)]
     pub password: String,
 
-    /// Disables message signing.
-    /// This may should only be used when logging in with a guest user.
-    #[arg(long)]
-    pub disable_message_signing: bool,
+    /// Sets the message signing policy.
+    #[arg(long, default_value_t = CliSigningMode::default())]
+    pub signing: CliSigningMode,
 
     /// The NDR transfer syntax to offer when binding an RPC pipe, as in
     /// listing shares. Repeat to offer several. Offers all when omitted.
@@ -86,6 +88,42 @@ impl From<CliRpcSyntax> for NdrSyntaxes {
             CliRpcSyntax::Ndr20 => NdrSyntaxes::NDR20,
             CliRpcSyntax::Ndr64 => NdrSyntaxes::NDR64,
         }
+    }
+}
+
+/// Describes the message signing policy to use. See [`SigningMode`].
+#[derive(ValueEnum, Copy, Clone, Debug, Default)]
+pub enum CliSigningMode {
+    /// Never sign: fail if the server requires signing, and refuse multichannel.
+    /// SMB 3.1.1 can't be used unsigned, so with this mode the CLI offers SMB 3.0.2 at
+    /// most.
+    Disabled,
+    /// Sign only when the server requires it. Allows guest and anonymous sessions.
+    Enabled,
+    /// Sign every authenticated session. Allows guest and anonymous sessions, unsigned.
+    RequiredUnlessGuest,
+    /// Sign every session, and reject guest and anonymous sessions.
+    #[default]
+    Required,
+}
+
+impl From<CliSigningMode> for SigningMode {
+    fn from(mode: CliSigningMode) -> Self {
+        match mode {
+            CliSigningMode::Disabled => SigningMode::Disabled,
+            CliSigningMode::Enabled => SigningMode::Enabled,
+            CliSigningMode::RequiredUnlessGuest => SigningMode::RequiredUnlessGuest,
+            CliSigningMode::Required => SigningMode::Required,
+        }
+    }
+}
+
+impl std::fmt::Display for CliSigningMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let value = self
+            .to_possible_value()
+            .expect("no signing mode is skipped");
+        f.write_str(value.get_name())
     }
 }
 
@@ -173,8 +211,14 @@ impl Cli {
             CliUseTransport::Netbios => TransportConfig::NetBios,
             CliUseTransport::Default => TransportConfig::Tcp,
         };
+        // The library refuses `SigningMode::Disabled` with SMB 3.1.1 and leaves lowering
+        // the dialect to its caller, here the CLI (see `CliSigningMode::Disabled`).
+        let max_dialect = match self.signing {
+            CliSigningMode::Disabled => Dialect::Smb0302,
+            _ => Dialect::MAX,
+        };
         let connection = ConnectionConfig::default()
-            .with_max_dialect(Some(Dialect::MAX))
+            .with_max_dialect(Some(max_dialect))
             .with_timeout(
                 self.timeout
                     .map(|t| std::time::Duration::from_secs(t.into())),
@@ -187,7 +231,7 @@ impl Cli {
                     .with_ntlm(!self.no_ntlm)
                     .with_kerberos(!self.no_kerberos),
             )
-            .with_allow_unsigned_guest_access(self.disable_message_signing)
+            .with_signing_mode(self.signing.into())
             .with_compression(self.compress)
             .with_multichannel(self.multichannel.into());
         let config = ClientConfig::default()

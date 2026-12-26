@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use smb::connection::{AuthMethodsConfig, EncryptionMode, MultiChannelConfig};
+use smb::connection::{AuthMethodsConfig, EncryptionMode, MultiChannelConfig, SigningMode};
 use smb::rpc::ndr::NdrSyntaxes;
 use smb::transport::config::TransportConfig;
 use smb::{ClientConfig, ConnectionConfig, Dialect, Guid};
@@ -55,7 +55,12 @@ fn connection_config_api() {
     assert_eq!(c.min_dialect(), None);
     assert_eq!(c.max_dialect(), None);
     assert_eq!(c.encryption_mode(), EncryptionMode::Allowed);
-    assert!(!c.allow_unsigned_guest_access());
+    // Both modes are ordered from least to most strict.
+    assert!(EncryptionMode::Disabled < EncryptionMode::Allowed);
+    assert!(EncryptionMode::Allowed < EncryptionMode::Required);
+    assert!(SigningMode::Disabled < SigningMode::Enabled);
+    assert!(SigningMode::RequiredUnlessGuest < SigningMode::Required);
+    assert_eq!(c.signing_mode(), SigningMode::Required);
     assert!(!c.compression());
     #[cfg(feature = "posix")]
     assert_eq!(
@@ -85,8 +90,8 @@ fn connection_config_api() {
     let _: &mut ConnectionConfig = c.set_max_dialect(None);
     let _: EncryptionMode = c.encryption_mode();
     let _: &mut ConnectionConfig = c.set_encryption_mode(EncryptionMode::Required);
-    let _: bool = c.allow_unsigned_guest_access();
-    let _: &mut ConnectionConfig = c.set_allow_unsigned_guest_access(true);
+    let _: SigningMode = c.signing_mode();
+    let _: &mut ConnectionConfig = c.set_signing_mode(SigningMode::Enabled);
     let _: bool = c.compression();
     let _: &mut ConnectionConfig = c.set_compression(true);
     #[cfg(feature = "posix")]
@@ -121,7 +126,7 @@ fn connection_config_api() {
         .with_min_dialect(Some(Dialect::Smb0202))
         .with_max_dialect(Some(Dialect::MAX))
         .with_encryption_mode(EncryptionMode::Allowed)
-        .with_allow_unsigned_guest_access(false)
+        .with_signing_mode(SigningMode::Required)
         .with_compression(false)
         .with_multichannel(MultiChannelConfig::Disabled)
         .with_client_name(None)
@@ -135,17 +140,22 @@ fn connection_config_api() {
 }
 
 /// The old names stay as deprecated shims; `disable_notifications` is the
-/// inverse of `notifications`.
+/// inverse of `notifications`, and `allow_unsigned_guest_access` maps to a
+/// [`SigningMode`].
 #[test]
 #[allow(deprecated)]
 fn connection_config_deprecated_names() {
     let c = ConnectionConfig::default();
     assert!(!c.disable_notifications());
     assert!(!c.compression_enabled());
+    assert!(!c.allow_unsigned_guest_access());
 
     let c = c
         .with_disable_notifications(true)
-        .with_compression_enabled(true);
+        .with_compression_enabled(true)
+        .with_allow_unsigned_guest_access(true);
+    assert_eq!(c.signing_mode(), SigningMode::RequiredUnlessGuest);
+    assert!(c.allow_unsigned_guest_access());
     assert!(!c.notifications());
     assert!(c.disable_notifications());
     assert!(c.compression());
@@ -154,8 +164,10 @@ fn connection_config_deprecated_names() {
     let mut c = c;
     let _: &mut ConnectionConfig = c.set_disable_notifications(false);
     let _: &mut ConnectionConfig = c.set_compression_enabled(false);
+    let _: &mut ConnectionConfig = c.set_allow_unsigned_guest_access(false);
     assert!(c.notifications());
     assert!(!c.compression());
+    assert_eq!(c.signing_mode(), SigningMode::Required);
 }
 
 #[test]

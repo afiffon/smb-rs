@@ -4,7 +4,7 @@ The crate can be built in one of three threading models. Choose one with a featu
 
 | Feature | Based on | Choose it when |
 | --- | --- | --- |
-| `async` (default) | [`tokio`] | You can use async/await. It is the best choice for most applications. |
+| `async` (default) | [`tokio`](https://docs.rs/tokio) | You can use async/await. It is the best choice for most applications. |
 | `multi_threaded` | [`std::thread`] | You want parallel operations without async/await. |
 | `single_threaded` | No extra threads | You want the smallest binary and the fewest resources. |
 
@@ -66,8 +66,8 @@ async fn do_main() -> Result<(), Box<dyn std::error::Error>> {
 `main` is written twice because the difference is more than `async` and `await`: only the async version needs to start
 the tokio runtime.
 
-Some APIs do differ between the models. For example, listing a directory returns a [`futures_core::Stream`] in `async`,
-and a [`std::iter::Iterator`] in the others.
+Some APIs do differ between the models. For example, listing a directory returns a
+[`futures_core::Stream`](https://docs.rs/futures-core/latest/futures_core/stream/trait.Stream.html) in `async`, and a [`std::iter::Iterator`] in the others.
 
 For more examples, see the [integration tests](https://github.com/afiffon/smb-rs/tree/main/crates/smb/tests) and
 [`smb-cli`](https://github.com/afiffon/smb-rs/tree/main/smb-cli). For the background on this approach, read

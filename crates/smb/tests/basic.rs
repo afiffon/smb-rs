@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use common::{TestConstants, TestEnv, make_server_connection};
 use serial_test::serial;
-use smb::{Client, ClientConfig, UncPath};
+use smb::connection::{EncryptionMode, SigningMode};
+use smb::{Client, ClientConfig, ReadAt, SecurityPolicyError, UncPath, WriteAt};
 use smb::{ConnectionConfig, FileCreateArgs};
 use smb_fscc::FileDispositionInformation;
-use smb_msg::Status;
+use smb_msg::{Dialect, Status};
 use smb_transport::{TransportConfig, TransportError};
 
 #[maybe_async::maybe_async]
@@ -31,6 +32,12 @@ async fn _do_minimal_connection_test(
 
     file.set_info(FileDispositionInformation::default()).await?;
 
+    const DATA: &[u8] = b"Hello, World!";
+    file.write_at(DATA, 0).await?;
+    let mut buf = [0u8; DATA.len()];
+    let read_length = file.read_at(&mut buf, 0).await?;
+    assert_eq!(&buf[..read_length], DATA);
+
     file.close().await?;
     Ok(())
 }
@@ -43,24 +50,90 @@ async fn _test_basic_integration(
     Ok(_do_minimal_connection_test(Some(conn_config), None).await?)
 }
 
+/// Guest sessions are never signed (MS-SMB2 3.2.5.3.1), so every signing mode
+/// but `Required` accepts them. `Disabled` needs a dialect below SMB 3.1.1.
 #[test_log::test(maybe_async::test(
     not(feature = "async"),
     async(feature = "async", tokio::test(flavor = "multi_thread"))
 ))]
 #[serial]
 async fn test_basic_guest() -> smb::Result<()> {
-    with_temp_env!(
-        [
-            (TestEnv::USER, Some(TestEnv::GUEST_USER.to_string())),
-            (TestEnv::PASSWORD, Some(TestEnv::GUEST_PASSWORD.to_string())),
-        ],
-        _do_minimal_connection_test(
-            ConnectionConfig::default()
-                .with_allow_unsigned_guest_access(true)
-                .into(),
-            Some(TestConstants::PUBLIC_GUEST_SHARE)
-        )
-    )
+    for (signing_mode, expected) in [
+        (SigningMode::Disabled, None),
+        (SigningMode::Enabled, None),
+        (SigningMode::RequiredUnlessGuest, None),
+        (
+            SigningMode::Required,
+            Some(SecurityPolicyError::GuestSessionRejected),
+        ),
+    ] {
+        log::info!("Guest session with {signing_mode:?}");
+        let result = with_temp_env!(
+            [
+                (TestEnv::USER, Some(TestEnv::GUEST_USER.to_string())),
+                (TestEnv::PASSWORD, Some(TestEnv::GUEST_PASSWORD.to_string())),
+            ],
+            _do_minimal_connection_test(
+                ConnectionConfig::default()
+                    .with_signing_mode(signing_mode)
+                    .with_max_dialect(
+                        (signing_mode == SigningMode::Disabled).then_some(Dialect::Smb0302)
+                    )
+                    .into(),
+                Some(TestConstants::PUBLIC_GUEST_SHARE)
+            )
+        );
+        match (result, expected) {
+            (Ok(()), None) => {}
+            (Err(smb::Error::SecurityPolicy(refusal)), Some(expected)) if refusal == expected => {}
+            (result, expected) => {
+                panic!("{signing_mode:?}: expected {expected:?}, got {result:?}")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Samba's default `server signing` lets the client choose. `Enabled` and `Disabled`
+/// then run unsigned, and `Required` signs. Encryption is disabled so that SMB 3.x
+/// traffic after the session setup is plain, and its signing is what protects it.
+/// `Disabled` can't use SMB 3.1.1, which signs its TREE_CONNECT (MS-SMB2 3.2.4.2.4):
+/// the connection is refused before it reaches the server.
+#[test_log::test(maybe_async::test(
+    not(feature = "async"),
+    async(feature = "async", tokio::test(flavor = "multi_thread"))
+))]
+#[serial]
+async fn test_basic_signing_modes() -> Result<(), Box<dyn std::error::Error>> {
+    let mut failures = vec![];
+    for dialect in [Dialect::Smb021, Dialect::Smb0302, Dialect::Smb0311] {
+        for signing_mode in [
+            SigningMode::Disabled,
+            SigningMode::Enabled,
+            SigningMode::Required,
+        ] {
+            log::info!("Authenticated session with {dialect:?}, {signing_mode:?}");
+            let conn_config = ConnectionConfig::default()
+                .with_min_dialect(Some(dialect))
+                .with_max_dialect(Some(dialect))
+                .with_signing_mode(signing_mode)
+                .with_encryption_mode(EncryptionMode::Disabled);
+            let refused = signing_mode == SigningMode::Disabled && dialect == Dialect::Smb0311;
+            let result = _do_minimal_connection_test(Some(conn_config), None).await;
+            match result {
+                Ok(()) if !refused => {}
+                Err(smb::Error::SecurityPolicy(
+                    SecurityPolicyError::SigningDisabledNeedsOlderDialect { .. },
+                )) if refused => {}
+                result => failures.push(format!("{dialect:?}, {signing_mode:?}: {result:?}")),
+            }
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n").into())
+    }
 }
 
 #[test_log::test(maybe_async::test(
@@ -89,9 +162,7 @@ async fn do_test_basic_auth_fail() -> smb::Result<()> {
         // Samba can reject the final setup exchange without signing its reply.
         // Signing is required here, so we must reject that unauthenticated reply
         // rather than trust its claimed LogonFailure status (MS-SMB2 3.2.5.1.3).
-        smb::Error::InvalidMessage(message)
-            if message
-                == "Message not signed or encrypted, but signing is required for the session!" => {}
+        smb::Error::SecurityViolation(smb::SecurityViolation::UnsignedMessage { .. }) => {}
         error => {
             panic!("Expected LogonFailure or an unauthenticated reply rejection, got {error:?}")
         }

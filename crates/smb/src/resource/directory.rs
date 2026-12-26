@@ -854,7 +854,7 @@ mod iter_mtd {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::msg_handler::AsyncMessageIds;
-    /// A helper structure that allows cancelling a [`NotifyDirectoryIterator`].
+    /// A helper structure that allows cancelling a `NotifyDirectoryIterator`.
     #[derive(Clone)]
     pub struct NotifyDirectoryIteratorCanceller {
         /// Dual-purpose flag:
@@ -885,7 +885,7 @@ mod iter_mtd {
         /// This method is non-blocking: it launches a thread to send the cancel request,
         /// and returns immediately. The actual cancellation may take some time to complete,
         /// depending on network conditions and server responsiveness.
-        /// Use [`wait_cancelled`] to block until the cancellation is confirmed.
+        /// Use [`Self::wait_cancelled`] to block until the cancellation is confirmed.
         pub fn cancel(&self) {
             self.cancel_flag.store(true, Ordering::SeqCst);
 

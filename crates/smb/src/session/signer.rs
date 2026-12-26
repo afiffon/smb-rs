@@ -3,7 +3,7 @@
 use binrw::prelude::*;
 use std::io::Cursor;
 
-use crate::{Error, crypto};
+use crate::{Error, SecurityViolation, crypto};
 use smb_msg::Header;
 use smb_transport::IoVec;
 
@@ -26,7 +26,11 @@ impl MessageSigner {
     pub fn verify_signature(&mut self, header: &mut Header, data: &IoVec) -> crate::Result<()> {
         let calculated_signature = self._calculate_signature(header, data)?;
         if calculated_signature != header.signature {
-            return Err(Error::SignatureVerificationFailed);
+            return Err(SecurityViolation::InvalidSignature {
+                command: header.command,
+                message_id: header.message_id,
+            }
+            .into());
         }
         Ok(())
     }
@@ -158,7 +162,13 @@ mod tests {
             let (mut header, iovec) = logoff_request(Some(message_id));
             let result = signer(SigningAlgorithmId::AesGmac).verify_signature(&mut header, &iovec);
             assert!(
-                matches!(result, Err(Error::SignatureVerificationFailed)),
+                matches!(
+                    result,
+                    Err(Error::SecurityViolation(SecurityViolation::InvalidSignature {
+                        message_id: id,
+                        ..
+                    })) if id == message_id
+                ),
                 "MessageId {message_id:#x}: {result:?}"
             );
         }

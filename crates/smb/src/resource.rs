@@ -1098,10 +1098,10 @@ pub(crate) mod tests {
     /// fail before sending anything, or don't send.
     #[maybe_async]
     pub(crate) async fn closed_handle_for_test(name: &str) -> ResourceHandle {
-        let connection = crate::connection::tests::handler_for_test();
+        let connection = crate::connection::tests::handler_without_worker();
         let session_info = Arc::new(RwLock::new(SessionInfo::new(1)));
         let setup = Arc::new(RwLock::new(SessionAndChannel::new(1, session_info)));
-        let channel = ChannelMessageHandler::make_for_setup(&setup, &connection)
+        let channel = ChannelMessageHandler::make_for_setup(&setup, &connection, false)
             .await
             .expect("session info is readable");
         let session =
@@ -1116,7 +1116,9 @@ pub(crate) mod tests {
             modified: PrimitiveDateTime::MIN,
             share_type: ShareType::Disk,
             access: FileAccessMask::new(),
-            conn_info: crate::connection::tests::conn_info_for_test(),
+            conn_info: Arc::new(
+                crate::connection::connection_info::tests::conn_info_for_test(Default::default()),
+            ),
             #[cfg(feature = "posix")]
             posix_info: None,
         }

@@ -135,9 +135,24 @@ The other features work with every threading model, unless noted otherwise:
 | `kerberos` | No | Kerberos authentication |
 | `posix` | No | SMB3 POSIX extensions |
 | `std-fs-impls` | Yes | Copying to and from local files (`std::fs::File` or `tokio::fs::File`) |
+| `minimal-security-checks` | No | Dropping the connection only when MS-SMB2 requires it; see [Security violations](#security-violations) |
 
 The LZNT1, LZ77, and LZ77+Huffman compression algorithms are not supported. The `rdma` feature is experimental, and
 [does not build at the moment](https://github.com/afiffon/smb-rs/blob/main/crates/smb-transport/README.rdma.md).
+
+### Security violations
+
+<!-- markdownlint-disable reference-links-images -->
+By default, the client drops the connection whenever the server breaks a signing or
+encryption rule, such as an unsigned message on a session that requires signing.
+The request that saw it, every pending request, and every later call on the connection
+fail with [`Error::SecurityViolation`][crate::Error::SecurityViolation].
+
+The non-default `minimal-security-checks` feature enforces only what MS-SMB2 requires:
+it drops the connection on the encrypted-message failures of MS-SMB2 3.2.5.1.1.1, and
+otherwise discards the offending message and fails only the request it answers
+(MS-SMB2 3.2.5.1.3). See [`SecurityViolation`][crate::SecurityViolation].
+<!-- markdownlint-enable reference-links-images -->
 
 ## Learn more
 <!-- markdownlint-disable reference-links-images -->

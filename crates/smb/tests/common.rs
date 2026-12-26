@@ -56,13 +56,22 @@ pub async fn make_server_connection_ex(
     share: &str,
     config: ClientConfig,
 ) -> smb::Result<(Client, UncPath)> {
-    let server = smb_tests_server();
+    make_connection_to(&smb_tests_server(), share, config).await
+}
+
+/// Like [`make_server_connection_ex`], but connects to `server` instead of the tests server.
+#[maybe_async::maybe_async]
+pub async fn make_connection_to(
+    server: &str,
+    share: &str,
+    config: ClientConfig,
+) -> smb::Result<(Client, UncPath)> {
     let user = var(TestEnv::USER).unwrap_or(TestEnv::DEFAULT_USER.to_string());
     let password = var(TestEnv::PASSWORD).unwrap_or(TestEnv::DEFAULT_PASSWORD.to_string());
     let smb = Client::new(config);
     log::info!("Connecting to {server}");
 
-    let unc_path = UncPath::new(&server)?.with_share(share)?;
+    let unc_path = UncPath::new(server)?.with_share(share)?;
     // Connect & Authenticate
     smb.share_connect(&unc_path, user.as_str(), password.clone())
         .await?;
