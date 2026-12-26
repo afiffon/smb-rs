@@ -133,8 +133,8 @@ SmbTransport / SmbTransportRead / SmbTransportWrite  (crates/smb-transport/src/t
    `InvalidArgument` (`:101`).
 4. If the status is not `Pending`, it returns the message as the final
    response (`:108`).
-5. Otherwise it reads `async_id` (and **panics** if the async flag is set but
-   `async_id` is `None`, `:120`). If `async_id` is 0, it returns the message.
+5. Otherwise it reads `async_id`, and returns `InvalidMessage` if the async flag
+   is set but `async_id` is `None`. If `async_id` is 0, it returns the message.
    It records `msg_id -> async_id` in `options.async_msg_ids` so the request
    can be cancelled with SMB2 CANCEL (`:127-129`).
 6. It loops on `receive_next_cancellable` with the **same `msg_id`**
@@ -755,8 +755,6 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
   (`base.rs:301-309`). When it arrives later, `send_notify` fails and logs
   "Failed to send message to awaiting task". A response for an id nobody
   ever waits for stays in `pending` forever.
-- `Worker::receive` panics if the async flag is set without an `async_id`
-  (`worker_trait.rs:120`).
 - The `connection/README.md` diagram names methods (`do_send`, `do_receive`)
   that do not exist. The real names are listed in this document.
 
