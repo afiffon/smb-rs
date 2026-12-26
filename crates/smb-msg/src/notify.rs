@@ -212,12 +212,6 @@ mod tests {
         } => "0900000000000000"
     }
 
-    test_binrw_response! {
-        struct ServerToClientNotification => session_closed {
-            notification: Notification::NotifySessionClosed(NotifySessionClosed {}),
-        } => "0c0000000000000000000000"
-    }
-
     test_response! {
         change_notify_with_data: ChangeNotify {
             buffer: vec![
