@@ -163,7 +163,8 @@ comments into prioritized action items (structural changes first), the
 user's decisions on anything risky, implementation phases, then a read-only
 verifier that checks every thread against the code. Commits from phases in
 separate worktrees go onto the PR branch before the verifier runs. The main
-session pushes and replies in each thread with the real commit hash.
+session pushes and replies in each thread with the real commit hash. Then the
+verifier resolves the threads it confirmed.
 
 ## Docs
 

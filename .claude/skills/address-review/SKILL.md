@@ -1,6 +1,6 @@
 ---
 name: address-review
-description: Use when asked to go through, address, or reply to PR review comments on afiffon/smb-rs. Fetches unresolved review threads, fixes or answers each one, verifies, pushes, and replies in each thread with the real commit hash.
+description: Use when asked to go through, address, or reply to PR review comments on afiffon/smb-rs. Fetches unresolved review threads, fixes or answers each one, verifies, pushes, replies in each thread with the real commit hash, and resolves the threads it addressed.
 ---
 
 # Address PR review comments
@@ -34,7 +34,7 @@ whole round.
    but does not push. When phases ran in separate worktrees, integrate their
    commits onto the PR branch before the verifier checks it and before the
    push.
-4. **Verifier (read-only).** A fresh subagent checks every unresolved thread
+4. **Verifier (read-only on the code).** A fresh subagent checks every unresolved thread
    against the code at HEAD, not against the implementers' reports. It runs
    the full verification, looks for bugs the changes introduced, and drafts
    one reply per thread with the real commit hashes.
@@ -43,6 +43,8 @@ whole round.
    send the verifier back to recheck.
 6. **Finish in the main session:** push, reply in each thread (step 5
    below), and update the PR description.
+7. **Resolve.** Once the replies are posted, send the verifier back to
+   resolve the threads it confirmed (step 6 below).
 
 Review any subagent's work that ended early (for example on a rate limit)
 before building on it: read its commits and dependency changes.
@@ -145,10 +147,27 @@ _🤖 Addressed by [Claude Code](https://claude.com/claude-code)_'
   submit their review. Tell the user, or post one PR issue comment instead
   (`gh pr comment <pr> --repo afiffon/smb-rs --body-file reply.md`).
 
-## 6. Finish
+## 6. Resolve the addressed threads
 
-- Don't resolve threads the user opened unless they ask.
+The verifier resolves every thread, including the user's, that it confirmed as
+fixed or answered at the pushed HEAD and that has its reply. Reason: the
+threads left open are then exactly the ones that still need work.
+
+```sh
+gh api graphql -f thread=THREAD_ID -f query='
+mutation($thread: ID!) {
+  resolveReviewThread(input: {threadId: $thread}) { thread { isResolved } }
+}'
+```
+
+- Leave a thread open if it is only partly done, not verified, waiting for
+  the user's decision, or has a newer comment than the reply.
+- Threads answered in an earlier round but still open count too. Recheck them
+  against the current code first.
+
+## 7. Finish
+
 - If the design changed, update the PR description (see
   [CLAUDE.md: Pull requests](../../CLAUDE.md#pull-requests)).
-- Report to the user: threads fixed, threads answered, anything skipped or
-  needing their decision.
+- Report to the user: threads fixed, threads answered, threads left open and
+  why, anything skipped or needing their decision.
