@@ -18,6 +18,14 @@ cargo run -- -u USERNAME -p PASSWORD info '\\server\share\dir'
 cargo run -- -u USERNAME -p PASSWORD copy '\\server\share\file.txt' file.txt
 ```
 
+On Windows, `--current-user` logs on as the user who runs the command, instead of `-u` and `-p`:
+
+```sh
+cargo run -- --current-user info '\\server\share\dir'
+```
+
+User names and passwords also go through Windows' own SSPI there. To use `sspi-rs`, add `--sspi-rs`.
+
 | Command | What it does |
 | --- | --- |
 | `info` | Shows information about a server, share, directory, or file |
@@ -25,7 +33,7 @@ cargo run -- -u USERNAME -p PASSWORD copy '\\server\share\file.txt' file.txt
 | `watch` | Reports changes in a directory |
 | `security` | Shows or changes the permissions of a file or directory |
 
-Kerberos and QUIC are off by default. To include them, run `cargo run --features kerberos,quic -- --help`.
+QUIC is off by default, and so is Kerberos with `sspi-rs`, the only kind outside Windows. To include them, run `cargo run --features kerberos,quic -- --help`.
 
 ## Profiling
 

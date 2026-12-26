@@ -61,7 +61,7 @@ impl CopyFile {
             }
             Path::Remote(unc_path) => {
                 client
-                    .share_connect(unc_path, cli.username.as_str(), cli.password.clone())
+                    .share_connect_with(unc_path, cli.credentials()?)
                     .await?;
                 let create_args = if read {
                     FileCreateArgs::make_open_existing(

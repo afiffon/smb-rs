@@ -22,7 +22,7 @@ env_logger = { workspace = true }
 log = { workspace = true }
 
 [features]
-default = ["async"]
+default = ["async", "native-auth"]
 
 async = ["dep:tokio", "dep:futures-util", "dep:futures"]
 single_threaded = ["maybe-async/is_sync"]
@@ -31,5 +31,7 @@ multi_threaded = ["maybe-async/is_sync"]
 netbios-transport = []
 quic = []
 rdma = []
+
+native-auth = ["smb/native-auth"]
 
 profiling = []
