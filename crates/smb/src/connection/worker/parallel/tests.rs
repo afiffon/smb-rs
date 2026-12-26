@@ -56,13 +56,16 @@ async fn assert_loops_end(worker: &ParallelWorker, what: &str) {
     }
 }
 
-/// Queues a message large enough to fill the socket buffers of a peer that doesn't read,
-/// so the send loop blocks in the middle of writing it.
+/// Queues messages that together fill the socket buffers of a peer that doesn't read, so
+/// the send loop blocks in the middle of writing one. Each is below the transport's 16 MiB
+/// limit: a larger one is refused without writing anything.
 #[maybe_async::maybe_async]
 async fn queue_blocking_send(worker: &ParallelWorker) {
-    let message = IoVec::from(vec![0u8; 64 << 20]);
-    let queued = worker.sender.send(Backend::wrap_msg_to_send(message)).await;
-    assert!(queued.is_ok());
+    for _ in 0..8 {
+        let message = IoVec::from(vec![0u8; 8 << 20]);
+        let queued = worker.sender.send(Backend::wrap_msg_to_send(message)).await;
+        assert!(queued.is_ok());
+    }
 }
 
 /// How a case ends the connection.
