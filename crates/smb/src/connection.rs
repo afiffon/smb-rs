@@ -11,7 +11,12 @@ use crate::connection::preauth_hash::PreauthHashState;
 use crate::dialects::DialectImpl;
 use crate::session::ChannelMessageHandler;
 use crate::sync_helpers::*;
-use crate::{Error, crypto, error::BindRejection, msg_handler::*, session::Session};
+use crate::{
+    Error, crypto,
+    error::BindRejection,
+    msg_handler::*,
+    session::{Credentials, Session},
+};
 use binrw::prelude::*;
 pub use config::*;
 use connection_info::{ConnectionInfo, NegotiatedProperties};
@@ -66,11 +71,13 @@ impl Connection {
     /// Creates a SMB connection for an alternate channel,
     /// for the specified existing, primary connection.
     ///
+    /// `credentials` must be those of the session.
+    ///
     /// Returns the ID of the channel in the existing session.
     pub async fn bind_session(
         &self,
         primary_session: &Session,
-        identity: sspi::AuthIdentity,
+        credentials: impl Into<Credentials>,
     ) -> crate::Result<u32> {
         log::debug!("Binding alternate session to new connection");
 
@@ -95,7 +102,7 @@ impl Connection {
         }
 
         primary_session
-            .bind(identity, &self.handler, conn_info)
+            .bind(credentials.into(), &self.handler, conn_info)
             .await
     }
 
@@ -522,25 +529,26 @@ impl Connection {
         Ok(())
     }
 
-    /// Starts a new session for the current connection, and authenticates it
-    /// using the provided user name and password.
+    /// Starts a new session for the current connection, and authenticates it.
     ///
     /// ## Arguments
-    /// * `user_name` - The user to authenticate with.
-    /// * `password` - The password for the user.
+    /// * `credentials` - Who to log on as: [`Credentials`], or an [`sspi::AuthIdentity`].
     ///
     /// ## Returns
     /// A [`Session`] object representing the authenticated session.
     ///
     /// ## Notes:
     /// * Use the [`ConnectionConfig`] to configure authentication options.
-    pub async fn authenticate(&self, identity: sspi::AuthIdentity) -> crate::Result<Session> {
+    pub async fn authenticate(
+        &self,
+        credentials: impl Into<Credentials>,
+    ) -> crate::Result<Session> {
         let Some(conn_info) = self.conn_info() else {
             return Err(Error::InvalidState(
                 "Connection must be negotiated before authenticating.".to_string(),
             ));
         };
-        let session = Session::create(identity, &self.handler, conn_info).await?;
+        let session = Session::create(credentials.into(), &self.handler, conn_info).await?;
         let session_handler = session.handler.weak();
         self.handler
             .sessions

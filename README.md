@@ -17,7 +17,8 @@ Use it as a library, through the [`smb`](https://crates.io/crates/smb) crate, or
 - All SMB 2.x and 3.x dialects.
 - Async (`tokio`), multi-threaded, or single-threaded.
 - Signing, encryption, and compression.
-- NTLM and Kerberos authentication, using [`sspi`](https://crates.io/crates/sspi).
+- NTLM and Kerberos authentication, using Windows' own SSPI, or [`sspi`](https://crates.io/crates/sspi) anywhere.
+- On Windows, logging on as the current user or computer account, without a password.
 - Transport over TCP (port 445), NetBIOS (139), and QUIC (443).
 - Message parsing in safe Rust, using [`binrw`](https://crates.io/crates/binrw).
 - Runs on Windows, Linux, and macOS.

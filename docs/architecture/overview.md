@@ -23,6 +23,7 @@ For the message signing policy (`SigningMode`), see [signing.md](signing.md).
 | `smb-dtyp-derive` | `crates/smb-dtyp-derive` | Proc macros for `smb-dtyp` and other crates (for example `mbitfield`, which wraps `modular-bitfield`). |
 | `smb-rpc` | `crates/smb-rpc` | MS-RPC (DCE/RPC PDUs, the NDR20 and NDR64 codec, interfaces) used over named pipes. Has an `is_sync` feature. See [rpc-ndr.md](rpc-ndr.md). |
 | `smb-rpc-derive` | `crates/smb-rpc-derive` | Proc macros for `smb-rpc`: `#[derive(Ndr)]` and `#[derive(NdrParams)]`. |
+| `smb-sspi-native` | `crates/smb-sspi-native` | Client authentication through Windows' own SSPI, for `smb`'s `native-auth` feature. Holds all the unsafe code; empty on other systems. See [session-setup.md](session-setup.md#6-windows-own-sspi). |
 | `smb-tests` | `crates/smb-tests` | Test-only helpers: `binrw` round-trip macros (`test_binrw!`, `test_binrw_read!`, and others) and hex helpers. It is a dev-dependency of the other crates. |
 | `smb-cli` | `smb-cli` | `clap` CLI (`info`, `copy`, `watch`, `security`, and other subcommands) over `smb`. |
 
@@ -35,6 +36,7 @@ smb-cli ──> smb ──> smb-transport ──(rdma only)──> smb-msg, smb-
              │       └──────> smb-msg-derive
              ├──> smb-rpc ──> smb-dtyp
              │       └──────> smb-rpc-derive
+             ├──> smb-sspi-native (Windows only)
              ├──> smb-fscc
              └──> smb-dtyp
 (smb-tests: dev-dependency only)
@@ -62,7 +64,11 @@ happen in `smb` (`crates/smb/src/connection/transformer.rs`).
 - `compress` (`compress_pattern_v1`, `compress_lz4`), on by default.
 - Transports: `netbios-transport` (default), `quic`, and `rdma`. `quic` and
   `rdma` need `async`.
-- `kerberos`: pulls in `reqwest` for the KDC transport.
+- `kerberos`: Kerberos with `sspi-rs`. Pulls in `reqwest` for the KDC transport.
+- `native-auth` (default): on Windows, authenticate with its own SSPI, which
+  includes Kerberos, and log on as the current user. Does nothing elsewhere. Not in
+  CI's `COMMON_FEATURES`: CI builds `smb-sspi-native` on Windows, but doesn't run
+  its tests, or build `smb` with it. Run both locally on Windows.
 - `std-fs-impls` (default): trait impls for `std::fs::File` / `tokio::fs::File`.
 - `posix`: SMB3 POSIX extensions and their integration tests.
 - Test gates: `test-multichannel`, `test-quic`, `test-rdma`.

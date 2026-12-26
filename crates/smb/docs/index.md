@@ -132,13 +132,36 @@ The other features work with every threading model, unless noted otherwise:
 | `compress_pattern_v1` | Yes | Pattern_V1, for decompression only |
 | `netbios-transport` | Yes | SMB over NetBIOS (port 139) |
 | `quic` | No | SMB over QUIC (port 443); `async` only |
-| `kerberos` | No | Kerberos authentication |
+| `native-auth` | Yes | On Windows, authentication (NTLM and Kerberos) with its own SSPI; see [Authentication](#authentication) |
+| `kerberos` | No | Kerberos authentication with `sspi-rs`, on any system |
 | `posix` | No | SMB3 POSIX extensions |
 | `std-fs-impls` | Yes | Copying to and from local files (`std::fs::File` or `tokio::fs::File`) |
 | `minimal-security-checks` | No | Dropping the connection only when MS-SMB2 requires it; see [Security violations](#security-violations) |
 
 The LZNT1, LZ77, and LZ77+Huffman compression algorithms are not supported. The `rdma` feature is experimental, and
 [does not build at the moment](https://github.com/afiffon/smb-rs/blob/main/crates/smb-transport/README.rdma.md).
+
+### Authentication
+
+<!-- markdownlint-disable reference-links-images -->
+[`Client::share_connect`][crate::Client::share_connect] takes a user name and a password, and
+[`Client::share_connect_with`][crate::Client::share_connect_with] any [`Credentials`][crate::Credentials].
+
+On Windows, the `native-auth` feature:
+
+* Adds `WindowsCredentials`, an identity that Windows already has. `WindowsCredentials::current()` is
+  the user who runs the process, or the client that the calling thread impersonates. Services that run as
+  LocalSystem or NetworkService log on as the computer account.
+* Uses Windows' SSPI for user names and passwords too. To use `sspi-rs` instead, turn it off with
+  [`AuthMethodsConfig::with_native_sspi(false)`][crate::connection::AuthMethodsConfig].
+
+```rust,ignore
+let me = smb::WindowsCredentials::current()?;
+client.share_connect_with(&share, me).await?;
+```
+
+Use one client per identity: a client reuses its connections and shares, whatever the credentials are.
+<!-- markdownlint-enable reference-links-images -->
 
 ### Security violations
 

@@ -26,6 +26,18 @@ cargo test -p smb
 | `SMB_RUST_TESTS_PASSWORD` | `123456` | |
 | `SMB_RUST_TESTS_SERVER_TYPE` | (Samba) | `windows` if the server is Windows |
 
+## The current Windows user
+
+`current_user.rs` logs on as the user who runs the tests. It needs Windows, the `native-auth`
+feature, and a Windows server where that user can access `MyShare`, such as the same computer:
+
+```powershell
+$env:SMB_RUST_TESTS_SERVER_TYPE = "windows"
+cargo test -p smb --test current_user
+```
+
+It doesn't run in CI, whose feature list has no `native-auth`.
+
 ## Kerberos
 
 All the tests can use Kerberos instead of NTLM. The container's KDC is on port 10088
@@ -36,6 +48,8 @@ export SSPI_KDC_URL=tcp://localhost:10088
 SMB_RUST_TESTS_AUTH=kerberos cargo test -p smb --features kerberos --test '*' -- --include-ignored
 ```
 
+- On Windows, also turn off the default `native-auth` feature: Windows' SSPI ignores
+  `SSPI_KDC_URL`.
 - The tests enable one method, never both, because SSPI may fall back from Kerberos to
   NTLM. `kerberos.rs` tests that fallback; it needs a KDC, so it is ignored by default.
 - No DNS or `krb5.conf` setup is needed: SSPI uses `SSPI_KDC_URL` instead.

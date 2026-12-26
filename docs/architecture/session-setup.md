@@ -4,8 +4,9 @@ How `smb-rs` authenticates a session (or binds a channel to one) and decides
 that it is ready. The code is `SessionSetup` in
 `crates/smb/src/session/setup.rs`. It is generic over an `Authenticator`
 (`session/authenticator.rs`): the client side of the exchange, which turns the
-server's tokens into the client's. `SspiAuthenticator` is the implementation,
-over the `sspi` crate.
+server's tokens into the client's. `AnyAuthenticator` picks the implementation:
+`SspiAuthenticator`, over the `sspi` crate, or, on Windows, `NativeAuthenticator`
+(section 6).
 
 See also: [signing.md](signing.md) for what a ready session signs.
 
@@ -118,7 +119,44 @@ an attacker on the network can cause that. To require Kerberos, or to test it,
 disable NTLM (`AuthMethodsConfig::with_ntlm(false)`, or `--no-ntlm` in
 `smb-cli`). The debug log names the mechanism of each step.
 
-## 6. Compression and pending responses
+## 6. Windows' own SSPI
+
+With the `native-auth` feature (on by default), Windows' SSPI authenticates on
+Windows. `sspi-rs` has its own NTLM and Kerberos code and never calls Windows, so
+it can't use an identity that Windows already has.
+
+| Credentials | Authenticator |
+| --- | --- |
+| `Credentials::Windows`: the current user, the computer account, another logon session | `NativeAuthenticator` |
+| `Credentials::Password` | `NativeAuthenticator`, unless `AuthMethodsConfig::native_sspi` is off |
+| A `/GUEST` user, or an NT hash as the password | `SspiAuthenticator`: Windows supports neither |
+
+The unsafe code is in `crates/smb-sspi-native`, because `smb` forbids it.
+
+- **The identity is fixed when `WindowsCredentials` is created.** Windows takes it from
+  the calling thread, so `current()` isn't `async`. Clones share the handles, so one
+  object serves every channel and DFS target. It holds one handle per set of methods
+  (both, Kerberos, NTLM), because `AuthMethodsConfig` is known only per connection.
+- **The first input is the token of the server's NEGOTIATE response.** The spec allows to
+  ignore it (MS-SMB2 3.2.4.2.3), and `SspiAuthenticator` does. But without it, Windows
+  sends NTLM outside SPNEGO when it can't use Kerberos, for example for an IP
+  address. NTLM then completes with the AUTHENTICATE message, and there is no MIC.
+- **`SecurityContext::next` makes the security checks,** before it returns a token: no NTLM
+  message if NTLM is disabled, whatever Windows chose; no NTLM that completes before
+  the server's MIC (the rule of `_check_ntlm_mic`); and mutual authentication for
+  other packages, which the request flag alone doesn't guarantee.
+- **Each step runs in `spawn_blocking`** in async builds, because Windows may contact a
+  domain controller.
+- **No key before the end.** Windows gives the key only once the exchange completes, so
+  with `SigningMode::Required` an unsigned `LOGON_FAILURE` is reported with its status
+  (section 3), unlike with `sspi-rs`.
+- Windows ignores `ConnectionConfig::client_name` and the variables of `sspi-rs`, such as
+  `SSPI_KDC_URL`.
+
+Not verified yet, for lack of a domain: Kerberos, computer and service accounts,
+`logon_session`, delegation, and Credential Guard.
+
+## 7. Compression and pending responses
 
 - SESSION_SETUP requests are never compressed. The preauthentication hash covers
   the SMB2 message, not its compressed form, and a Kerberos token is large
@@ -126,10 +164,13 @@ disable NTLM (`AuthMethodsConfig::with_ntlm(false)`, or `--no-ntlm` in
 - The server may send `STATUS_PENDING` before any response. It isn't part of the
   hash.
 
-## 7. Tests
+## 8. Tests
 
 `setup::exchange_tests` runs whole setups in every threading mode against a
 loopback server that hashes and signs like a real one, with an `Authenticator`
 that follows a script. They need no KDC. The integration tests in
 `crates/smb/tests` run with NTLM or with Kerberos, never with both enabled; CI
 does both. See `crates/smb/tests/README.md`.
+
+`smb-sspi-native`'s tests run whole exchanges with Windows' own acceptor, as the user who
+runs them. `current_user.rs` logs on to a real Windows server.

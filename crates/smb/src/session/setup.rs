@@ -1,5 +1,5 @@
 use crate::connection::{SigningMode, worker::WorkerImpl};
-use crate::session::authenticator::{Authenticator, SspiAuthenticator};
+use crate::session::authenticator::{AnyAuthenticator, Authenticator};
 
 use super::*;
 use binrw::BinRead;
@@ -13,7 +13,7 @@ use std::io::Cursor;
 /// Responses from the server must be validated before they update that state.
 ///
 /// `T` is the kind of setup: a new session, or a binding. `A` authenticates the user.
-pub(crate) struct SessionSetup<T, A = SspiAuthenticator>
+pub(crate) struct SessionSetup<T, A = AnyAuthenticator>
 where
     T: SessionSetupProperties,
     A: Authenticator,
@@ -39,19 +39,19 @@ where
 }
 
 #[maybe_async]
-impl<T> SessionSetup<T, SspiAuthenticator>
+impl<T> SessionSetup<T, AnyAuthenticator>
 where
     T: SessionSetupProperties,
 {
     pub async fn new(
-        identity: sspi::AuthIdentity,
+        credentials: Credentials,
         upstream: &ChannelUpstream,
         conn_info: &Arc<ConnectionInfo>,
         new_channel_id: u32,
         primary_session: Option<&Arc<RwLock<SessionAndChannel>>>,
     ) -> crate::Result<Self> {
         Self::_check_signing(conn_info)?;
-        let authenticator = SspiAuthenticator::build(identity, conn_info)?;
+        let authenticator = AnyAuthenticator::build(credentials, conn_info)?;
         Self::with_authenticator(
             authenticator,
             upstream,

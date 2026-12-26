@@ -174,12 +174,26 @@ fn connection_config_deprecated_names() {
 fn auth_methods_config_api() {
     let mut a = AuthMethodsConfig::default();
     assert!(a.ntlm());
-    assert_eq!(a.kerberos(), cfg!(feature = "kerberos"));
+    assert_eq!(
+        a.kerberos(),
+        cfg!(any(
+            feature = "kerberos",
+            all(windows, feature = "native-auth")
+        ))
+    );
 
     let _: bool = a.ntlm();
     let _: &mut AuthMethodsConfig = a.set_ntlm(false);
     let _: bool = a.kerberos();
     let _: &mut AuthMethodsConfig = a.set_kerberos(false);
+
+    #[cfg(feature = "native-auth")]
+    {
+        assert!(a.native_sspi());
+        let _: bool = a.native_sspi();
+        let _: &mut AuthMethodsConfig = a.set_native_sspi(false);
+        a = a.with_native_sspi(true);
+    }
 
     let a = a.with_ntlm(true).with_kerberos(true);
     assert!(a.ntlm() && a.kerberos());

@@ -247,6 +247,11 @@ pub enum Error {
     #[error("Sspi error: {0}")]
     SspiError(#[from] sspi::Error),
 
+    /// Windows' own SSPI failed to authenticate, or its result was refused.
+    #[cfg(all(windows, feature = "native-auth"))]
+    #[error("Windows authentication error: {0}")]
+    NativeSspiError(#[from] smb_sspi_native::Error),
+
     #[error("Provided buffer size too small to contain {data_type}")]
     BufferTooSmall {
         data_type: &'static str,

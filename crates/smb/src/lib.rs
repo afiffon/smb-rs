@@ -37,7 +37,9 @@ pub use resource::{
     Directory, File, FileCreateArgs, GetLen, Pipe, PipeRpcConnection, ReadAt, ReadAtChannel,
     Resource, ResourceHandle, WriteAt, WriteAtChannel,
 };
-pub use session::Session;
+#[cfg(all(windows, feature = "native-auth"))]
+pub use session::WindowsCredentials;
+pub use session::{Credentials, Session};
 pub use tree::{DfsRootTreeRef, Tree};
 
 pub use smb_dtyp::*;

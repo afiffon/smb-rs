@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use super::Credentials;
 use crate::Error;
 use crate::connection::AuthMethodsConfig;
 use crate::connection::connection_info::ConnectionInfo;
@@ -12,6 +13,11 @@ use sspi::{
     ntlm::NtlmConfig,
 };
 use sspi::{CredentialsBuffers, NegotiateConfig, SspiImpl};
+
+#[cfg(all(windows, feature = "native-auth"))]
+mod native;
+#[cfg(all(windows, feature = "native-auth"))]
+use native::NativeAuthenticator;
 
 /// The client side of an authentication exchange, as the session setup uses it: a security
 /// context that turns the server's tokens into the client's, and ends with a session key.
@@ -32,6 +38,72 @@ pub(crate) trait Authenticator {
     fn session_key(&self) -> crate::Result<KeyToDerive>;
 }
 
+/// The [`Authenticator`] that suits the credentials, the configuration and the system.
+#[derive(Debug)]
+pub(crate) enum AnyAuthenticator {
+    Sspi(Box<SspiAuthenticator>),
+    #[cfg(all(windows, feature = "native-auth"))]
+    Native(NativeAuthenticator),
+}
+
+impl AnyAuthenticator {
+    pub fn build(credentials: Credentials, conn_info: &Arc<ConnectionInfo>) -> crate::Result<Self> {
+        log::debug!("Authenticating user {credentials}.");
+        match credentials {
+            #[cfg(all(windows, feature = "native-auth"))]
+            Credentials::Windows(credentials) => {
+                NativeAuthenticator::build(&credentials, conn_info).map(Self::Native)
+            }
+            #[cfg(all(windows, feature = "native-auth"))]
+            Credentials::Password(identity)
+                if conn_info.config.auth_methods.native_sspi
+                    && !SspiAuthenticator::is_required_for(&identity) =>
+            {
+                let credentials = NativeAuthenticator::password_credentials(&identity)?;
+                NativeAuthenticator::build(&credentials, conn_info).map(Self::Native)
+            }
+            Credentials::Password(identity) => Ok(Self::Sspi(Box::new(SspiAuthenticator::build(
+                identity, conn_info,
+            )?))),
+        }
+    }
+}
+
+#[maybe_async(AFIT)]
+impl Authenticator for AnyAuthenticator {
+    async fn next(&mut self, gss_token: &[u8]) -> crate::Result<Vec<u8>> {
+        match self {
+            Self::Sspi(authenticator) => authenticator.next(gss_token).await,
+            #[cfg(all(windows, feature = "native-auth"))]
+            Self::Native(authenticator) => authenticator.next(gss_token).await,
+        }
+    }
+
+    fn authentication_completed(&self) -> crate::Result<bool> {
+        match self {
+            Self::Sspi(authenticator) => authenticator.authentication_completed(),
+            #[cfg(all(windows, feature = "native-auth"))]
+            Self::Native(authenticator) => authenticator.authentication_completed(),
+        }
+    }
+
+    fn has_session_key(&self) -> crate::Result<bool> {
+        match self {
+            Self::Sspi(authenticator) => authenticator.has_session_key(),
+            #[cfg(all(windows, feature = "native-auth"))]
+            Self::Native(authenticator) => authenticator.has_session_key(),
+        }
+    }
+
+    fn session_key(&self) -> crate::Result<KeyToDerive> {
+        match self {
+            Self::Sspi(authenticator) => authenticator.session_key(),
+            #[cfg(all(windows, feature = "native-auth"))]
+            Self::Native(authenticator) => authenticator.session_key(),
+        }
+    }
+}
+
 /// Authenticates with NTLM or Kerberos, negotiated through SPNEGO, using [`sspi`].
 #[derive(Debug)]
 pub(crate) struct SspiAuthenticator {
@@ -50,7 +122,6 @@ impl SspiAuthenticator {
     const GUEST_USER: &str = "/GUEST";
 
     pub fn build(identity: AuthIdentity, conn_info: &Arc<ConnectionInfo>) -> crate::Result<Self> {
-        log::debug!("Authenticating user {}.", identity.username.inner());
         let client_computer_name = conn_info
             .config
             .client_name
@@ -71,14 +142,29 @@ impl SspiAuthenticator {
 
         Ok(Self {
             server_hostname: conn_info.server_name.clone(),
-            guest_user: identity
-                .username
-                .inner()
-                .eq_ignore_ascii_case(Self::GUEST_USER),
+            guest_user: Self::is_guest(&identity),
             ssp: negotiate_ssp,
             cred_handle,
             current_state: None,
         })
+    }
+
+    fn is_guest(identity: &AuthIdentity) -> bool {
+        identity
+            .username
+            .inner()
+            .eq_ignore_ascii_case(Self::GUEST_USER)
+    }
+
+    /// Whether only this authenticator can log on with `identity`, and not Windows' SSPI: a
+    /// guest, or an NT hash instead of a password.
+    #[cfg(all(windows, feature = "native-auth"))]
+    fn is_required_for(identity: &AuthIdentity) -> bool {
+        Self::is_guest(identity)
+            || identity
+                .password
+                .expose_secret()
+                .starts_with(sspi::NTLM_HASH_PREFIX)
     }
 
     fn make_sspi_target_name(server_fqdn: &str) -> String {

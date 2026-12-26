@@ -2710,6 +2710,7 @@ dependencies = [
  "smb-fscc",
  "smb-msg",
  "smb-rpc",
+ "smb-sspi-native",
  "smb-transport",
  "sspi",
  "temp-env",

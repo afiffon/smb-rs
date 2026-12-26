@@ -61,6 +61,10 @@ aead = { workspace = true, optional = true }
 # Compression
 lz4_flex = { workspace = true, features = ["std"], optional = true }
 
+# Windows' own SSPI
+[target.'cfg(windows)'.dependencies]
+smb-sspi-native = { workspace = true, optional = true }
+
 # Dev - Tests
 [dev-dependencies]
 # `server`: tests build server responses with smb-msg's types.
@@ -72,7 +76,15 @@ temp-env = { workspace = true, features = ["async_closure"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [features]
-default = ["sign", "encrypt", "compress", "async", "std-fs-impls", "netbios-transport"]
+default = [
+    "sign",
+    "encrypt",
+    "compress",
+    "async",
+    "std-fs-impls",
+    "netbios-transport",
+    "native-auth",
+]
 
 # Threading models
 async = [
@@ -122,6 +134,9 @@ netbios-transport = ["smb-transport/netbios-transport"]
 # Kerberos requires reqwest for HTTP transport, for kerberos
 kerberos = ["reqwest", "dep:byteorder"]
 
+# On Windows, authenticate with its own SSPI rather than sspi-rs. Does nothing elsewhere.
+native-auth = ["dep:smb-sspi-native"]
+
 # Implement traits for std::fs::File/tokio::fs::File
 std-fs-impls = ["tokio?/fs"]
 
@@ -143,5 +158,14 @@ test-quic = []
 test-rdma = []
 
 [package.metadata.docs.rs]
-features = ["async", "sign", "encrypt", "compress", "kerberos", "quic", "posix"]
+features = [
+    "async",
+    "sign",
+    "encrypt",
+    "compress",
+    "kerberos",
+    "native-auth",
+    "quic",
+    "posix",
+]
 no-default-features = true

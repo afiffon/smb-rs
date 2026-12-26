@@ -1,11 +1,12 @@
 use crate::ConnectionConfig;
-use crate::{Connection, Error, FileCreateArgs, Pipe, Resource, Session, Tree, sync_helpers::*};
+use crate::{
+    Connection, Credentials, Error, FileCreateArgs, Pipe, Resource, Session, Tree, sync_helpers::*,
+};
 use maybe_async::maybe_async;
 use smb_msg::{NetworkInterfaceInfo, ReferralEntry, ReferralEntryValue, Status};
 use smb_rpc::interface::{ShareInfo1, SrvSvc};
 use smb_transport::TransportConfig;
 use smb_transport::utils::TransportUtils;
-use sspi::AuthIdentity;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::{collections::HashMap, str::FromStr};
@@ -88,7 +89,7 @@ struct ClientSessionInfo {
 struct ClientConectedTree {
     session: Arc<Session>,
     tree: Arc<Tree>,
-    credentials: Option<AuthIdentity>,
+    credentials: Option<Credentials>,
 }
 
 #[derive(Clone)]
@@ -204,15 +205,25 @@ impl Client {
         user_name: &str,
         password: String,
     ) -> crate::Result<()> {
-        let identity = AuthIdentity {
-            username: sspi::Username::parse(user_name).map_err(|e| Error::SspiError(e.into()))?,
-            password: password.into(),
-        };
+        self.share_connect_with(target, Credentials::password(user_name, password)?)
+            .await
+    }
 
-        self._share_connect(target, &identity).await?;
+    /// Like [`Client::share_connect`], but logs on with any [`Credentials`], such as the current
+    /// Windows user's.
+    ///
+    /// If the share is already connected, this method does nothing, even if it was connected with
+    /// other credentials. Use one client per identity.
+    pub async fn share_connect_with(
+        &self,
+        target: &UncPath,
+        credentials: impl Into<Credentials>,
+    ) -> crate::Result<()> {
+        let credentials = credentials.into();
+        self._share_connect(target, &credentials).await?;
 
         // Establish an additional channel if multi-channel is enabled.
-        let mchannel_map = match self._setup_multi_channel(target, &identity).await {
+        let mchannel_map = match self._setup_multi_channel(target, &credentials).await {
             Ok(mchannel_map) => mchannel_map,
             Err(e) => {
                 log::warn!("Failed to establish multi-channel connections: {e}");
@@ -252,7 +263,11 @@ impl Client {
     ///
     /// Performs the actual share connection logic,
     /// without setting up multi-channel.
-    async fn _share_connect(&self, target: &UncPath, identity: &AuthIdentity) -> crate::Result<()> {
+    async fn _share_connect(
+        &self,
+        target: &UncPath,
+        credentials: &Credentials,
+    ) -> crate::Result<()> {
         if target.share().is_none() {
             return Err(crate::Error::InvalidArgument(
                 "UNC path does not contain a share name.".to_string(),
@@ -273,11 +288,10 @@ impl Client {
         let connection = self.connect(target.server()).await?;
 
         let session = {
-            let session = connection.authenticate(identity.clone()).await?;
+            let session = connection.authenticate(credentials.clone()).await?;
             log::debug!(
-                "Successfully authenticated to {} as {}",
+                "Successfully authenticated to {} as {credentials}",
                 target.server(),
-                identity.username.account_name()
             );
             let session = Arc::new(session);
 
@@ -300,7 +314,7 @@ impl Client {
         let tree = session.tree_connect(&target).await?;
 
         let credentials = if tree.is_dfs_root()? {
-            Some(identity.to_owned())
+            Some(credentials.clone())
         } else {
             None
         };
@@ -321,7 +335,7 @@ impl Client {
         Ok(())
     }
 
-    async fn _get_credentials(&self, target: &UncPath) -> crate::Result<AuthIdentity> {
+    async fn _get_credentials(&self, target: &UncPath) -> crate::Result<Credentials> {
         self._with_tree(target, |tree| {
             tree.credentials.as_ref().cloned().ok_or_else(|| {
                 Error::InvalidArgument(format!(
@@ -593,17 +607,23 @@ impl Client {
         username: &str,
         password: String,
     ) -> crate::Result<()> {
-        let ipc_share = UncPath::ipc_share(server)?;
-        let identity = AuthIdentity {
-            username: sspi::Username::parse(username).map_err(|e| Error::SspiError(e.into()))?,
-            password: password.into(),
-        };
-        self._share_connect(&ipc_share, &identity).await
+        self.ipc_connect_with(server, Credentials::password(username, password)?)
+            .await
     }
 
-    pub async fn _ipc_connect(&self, server: &str, identity: &AuthIdentity) -> crate::Result<()> {
+    /// Like [`Client::ipc_connect`], but logs on with any [`Credentials`]. See
+    /// [`Client::share_connect_with`].
+    pub async fn ipc_connect_with(
+        &self,
+        server: &str,
+        credentials: impl Into<Credentials>,
+    ) -> crate::Result<()> {
+        self._ipc_connect(server, &credentials.into()).await
+    }
+
+    pub async fn _ipc_connect(&self, server: &str, credentials: &Credentials) -> crate::Result<()> {
         let ipc_share = UncPath::ipc_share(server)?;
-        self._share_connect(&ipc_share, identity).await
+        self._share_connect(&ipc_share, credentials).await
     }
 
     /// Opens a named pipe on the specified server.
@@ -644,7 +664,7 @@ impl Client {
     async fn _setup_multi_channel(
         &self,
         unc: &UncPath,
-        identity: &AuthIdentity,
+        credentials: &Credentials,
     ) -> crate::Result<Option<HashMap<u32, AltChannelInfo>>> {
         if unc.is_ipc_share() {
             return Err(Error::InvalidArgument(
@@ -678,7 +698,7 @@ impl Client {
 
         // Connect IPC and query network interfaces.
         let ipc_share = UncPath::ipc_share(unc.server())?;
-        self._ipc_connect(ipc_share.server(), identity).await?;
+        self._ipc_connect(ipc_share.server(), credentials).await?;
         let ipc_tree = self.get_tree(&ipc_share).await?;
         // The server picks the share type of IPC$ (MS-SMB2 2.2.10), so it may
         // not be a pipe share; `as_ipc_tree` returns an error in that case.
@@ -729,7 +749,9 @@ impl Client {
                     self.connect_to_address(unc.server(), address).await?
                 };
 
-                let channel = connection.bind_session(&session, identity.clone()).await?;
+                let channel = connection
+                    .bind_session(&session, credentials.clone())
+                    .await?;
 
                 (connection, channel)
             };
