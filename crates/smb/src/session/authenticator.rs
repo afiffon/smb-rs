@@ -12,7 +12,6 @@ use sspi::{
 };
 use sspi::{CredentialsBuffers, NegotiateConfig, SspiImpl, Username};
 
-#[derive(Debug)]
 pub struct Authenticator {
     server_hostname: String,
     user_name: Username,
@@ -20,10 +19,36 @@ pub struct Authenticator {
     ssp: Negotiate,
     cred_handle: AcquireCredentialsHandleResult<Option<CredentialsBuffers>>,
     current_state: Option<InitializeSecurityContextResult>,
+    /// Security context of an external provider (system GSS-API / SSPI), replacing `ssp`.
+    external: Option<Box<dyn crate::connection::ExternalAuth>>,
+}
+
+impl std::fmt::Debug for Authenticator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Authenticator")
+            .field("server_hostname", &self.server_hostname)
+            .field("external", &self.external.is_some())
+            .finish()
+    }
 }
 
 impl Authenticator {
     pub fn build(
+        identity: AuthIdentity,
+        conn_info: &Arc<ConnectionInfo>,
+    ) -> crate::Result<Authenticator> {
+        let mut auth = Self::build_sspi(identity, conn_info)?;
+        if let Some(provider) = conn_info.config.auth_methods.external() {
+            auth.external = Some(
+                provider
+                    .create(&conn_info.server_name)
+                    .map_err(Error::ExternalAuth)?,
+            );
+        }
+        Ok(auth)
+    }
+
+    fn build_sspi(
         identity: AuthIdentity,
         conn_info: &Arc<ConnectionInfo>,
     ) -> crate::Result<Authenticator> {
@@ -52,7 +77,13 @@ impl Authenticator {
             cred_handle,
             current_state: None,
             user_name,
+            external: None,
         })
+    }
+
+    /// Whether an external security context (system GSS-API / SSPI) drives the exchange.
+    pub fn is_external(&self) -> bool {
+        self.external.is_some()
     }
 
     pub fn user_name(&self) -> &Username {
@@ -60,6 +91,9 @@ impl Authenticator {
     }
 
     pub fn authentication_completed(&self) -> crate::Result<bool> {
+        if let Some(ext) = &self.external {
+            return Ok(ext.is_complete());
+        }
         match self.current_state.as_ref().map(|state| state.status) {
             None | Some(sspi::SecurityStatus::ContinueNeeded) => Ok(false),
             Some(sspi::SecurityStatus::Ok) => Ok(true),
@@ -70,6 +104,9 @@ impl Authenticator {
     }
 
     pub fn has_session_key(&self) -> crate::Result<bool> {
+        if let Some(ext) = &self.external {
+            return Ok(ext.is_complete() && ext.session_key().is_ok());
+        }
         match self.ssp.query_context_session_key() {
             Ok(_) => Ok(true),
             Err(error) if error.error_type == sspi::ErrorKind::OutOfSequence => Ok(false),
@@ -77,8 +114,24 @@ impl Authenticator {
         }
     }
 
+    /// Returns the whole session key from the security package
+    /// (`Session.FullSessionKey` in [MS-SMB2] 3.2.5.3.1).
+    pub fn full_session_key(&self) -> crate::Result<Vec<u8>> {
+        if let Some(ext) = &self.external {
+            return ext.session_key().map_err(Error::ExternalAuth);
+        }
+        let key_info = self.ssp.query_context_session_key()?;
+        Ok(key_info.session_key.as_ref().to_vec())
+    }
+
     pub fn session_key(&self) -> crate::Result<[u8; 16]> {
         // Use the first 16 bytes of the session key.
+        if let Some(ext) = &self.external {
+            let key = ext.session_key().map_err(Error::ExternalAuth)?;
+            return key.first_chunk::<16>().copied().ok_or_else(|| {
+                Error::InvalidState("External session key is shorter than 16 bytes.".into())
+            });
+        }
         let key_info = self.ssp.query_context_session_key()?;
         key_info
             .session_key
@@ -106,6 +159,15 @@ impl Authenticator {
     pub async fn next(&mut self, gss_token: &[u8]) -> crate::Result<Vec<u8>> {
         if self.authentication_completed()? {
             return Err(Error::InvalidState("Authentication already done.".into()));
+        }
+
+        if let Some(ext) = self.external.as_mut() {
+            let out = ext.step(gss_token).map_err(Error::ExternalAuth)?;
+            log::debug!(
+                "External authentication step: complete={}",
+                ext.is_complete()
+            );
+            return Ok(out);
         }
 
         let mut output_buffer = vec![SecurityBuffer::new(Vec::new(), BufferType::Token)];
@@ -237,6 +299,7 @@ mod tests {
             ssp,
             cred_handle,
             current_state: None,
+            external: None,
         };
         let mut server = Negotiate::new_server(config(), vec![identity]).unwrap();
         let mut server_credentials = server

@@ -13,7 +13,9 @@ use crate::crypto::CryptoError;
 
 use super::*;
 
+#[cfg(feature = "encrypt_aes128ccm")]
 pub type Aes128CcmEncryptor = CcmEncryptor<Aes128>;
+#[cfg(feature = "encrypt_aes256ccm")]
 pub type Aes256CcmEncryptor = CcmEncryptor<Aes256>;
 
 #[derive(Clone)]
@@ -102,6 +104,6 @@ where
     C: BlockCipherEncrypt + BlockSizeUser<BlockSize = U16> + BlockCipherDecrypt,
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Ccm128Encrypter")
+        write!(f, "CcmEncrypter")
     }
 }

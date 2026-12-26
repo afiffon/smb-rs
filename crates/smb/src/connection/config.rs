@@ -96,13 +96,91 @@ pub struct AuthMethodsConfig {
     /// This is supported only if the `kerberos` feature is enabled,
     /// and if so, enabled by default.
     pub(crate) kerberos: bool,
+
+    /// External security context provider (e.g. the system GSS-API or Windows SSPI with
+    /// Kerberos). When set, it replaces the built-in `sspi` Negotiate package for session
+    /// setup: the provider produces the GSS tokens and the session key.
+    #[getset(skip)]
+    pub(crate) external: Option<ExternalAuthProvider>,
 }
+
+impl AuthMethodsConfig {
+    /// The external security context provider, if any.
+    pub fn external(&self) -> Option<&ExternalAuthProvider> {
+        self.external.as_ref()
+    }
+
+    /// Sets (or clears) the external security context provider.
+    pub fn set_external(&mut self, external: Option<ExternalAuthProvider>) -> &mut Self {
+        self.external = external;
+        self
+    }
+
+    /// Builder form of [`Self::set_external`].
+    pub fn with_external(mut self, external: Option<ExternalAuthProvider>) -> Self {
+        self.external = external;
+        self
+    }
+}
+
+/// One security context driven by an external GSS-API / SSPI implementation.
+///
+/// `step` receives the server's security blob (empty on the first call) and returns the
+/// client's next blob (possibly empty). Once `is_complete` is true, `session_key` returns the
+/// full session key of the security context (`Session.FullSessionKey`, [MS-SMB2] 3.2.5.3.1).
+pub trait ExternalAuth: Send + Sync {
+    /// Advances the security context.
+    fn step(&mut self, server_token: &[u8]) -> Result<Vec<u8>, String>;
+    /// Whether the security context is established.
+    fn is_complete(&self) -> bool;
+    /// The full session key, available once the context is established.
+    fn session_key(&self) -> Result<Vec<u8>, String>;
+    /// The user name shown in logs.
+    fn user_name(&self) -> String {
+        String::new()
+    }
+}
+
+type ExternalAuthFactory = dyn Fn(&str) -> Result<Box<dyn ExternalAuth>, String> + Send + Sync;
+
+/// Factory of [`ExternalAuth`] contexts, called with the server name for each session setup.
+#[derive(Clone)]
+pub struct ExternalAuthProvider(std::sync::Arc<ExternalAuthFactory>);
+
+impl ExternalAuthProvider {
+    /// Wraps a factory function.
+    pub fn new(
+        f: impl Fn(&str) -> Result<Box<dyn ExternalAuth>, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+
+    /// Creates the security context for `server`.
+    pub fn create(&self, server: &str) -> Result<Box<dyn ExternalAuth>, String> {
+        (self.0)(server)
+    }
+}
+
+impl std::fmt::Debug for ExternalAuthProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExternalAuthProvider")
+    }
+}
+
+impl PartialEq for ExternalAuthProvider {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ExternalAuthProvider {}
 
 impl Default for AuthMethodsConfig {
     fn default() -> Self {
         Self {
             ntlm: true,
             kerberos: cfg!(feature = "kerberos"),
+            external: None,
         }
     }
 }
