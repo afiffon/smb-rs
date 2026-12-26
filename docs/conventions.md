@@ -335,8 +335,8 @@ The `smb` crate builds in exactly one of three modes: `async`,
   configurations or both POSIX and non-POSIX opens (#197, #205, #206).
 - **Prefer a real loopback socket to a mock.** Bind a
   `std::net::TcpListener` on `127.0.0.1:0`, connect a `TcpTransport`, and
-  start the real worker. `crates/smb/src/connection/worker.rs` has helpers
-  that serve a script of writes and pauses and build a plain SMB2 ECHO
+  start the real worker. `crates/smb/src/connection/worker/tests.rs` has
+  helpers that serve a script of writes and pauses and build a plain SMB2 ECHO
   response. Stop and close cases for the parallel workers go in the table in
   `parallel/tests.rs`, which runs against both backends.
 - **Prove the regression test.** Check that a bug-fix test fails without the
