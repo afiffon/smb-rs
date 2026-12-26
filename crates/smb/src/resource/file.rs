@@ -241,7 +241,7 @@ impl File {
             .handle
             .sendo_recvo(outgoing, ReceiveOptions::default().with_allow_async(true))
             .await
-            .map_err(std::io::Error::from)?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
 
         let content = response
             .message
@@ -282,7 +282,7 @@ impl File {
                 ReceiveOptions::default().with_allow_async(true),
             )
             .await
-            .map_err(std::io::Error::from)?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
 
         log::debug!("Flushed {}.", self.handle.name());
         Ok(())
