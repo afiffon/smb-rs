@@ -10,15 +10,19 @@
 use super::{Backend, ParallelWorker, backend_trait::MultiWorkerBackend, base};
 use crate::{
     Error, SecurityViolation,
-    connection::worker::{
-        Worker,
-        tests::{
-            LIMIT, Step, echo_response, finish, is_violation, receive_options, serve, spawn,
-            start_worker, transform_message,
+    connection::{
+        tests::handler_for_test,
+        worker::{
+            Worker,
+            tests::{
+                LIMIT, Step, echo_response, finish, frame, is_violation, message, receive_options,
+                response, serve, spawn, start_worker, transform_message,
+            },
         },
     },
-    msg_handler::OutgoingMessage,
+    msg_handler::{MessageHandler, OutgoingMessage, ReceiveOptions},
 };
+use smb_msg::{Command, EchoResponse, Status};
 use smb_transport::IoVec;
 use std::{
     sync::Arc,
@@ -313,4 +317,105 @@ async fn response_timeout_is_distinct_from_disconnect() {
     let (_tx, rx) = Backend::make_notifier_awaiter_pair();
     let result = Backend::wait_on_waiter(rx, Duration::from_millis(1)).await;
     assert!(matches!(result, Err(Error::OperationTimeout(..))));
+}
+
+/// A request that is given up before its response arrives (here: it times out) still gets its
+/// credit back when the response does arrive, and the worker keeps nothing of it.
+#[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+async fn late_response_returns_its_credit() {
+    let addr = serve(vec![
+        Step::Pause(Duration::from_millis(300)),
+        Step::Write(echo_response(0)),
+        Step::Pause(HOLD),
+    ]);
+    let handler = handler_for_test(start_worker(addr).await);
+    let worker = handler.worker().unwrap();
+
+    let options = ReceiveOptions::default().with_timeout(Some(Duration::from_millis(50)));
+    let result = handler
+        .send_recvo(smb_msg::EchoRequest::default().into(), options)
+        .await;
+    assert!(
+        matches!(result, Err(Error::OperationTimeout(..))),
+        "{result:?}"
+    );
+    assert_eq!(worker.credits().available(), 0);
+
+    let start = Instant::now();
+    while worker.credits().available() == 0 {
+        assert!(start.elapsed() < LIMIT, "the credit never came back");
+        sleep(Duration::from_millis(10)).await;
+    }
+    // The response is routed right after its credits are added.
+    sleep(Duration::from_millis(50)).await;
+    let state = worker.state.lock().unwrap();
+    assert!(state.in_flight.is_empty(), "{state:?}");
+    assert!(state.awaiting.is_empty(), "{state:?}");
+    assert!(state.pending.is_empty(), "{state:?}");
+}
+
+/// The credits of an interim response can be used at once: a request that waits for them is
+/// sent while the first one is still pending (#198).
+#[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+async fn interim_response_lets_a_waiting_request_through() {
+    let mut interim = response(Command::Echo, 0, 0, EchoResponse::default());
+    interim.header.to_async(8);
+    interim.header.status = Status::Pending as u32;
+    let addr = serve(vec![
+        Step::Pause(Duration::from_millis(200)),
+        Step::Write(frame(message(&interim))),
+        Step::Pause(HOLD),
+    ]);
+    let handler = Arc::new(handler_for_test(start_worker(addr).await));
+
+    let pending = spawn!(handler => handler.send_recvo(
+        smb_msg::EchoRequest::default().into(),
+        ReceiveOptions::default().with_allow_async(true),
+    ));
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(handler.worker().unwrap().credits().available(), 0);
+
+    let next = spawn!(handler => handler.send(smb_msg::EchoRequest::default().into()));
+    let next = finish(next, "the request that waits for a credit").await;
+    assert_eq!(next.unwrap().msg_id, 1);
+
+    // The first request is still pending until the connection stops.
+    handler.worker().unwrap().stop().await.unwrap();
+    let pending = finish(pending, "the pending request").await;
+    assert!(
+        matches!(pending, Err(Error::ConnectionStopped)),
+        "{pending:?}"
+    );
+}
+
+/// A request dropped after it got its message ID, but before it was queued, is still sent:
+/// the server closes the connection over a missing ID.
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn dropped_send_does_not_skip_a_message_id() {
+    let (sender, mut queue) = Backend::make_send_channel_pair();
+    let worker = base::tests::worker_for_test::<Backend>(sender.clone());
+    let handler = handler_for_test(Arc::new(worker));
+
+    // Fill the queue, so the request waits for room after it got its ID.
+    let mut queued = 0;
+    while sender.try_send(IoVec::from(Vec::<u8>::new())).is_ok() {
+        queued += 1;
+    }
+    let request = handler.send(smb_msg::EchoRequest::default().into());
+    let result = tokio::time::timeout(Duration::from_millis(50), request).await;
+    assert!(result.is_err(), "the queue should be full");
+    assert_eq!(
+        handler
+            .curr_msg_id
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    for _ in 0..queued {
+        queue.recv().await.unwrap();
+    }
+    let sent = tokio::time::timeout(LIMIT, queue.recv()).await;
+    let sent = sent.expect("the dropped request was not sent").unwrap();
+    assert!(sent.total_size() > 0);
 }

@@ -9,9 +9,9 @@ use super::base::ParallelWorker;
 
 #[maybe_async(AFIT)]
 #[allow(async_fn_in_trait)] // for maybe_async.
-pub trait MultiWorkerBackend {
+pub trait MultiWorkerBackend: 'static {
     type SendMessage;
-    type AwaitingNotifier;
+    type AwaitingNotifier: Send;
     type AwaitingWaiter;
 
     async fn start(

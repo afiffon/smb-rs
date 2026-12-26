@@ -1,4 +1,5 @@
 use crate::SecurityViolation;
+use crate::connection::credits::Credits;
 use crate::connection::transformer::Transformer;
 use crate::connection::worker::{StopReason, StopState, Worker};
 use crate::msg_handler::{ReceiveOptions, UNSOLICITED_MESSAGE_ID};
@@ -6,10 +7,12 @@ use crate::sync_helpers::*;
 use maybe_async::*;
 use smb_msg::ResponseContent;
 use smb_transport::{IoVec, SmbTransport, SmbTransportWrite, TransportError};
-use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, PoisonError},
+};
 
 use crate::{
     Error,
@@ -31,13 +34,18 @@ where
 {
     /// The state of the worker, regarding messages to be received.
     /// See [`WorkerAwaitState`] for more details.
-    pub(crate) state: Mutex<WorkerAwaitState<BackendImplT>>,
+    ///
+    /// A `std` mutex in every mode, never held across an `await`, so that
+    /// [`InFlightRequest`]'s drop can lock it.
+    pub(crate) state: Arc<std::sync::Mutex<WorkerAwaitState<BackendImplT>>>,
 
     /// The backend implementation of the worker -
     /// multi-threaded or async, depending on the crate configuration.
     pub(super) backend_impl: Mutex<Option<Arc<BackendImplT>>>,
 
     transformer: Transformer,
+
+    credits: Credits,
 
     /// The notification job's channel, for messages that the server sends with no associated
     /// message ID (message id -1: oplock break, server to client notification). Dropped when
@@ -57,6 +65,7 @@ where
 }
 
 /// Holds state for the worker, regarding messages to be received:
+/// - in_flight: requests whose caller may still want the response.
 /// - awaiting: tasks that are waiting for a specific message ID.
 /// - pending: messages that are waiting to be receive()-d.
 #[derive(Debug)]
@@ -65,6 +74,9 @@ where
     T: MultiWorkerBackend,
     T::AwaitingNotifier: std::fmt::Debug,
 {
+    /// The message IDs of requests whose caller hasn't finished or given up. A response to
+    /// any other ID is dropped when it arrives.
+    pub in_flight: HashSet<u64>,
     /// Stores the awaiting tasks that are waiting for a specific message ID.
     pub awaiting: HashMap<u64, T::AwaitingNotifier>,
     /// Stores the pending messages, waiting to be receive()-d.
@@ -78,9 +90,49 @@ where
 {
     fn new() -> Self {
         Self {
+            in_flight: HashSet::new(),
             awaiting: HashMap::new(),
             pending: HashMap::new(),
         }
+    }
+}
+
+/// Keeps a request in [`WorkerAwaitState::in_flight`]. Dropping it, when the caller got its
+/// final response, failed or was itself dropped, forgets the request, so nothing is kept for
+/// a response that nobody will ask for.
+struct InFlightRequest<T>
+where
+    T: MultiWorkerBackend,
+    T::AwaitingNotifier: std::fmt::Debug,
+{
+    state: Arc<std::sync::Mutex<WorkerAwaitState<T>>>,
+    msg_id: u64,
+}
+
+impl<T> InFlightRequest<T>
+where
+    T: MultiWorkerBackend,
+    T::AwaitingNotifier: std::fmt::Debug,
+{
+    fn new(state: &Arc<std::sync::Mutex<WorkerAwaitState<T>>>, msg_id: u64) -> crate::Result<Self> {
+        state.lock()?.in_flight.insert(msg_id);
+        Ok(Self {
+            state: Arc::clone(state),
+            msg_id,
+        })
+    }
+}
+
+impl<T> Drop for InFlightRequest<T>
+where
+    T: MultiWorkerBackend,
+    T::AwaitingNotifier: std::fmt::Debug,
+{
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.in_flight.remove(&self.msg_id);
+        state.awaiting.remove(&self.msg_id);
+        state.pending.remove(&self.msg_id);
     }
 }
 
@@ -174,13 +226,20 @@ where
             return Ok(());
         }
 
-        // Update the state: If awaited, wake up the task. Else, store it.
-        let mut state = self.state.lock().await?;
+        if let Ok(msg) = &msg {
+            self.credits.response_received(&msg.message.header);
+        }
+
+        // Update the state: If awaited, wake up the task. Else, store it if it may still be.
+        let mut state = self.state.lock()?;
         let message_waiter = state.awaiting.remove(&msg_id);
         match message_waiter {
             Some(tx) => {
                 log::trace!("Waking up awaiting task for key {msg_id}.");
                 T::send_notify(tx, msg)?;
+            }
+            None if !state.in_flight.contains(&msg_id) => {
+                log::debug!("Dropping a response nobody waits for: {msg_id}.");
             }
             None => {
                 log::trace!("Storing message until awaited: {msg_id}.",);
@@ -202,7 +261,7 @@ where
     /// [`receive_next`][Worker::receive_next] call either sees the worker stopped or is woken
     /// here, and never waits for its full timeout on a dead connection.
     pub(crate) async fn stop_and_fail_waiters(&self, reason: StopReason) {
-        match self.state.lock().await {
+        match self.state.lock() {
             Ok(mut state) => {
                 self.stop_state.stop(reason);
                 for (msg_id, tx) in state.awaiting.drain() {
@@ -272,13 +331,15 @@ where
     ) -> crate::Result<Arc<Self>> {
         // Build the worker
         let (tx, rx) = T::make_send_channel_pair();
+        let credits = Credits::default();
         let worker = Arc::new(ParallelWorker::<T> {
-            state: Mutex::new(WorkerAwaitState::new()),
+            state: Arc::new(std::sync::Mutex::new(WorkerAwaitState::new())),
             backend_impl: Default::default(),
             transformer: Transformer::default(),
+            stop_state: StopState::new(&credits),
+            credits,
             notify_messages_channel: Default::default(),
             sender: tx,
-            stop_state: StopState::default(),
             timeout: AtomicU64::new(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
         });
 
@@ -328,6 +389,11 @@ where
         let return_raw_data = msg.return_raw_data;
 
         let id = msg.message.header.message_id;
+        // A CANCEL carries the ID of the request it cancels, and gets no response of its own.
+        let in_flight = match msg.message.content.as_cancel() {
+            Ok(_) => None,
+            Err(_) => Some(InFlightRequest::new(&self.state, id)?),
+        };
         let message = { self.transformer.transform_outgoing(msg).await? };
 
         log::trace!("Message with ID {id} is passed to the worker for sending",);
@@ -345,7 +411,11 @@ where
             .await
             .map_err(|_| self.stop_state.error())?;
 
-        Ok(SendMessageResult::new(id, raw_message_copy))
+        let result = SendMessageResult::new(id, raw_message_copy);
+        Ok(match in_flight {
+            Some(in_flight) => result.with_in_flight(Box::new(in_flight)),
+            None => result,
+        })
     }
 
     async fn receive_next<'a>(
@@ -353,7 +423,7 @@ where
         options: &'a ReceiveOptions<'a>,
     ) -> crate::Result<IncomingMessage> {
         let wait_for_receive = {
-            let mut state = self.state.lock().await?;
+            let mut state = self.state.lock()?;
             // A response that arrived before the connection stopped is still returned.
             if let Some(data) = state.pending.remove(&options.msg_id) {
                 log::trace!(
@@ -396,6 +466,10 @@ where
     fn transformer(&self) -> &Transformer {
         &self.transformer
     }
+
+    fn credits(&self) -> &Credits {
+        &self.credits
+    }
 }
 
 impl<T> std::fmt::Debug for ParallelWorker<T>
@@ -423,9 +497,13 @@ pub(crate) mod tests {
     use super::{ParallelWorker, WorkerAwaitState};
     use crate::{
         Error,
-        connection::{transformer::Transformer, worker::Worker},
+        connection::{
+            credits::Credits,
+            transformer::Transformer,
+            worker::{StopState, Worker},
+        },
         msg_handler::{OutgoingMessage, ReceiveOptions},
-        sync_helpers::{Mutex, mpsc},
+        sync_helpers::mpsc,
     };
     use std::sync::{Arc, atomic::AtomicU64};
 
@@ -435,13 +513,15 @@ pub(crate) mod tests {
         T: MultiWorkerBackend + std::fmt::Debug,
         T::AwaitingNotifier: std::fmt::Debug,
     {
+        let credits = Credits::default();
         ParallelWorker {
-            state: Mutex::new(WorkerAwaitState::new()),
+            state: Arc::new(std::sync::Mutex::new(WorkerAwaitState::new())),
             backend_impl: Default::default(),
             transformer: Transformer::default(),
+            stop_state: StopState::new(&credits),
+            credits,
             notify_messages_channel: Default::default(),
             sender,
-            stop_state: Default::default(),
             timeout: AtomicU64::new(0),
         }
     }
@@ -477,7 +557,6 @@ pub(crate) mod tests {
         worker
             .state
             .lock()
-            .await
             .unwrap()
             .pending
             .insert(1, Err(Error::InvalidState("buffered".to_string())));
@@ -501,13 +580,7 @@ pub(crate) mod tests {
         let (sender, _receiver) = Backend::make_send_channel_pair();
         let worker = worker_for_test::<Backend>(sender);
         let (notifier, waiter) = Backend::make_notifier_awaiter_pair();
-        worker
-            .state
-            .lock()
-            .await
-            .unwrap()
-            .awaiting
-            .insert(1, notifier);
+        worker.state.lock().unwrap().awaiting.insert(1, notifier);
 
         // Fails with no backend to stop, after releasing the waiter.
         let stop = worker.stop().await;

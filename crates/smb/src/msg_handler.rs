@@ -3,7 +3,6 @@ use smb_msg::{Command, PlainRequest, PlainResponse, RequestContent, ResponseCont
 use smb_transport::IoVec;
 #[cfg(not(feature = "async"))]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU16;
 use std::sync::{Arc, PoisonError};
 #[cfg(feature = "async")]
 use tokio_util::sync::CancellationToken;
@@ -71,16 +70,34 @@ impl OutgoingMessage {
 }
 
 #[derive(Debug)]
+#[must_use = "a response that arrives after this is dropped is discarded"]
 pub struct SendMessageResult {
     // The message ID for the sent message.
     pub msg_id: u64,
     // If finalized, this is set.
     pub raw: Option<IoVec>,
+    /// Keeps the request registered with the worker. Keep this result until the response is
+    /// received: once it is dropped, a response that arrives later is discarded.
+    _in_flight: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl SendMessageResult {
     pub fn new(msg_id: u64, raw: Option<IoVec>) -> SendMessageResult {
-        SendMessageResult { msg_id, raw }
+        SendMessageResult {
+            msg_id,
+            raw,
+            _in_flight: None,
+        }
+    }
+
+    /// Ties the worker's record of the request to this result. See `_in_flight`.
+    #[cfg(not(feature = "single_threaded"))]
+    pub(crate) fn with_in_flight(
+        mut self,
+        in_flight: Box<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        self._in_flight = Some(in_flight);
+        self
     }
 }
 
@@ -253,11 +270,6 @@ pub struct ReceiveOptions<'a> {
     /// A timeout for the receive operation.
     /// If not set, the default timeout of the connection is used.
     pub(crate) timeout: Option<std::time::Duration>,
-
-    /// Set to the credits granted by the async responses to the request, as they arrive.
-    /// The connection uses it to keep them when the receive fails.
-    #[getset(skip)]
-    pub(crate) async_grants: Option<&'a AtomicU16>,
 }
 
 impl<'a> Default for ReceiveOptions<'a> {
@@ -272,7 +284,6 @@ impl<'a> Default for ReceiveOptions<'a> {
             async_cancel: None,
             async_msg_ids: None,
             timeout: None,
-            async_grants: None,
         }
     }
 }

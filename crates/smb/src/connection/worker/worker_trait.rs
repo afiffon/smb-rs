@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, OnceLock, PoisonError, atomic::Ordering},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -13,7 +13,7 @@ use maybe_async::*;
 use smb_msg::Status;
 
 use crate::{
-    connection::transformer::Transformer,
+    connection::{credits::Credits, transformer::Transformer},
     msg_handler::{
         AsyncIds, IncomingMessage, OutgoingMessage, SendMessageResult, UNSOLICITED_MESSAGE_ID,
     },
@@ -129,28 +129,12 @@ pub trait Worker: Sized + std::fmt::Debug {
 
         let curr = self.receive_next(options).await?;
 
-        // The server grants a request's credits on its interim (STATUS_PENDING) response
-        // (MS-SMB2 3.3.4.2) and may grant none on the final one. The connection's credit
-        // accounting sees only the final response, so the interim grants are carried over
-        // to it, and to `options.async_grants` in case no final response is returned.
-        // Otherwise every such request leaks its credits, and the connection eventually
-        // blocks forever acquiring them.
-        let mut grants: u16 = 0;
-        let mut add_grants = |msg: &IncomingMessage| {
-            grants = grants.saturating_add(msg.message.header.credit_request);
-            if let Some(async_grants) = options.async_grants {
-                async_grants.store(grants, Ordering::SeqCst);
-            }
-            grants
-        };
-
         // Not async -- return the result.
         if !curr.message.header.flags.async_command() {
             return Ok(curr);
         }
 
         // Handle async.
-        add_grants(&curr);
         if !options.allow_async {
             return Err(Error::InvalidArgument(
                 "Async command is not allowed in this context.".to_string(),
@@ -186,8 +170,7 @@ pub trait Worker: Sized + std::fmt::Debug {
         }
 
         loop {
-            let mut msg = self.receive_next_cancellable(options).await?;
-            let grants = add_grants(&msg);
+            let msg = self.receive_next_cancellable(options).await?;
 
             // Check if the message is async and has the same ID.
             if !msg.message.header.flags.async_command()
@@ -207,7 +190,6 @@ pub trait Worker: Sized + std::fmt::Debug {
 
             // We've got a result!
             if msg.message.header.status != Status::Pending as u32 {
-                msg.message.header.credit_request = grants;
                 return Ok(msg);
             }
 
@@ -222,8 +204,13 @@ pub trait Worker: Sized + std::fmt::Debug {
     /// Get the transformer for this worker.
     fn transformer(&self) -> &Transformer;
 
+    /// Get the connection's credits. Implementors add the credits of every response they
+    /// receive, with [`Credits::response_received`].
+    fn credits(&self) -> &Credits;
+
     #[maybe_async]
     async fn negotaite_complete(&self, neg: &ConnectionInfo) -> crate::Result<()> {
+        self.credits().negotiated(neg.negotiation.caps.large_mtu());
         self.transformer().negotiated(neg).await
     }
 
@@ -255,25 +242,30 @@ pub(crate) enum StopReason {
 /// the same error: [`Error::ConnectionStopped`], or the [`SecurityViolation`] the
 /// connection was dropped for. The worker loops still end on `ConnectionStopped`; it is
 /// replaced only where an error leaves the worker.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct StopState {
     reason: OnceLock<StopReason>,
-    /// The connection's credits, closed when it stops. A `std` mutex in every mode: it is
-    /// never held across an `.await`.
-    credits: std::sync::Mutex<Option<Arc<Semaphore>>>,
+    /// The connection's credits, closed when it stops: no response can bring credits any
+    /// more, so calls waiting for them, and later ones, must fail. They get the reason from
+    /// [`Self::error`].
+    credits: Arc<Semaphore>,
 }
 
 impl StopState {
+    pub(crate) fn new(credits: &Credits) -> Self {
+        Self {
+            reason: OnceLock::new(),
+            credits: credits.semaphore(),
+        }
+    }
+
     /// Records why the connection stopped, unless it already had. Returns whether this call
     /// recorded it.
     pub(crate) fn stop(&self, reason: StopReason) -> bool {
         match self.reason.set(reason) {
             Ok(()) => {
-                // After the reason is recorded, so a failed acquire finds it, and
-                // `close_on_stop` either sees it or has its semaphore closed here.
-                if let Some(credits) = self.lock_credits().as_ref() {
-                    credits.close();
-                }
+                // After the reason is recorded, so a failed acquire finds it.
+                self.credits.close();
                 match reason {
                     StopReason::SecurityViolation(violation) => {
                         log::error!("Disconnecting: {violation}")
@@ -290,21 +282,6 @@ impl StopState {
                 false
             }
         }
-    }
-
-    /// Closes `credits` once the connection stops, or now if it already has: no response
-    /// can bring credits any more, so calls waiting for them, and later ones, must fail.
-    /// They get the reason from [`Self::error`].
-    pub(crate) fn close_on_stop(&self, credits: Arc<Semaphore>) {
-        let mut slot = self.lock_credits();
-        if self.is_stopped() {
-            credits.close();
-        }
-        *slot = Some(credits);
-    }
-
-    fn lock_credits(&self) -> std::sync::MutexGuard<'_, Option<Arc<Semaphore>>> {
-        self.credits.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether the connection has stopped.
@@ -324,13 +301,13 @@ impl StopState {
 #[cfg(test)]
 mod tests {
     use super::{StopReason, StopState};
-    use crate::{Error, SecurityViolation};
+    use crate::{Error, SecurityViolation, connection::credits::Credits};
 
     /// The first reason wins, and only a violation changes the error calls get.
     #[test]
     fn stop_state_keeps_the_first_reason() {
         let violation = SecurityViolation::DecryptionFailed { session_id: 1 };
-        let state = StopState::default();
+        let state = StopState::new(&Credits::default());
         assert!(!state.is_stopped());
         assert!(state.stop(StopReason::SecurityViolation(violation)));
         assert!(!state.stop(StopReason::Requested));
@@ -338,7 +315,7 @@ mod tests {
         assert!(matches!(state.error(), Error::SecurityViolation(v) if v == violation));
 
         for reason in [StopReason::Requested, StopReason::ConnectionClosed] {
-            let state = StopState::default();
+            let state = StopState::new(&Credits::default());
             assert!(state.stop(reason));
             assert!(!state.stop(StopReason::SecurityViolation(violation)));
             assert!(

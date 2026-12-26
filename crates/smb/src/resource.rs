@@ -16,6 +16,7 @@ use crate::{
         AsyncIds, HandlerReference, IncomingMessage, MessageHandler, OutgoingMessage,
         ReceiveOptions, SendMessageResult,
     },
+    sync_helpers::finish_on_drop,
     tree::TreeMessageHandler,
 };
 
@@ -136,8 +137,39 @@ pub enum Resource {
 }
 
 impl Resource {
+    /// Creates or opens a resource.
+    ///
+    /// Only the response tells the client which open to close. So if the caller is dropped,
+    /// this finishes in the background, and dropping the resource there closes it.
     #[maybe_async]
     pub(crate) async fn create(
+        name: &str,
+        upstream: &Upstream,
+        create_args: &FileCreateArgs,
+        conn_info: &Arc<ConnectionInfo>,
+        share_type: ShareType,
+        is_dfs: bool,
+    ) -> crate::Result<Resource> {
+        let name = name.to_string();
+        let upstream = upstream.clone();
+        let create_args = create_args.clone();
+        let conn_info = conn_info.clone();
+        finish_on_drop(async move {
+            Self::_create(
+                &name,
+                &upstream,
+                &create_args,
+                &conn_info,
+                share_type,
+                is_dfs,
+            )
+            .await
+        })
+        .await
+    }
+
+    #[maybe_async]
+    async fn _create(
         name: &str,
         upstream: &Upstream,
         create_args: &FileCreateArgs,
@@ -267,25 +299,18 @@ impl Resource {
             )));
         }
         if let Some(rejection) = rejection {
-            let upstream = upstream.clone();
-            let cleanup = async move {
-                if let Err(error) = handle.close().await {
-                    // CLOSE may have reached the server. Release remaining opens
-                    // without resending an uncertain FileId.
-                    if let Err(disconnect_error) = upstream.disconnect().await {
-                        log::warn!(
-                            "Failed to disconnect tree after closing a rejected open: {disconnect_error}"
-                        );
-                    }
-                    return Err(error);
+            // `create` finishes this cleanup even if its caller is dropped.
+            if let Err(error) = handle.close().await {
+                // CLOSE may have reached the server. Release remaining opens
+                // without resending an uncertain FileId.
+                if let Err(disconnect_error) = upstream.disconnect().await {
+                    log::warn!(
+                        "Failed to disconnect tree after closing a rejected open: {disconnect_error}"
+                    );
                 }
-                Err(rejection)
-            };
-            // Dropping create must not cancel cleanup of a successful server open.
-            #[cfg(feature = "async")]
-            return tokio::spawn(cleanup).await?;
-            #[cfg(not(feature = "async"))]
-            return cleanup;
+                return Err(error);
+            }
+            return Err(rejection);
         }
 
         // Construct specific resource and return it.
@@ -943,7 +968,11 @@ impl ResourceHandle {
         }
 
         log::debug!("Closing handle for {} ({:?})", self.name, self._file_id);
-        Self::send_close(self._file_id, &self.handler).await?;
+        // The handle is already marked closed, so nothing else would close it on the server
+        // if the caller were dropped now.
+        let file_id = self._file_id;
+        let handler = self.handler.clone();
+        finish_on_drop(async move { Self::send_close(file_id, &handler).await }).await?;
 
         log::debug!("Closed file {}.", self.name);
 

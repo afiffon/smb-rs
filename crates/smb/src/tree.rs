@@ -145,6 +145,10 @@ impl Tree {
     /// This function automatically handles the following:
     /// * *DFS operations*: If the share has been opened as a DFS referral share, the create operation will modify the file name to include the DFS path.
     ///     That is, assuming it is NOT prefixed with "\\". This is rquired for a proper DFS referral file open. ("DFS normalization", MS-SMB2 2.2.13 + 3.3.5.9)
+    ///
+    /// In the `async` model, dropping this future doesn't stop the operation: it finishes in the
+    /// background and the resource is then closed. See
+    /// [Dropping a future](crate::docs::threading_models#dropping-a-future-async).
     pub async fn create(&self, file_name: &str, args: &FileCreateArgs) -> crate::Result<Resource> {
         let info = self.handler.info()?;
         Resource::create(

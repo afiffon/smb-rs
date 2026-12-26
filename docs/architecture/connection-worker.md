@@ -138,11 +138,9 @@ SmbTransport / SmbTransportRead / SmbTransportWrite  (crates/smb-transport/src/t
    It records `msg_id -> async_id` in `options.async_msg_ids` so the request
    can be cancelled with SMB2 CANCEL (`:127-129`).
 6. It loops on `receive_next_cancellable` with the **same `msg_id`**
-   (`:139-174`). Each interim response must carry the same `async_id`. Credits
-   granted on interim responses are added to the final response's
-   `credit_request`, so `process_sequence_incoming` can account for them
-   (MS-SMB2 3.3.4.2). They are also stored in `options.async_grants`, in case
-   the receive fails and there is no final response to carry them.
+   (`:139-174`). Each interim response must carry the same `async_id`.
+   Credits granted on interim responses (MS-SMB2 3.3.4.2) are added when they
+   arrive, like any other (see *Credits* below).
 
 Each `receive_next` call in this loop is a new wait with a fresh timeout. In
 parallel mode, each call registers a new waiter for the same `msg_id`.
@@ -150,26 +148,35 @@ parallel mode, each call registers a new waiter for the same `msg_id`.
 ### The caller side (`ConnectionMessageHandler`)
 
 - `sendo` sets the priority mask, then calls `process_sequence_outgoing`. That
-  function acquires credits from the `curr_credits` semaphore (which blocks
-  until credits are available) and assigns `message_id` from `curr_msg_id`.
-  Then it calls `worker.send(msg)`. CANCEL requests skip the sequencing step.
-- `recvo` calls `worker.receive(&options)`, returns the credits through
-  `process_sequence_incoming`, and checks the command, the server-to-redir
-  flag and the status.
+  function takes credits from the worker's `Credits` (which blocks until enough
+  are available) and assigns `message_id` from `curr_msg_id`. Then it calls
+  `worker.send(msg)`, wrapped in `finish_on_drop` (see *Dropped futures*).
+  CANCEL requests skip the sequencing step.
+- `recvo` calls `worker.receive(&options)` and checks the command, the
+  server-to-redir flag and the status. It does not touch credits.
 - Without large MTU, the connection has exactly 1 credit, so requests are
   serialized. With large MTU, many requests can be in flight at once, and
   responses can arrive out of order. That is why the parallel worker needs
   routing by message id.
 
+### Credits
+
+`Credits` (`crates/smb/src/connection/credits.rs`) belongs to the worker
+(`Worker::credits`). The worker calls `Credits::response_received` for every
+response it receives, interim or final, before it looks for a waiter
+(MS-SMB2 3.2.5.1.4). So a caller that timed out or was dropped doesn't take
+its credits with it. Interim and final responses carry the same
+`CreditCharge`; it is subtracted from the pool size once, on the final one.
+Without large MTU there is a single credit, which the first response that
+grants credits returns.
+
 ### Credits when a call fails
 
 **The connection stopped.** No response can bring credits any more.
-`ConnectionMessageHandler::set_worker` gives the worker's `StopState` the
-`curr_credits` semaphore (`StopState::close_on_stop`), and recording the stop
-reason closes it, whatever the reason: `stop()`, a server close, or a
+The worker's `StopState` shares the semaphore inside `Credits`, and recording
+the stop reason closes it, whatever the reason: `stop()`, a server close, or a
 violation. Calls waiting for credits and later calls then fail at once with
-`stop_state().error()`, so they get the violation if there was one. The worker
-holds only the semaphore, never the handler, so there is no reference cycle.
+`stop_state().error()`, so they get the violation if there was one.
 
 **The connection is still open.** A credit is permission to use one message
 ID, and the server accepts only the IDs it granted (MS-SMB2 3.2.4.1.6,
@@ -177,15 +184,41 @@ ID, and the server accepts only the IDs it granted (MS-SMB2 3.2.4.1.6,
 
 | Failure | Credits |
 | --- | --- |
-| The request was never sent (it can't be signed or encrypted, it is too large for the transport, or the `async` call was dropped first) | Returned, together with the message ID, by `UnsentRequest`'s `Drop`. If a later request already took the next ID, neither is returned: the skipped ID stays unused. |
-| A response arrived and was rejected (wrong command, not a response) | Returned: the server granted them. Accounting comes before the checks. |
-| The receive failed after an interim response (a timeout, a cancelled watch) | What the interim response granted (`async_grants`). |
-| No response (timeout), or the response was discarded (a bad signature under `minimal-security-checks`) | **Not returned**: the server may still hold them, and grants in a discarded response can't be trusted. |
+| The request was never sent (it can't be signed or encrypted, or it is too large for the transport) | Returned, together with the message ID, by `UnsentRequest`'s `Drop`. If a later request already took the next ID, neither is returned: the skipped ID stays unused. |
+| A response arrived and was rejected (wrong command, not a response) | Returned: the server granted them. The worker adds them before the checks. |
+| The receive failed after an interim response (a timeout, a cancelled watch) | What the interim response granted. It was added when that response arrived. |
+| No response has arrived (timeout), or the response was discarded (a bad signature under `minimal-security-checks`) | **Not returned**: the server may still hold them, and grants in a discarded response can't be trusted. |
 | The transport failed halfway through a write (`single_threaded`) | Not returned: the server may have the request. |
 
 The last two rows leave a connection without large MTU with no credit, so the
-next call waits until the connection stops. A late response to a request that
-timed out is dropped, with its credits.
+next call waits until the connection stops, or until a late response arrives:
+in the parallel workers, the response to a request that timed out still brings
+its credits.
+
+### Dropped futures (`async`)
+
+A caller can drop a request future at any `.await`. What happens depends on
+where it was:
+
+| Dropped while | Result |
+| --- | --- |
+| waiting for credits | Nothing was taken and nothing is sent (except CREATE and CLOSE, below). |
+| between getting a message id and queueing the message | The message is still sent. A lost id would stay a hole in the server's window (MS-SMB2 3.3.5.2.3): Samba stops granting credits and closes the connection about 8192 ids later. |
+| waiting for the response | The response's credits are added when it arrives, and the response is discarded. |
+
+- `sync_helpers::finish_on_drop(future)` runs a future in the caller's task,
+  and moves the rest of it to a new task if the caller is dropped. It costs
+  one allocation and no spawn when nothing is dropped. In the sync modes it
+  returns its argument.
+- `Resource::create` runs wholly under it. Only the response has the file id,
+  so a dropped create finishes, and dropping the `Resource` closes the open.
+  `ResourceHandle::close` sends its CLOSE under it, because the handle is
+  already marked closed.
+- `SendMessageResult` holds an `InFlightRequest`, which keeps the message id in
+  `WorkerAwaitState::in_flight`. Dropping it removes everything the worker
+  keeps for the request. Code that calls `sendo` and `recvo` separately must
+  keep the result until it has the response, as the session setup does.
+- No SMB2 CANCEL is sent for a dropped request.
 
 ## 4. `SingleWorker` (`single_threaded`)
 
@@ -233,9 +266,10 @@ timed out is dropped, with its credits.
 
 | Field | Purpose |
 | --- | --- |
-| `state: Mutex<WorkerAwaitState<B>>` | `awaiting: HashMap<u64, B::AwaitingNotifier>`: callers blocked on a message id. `pending: HashMap<u64, Result<IncomingMessage>>`: responses that arrived before anyone waited for them. |
+| `state: Arc<std::sync::Mutex<WorkerAwaitState<B>>>` | `in_flight: HashSet<u64>`: requests whose caller may still want the response. `awaiting: HashMap<u64, B::AwaitingNotifier>`: callers blocked on a message id. `pending: HashMap<u64, Result<IncomingMessage>>`: responses that arrived before anyone waited for them. |
 | `backend_impl: Mutex<Option<Arc<B>>>` | The running backend. `stop()` takes it. |
 | `transformer` | Signing, encryption, and compression. |
+| `credits` | The connection's credits (section 3). |
 | `notify_messages_channel: std::sync::Mutex<Option<mpsc::Sender<IncomingMessage>>>` | Destination for msg id `u64::MAX` (oplock break and server-to-client notifications): the notification job's channel. `start_notify_channel` sets it, and refuses once the connection stopped. `stop_and_fail_waiters` drops it, which ends the job. A `std` mutex in both modes: it is never held across an `.await`. |
 | `sender: mpsc::Sender<B::SendMessage>` | User threads push serialized messages here. The send loop drains it. |
 | `stop_state: StopState` | Whether the connection stopped, and why (`StopReason`: `Requested`, `ConnectionClosed`, or `SecurityViolation(v)`; the first reason wins). Set by `stop_and_fail_waiters(reason)`, which `ParallelWorker::stop()`, `disconnect_on` and the backends' receive-loop exit call, and by `incoming_data_callback` for a violation. `stopped()` reads it in `send` and `receive_next`, and `error()` gives callers `ConnectionStopped` or the violation. Recording the reason also closes the connection's credits (section 3). |
@@ -304,9 +338,10 @@ The receive loop calls `rtransport.receive()` and passes the result to
    `ServerToClientNotification` are accepted. They are forwarded to
    `notify_messages_channel` if one is set (the sender is cloned out of the
    lock first), otherwise they are dropped with a log line.
-4. Otherwise, under the state lock: if `awaiting` has a waiter for `msg_id`,
-   it is removed and signalled with `B::send_notify(tx, msg)`. If not, the
-   message goes into `pending`.
+4. Otherwise it adds the response's credits (section 3). Then, under the state
+   lock: if `awaiting` has a waiter for `msg_id`, it is removed and signalled
+   with `B::send_notify(tx, msg)`. If not, the message goes into `pending` if
+   its request is still in `in_flight`, and is discarded otherwise.
 
 `ParallelWorker::receive_next`:
 
@@ -322,9 +357,8 @@ The receive loop calls `rtransport.receive()` and passes the result to
      tests `closed_response_channel_is_a_typed_disconnect` and
      `response_timeout_is_distinct_from_disconnect` check this in both
      backends.
-   - On timeout, the stale entry **stays in `awaiting`**. A late response is
-     then sent to a dropped receiver, so `send_notify` fails with
-     `MessageProcessingError`, which the receive loop logs.
+   - After a timeout, the entry in `awaiting` is removed when the request's
+     `InFlightRequest` is dropped. A late response is then discarded.
 
 `ParallelWorker::stop()` calls `ParallelWorker::stop_and_fail_waiters()`
 (`base.rs`) before it stops the backend, and the backend calls it again
@@ -779,10 +813,6 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
   but an unexpected `IoError` or RDMA error is logged and the loop keeps
   calling `receive()`. If such an error repeats, this can be a hot loop of
   error logs.
-- A response that times out leaves a stale notifier in `awaiting`
-  (`base.rs:301-309`). When it arrives later, `send_notify` fails and logs
-  "Failed to send message to awaiting task". A response for an id nobody
-  ever waits for stays in `pending` forever.
 - The `connection/README.md` diagram names methods (`do_send`, `do_receive`)
   that do not exist. The real names are listed in this document.
 
@@ -796,6 +826,7 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
 | `buffered_response_is_returned_after_stop` (#208), `stop_releases_waiters_before_stopping_the_backend` | `parallel/base.rs` | async + multi_threaded |
 | `slow_responses_keep_framing` (#207), `stop_on_an_idle_connection_returns_promptly`, `closed_connection_fails_fast_and_stops_cleanly` (#208): a real worker over a loopback socket | `connection/worker/tests.rs` | all three |
 | `stop_and_close_release_waiters_and_end_both_loops`: a table of cases over a loopback socket. User stop when idle, mid-header, mid-body, and with a send blocked on a peer that doesn't read (several messages, each below the transport's 16 MiB limit); a violation reported or received, idle and with a blocked send; server FIN mid-header, mid-body, and later; server RST. Each case checks that a waiting request gets `ConnectionStopped` or the violation, that `stop()` and the waiting request return within 2 s (the initial send and `queue_blocking_send` are awaited without that deadline), and that both loops end (before `stop()` when the server closed) | `parallel/tests.rs` | async + multi_threaded |
+| `late_response_returns_its_credit`: a request times out, and its response arrives later. `dropped_send_does_not_skip_a_message_id` (async): a request dropped while the send queue is full is still sent. `interim_response_lets_a_waiting_request_through` (#198) | `parallel/tests.rs` | async + multi_threaded |
 | `concurrent_stops` (two `stop()`s at once, on an open connection and racing a server close: one `Ok`, one `InvalidState`), `drop_without_stop` (the loops still end once the server closes, and the worker and backend are freed: no reference cycle) | `parallel/tests.rs` | async + multi_threaded |
 | `test_concurrent_connect_is_invalid_state` (#215): two concurrent `connect()` calls against a loopback server that answers the SMB1 negotiate only after both arrive; one gets `InvalidState`, neither panics | `connection.rs` | all three |
 | `closed_response_channel_is_a_typed_disconnect`, `response_timeout_is_distinct_from_disconnect` | `parallel/tests.rs` | async + multi_threaded |
@@ -861,7 +892,8 @@ Options for writing one:
 
 `crates/smb/tests/*.rs` (for example `closes.rs`, which covers
 client/connection/session/tree close followed by expected errors, and
-`security.rs`, which corrupts a signed response through a proxy). Start
+`security.rs`, which corrupts a signed response through a proxy, and
+`cancellation.rs`, which drops creates, reads and writes in `async`). Start
 `docker compose up -d tests` (it publishes ports 445/139) and set
 `SMB_RUST_TESTS_SERVER` if you don't use `127.0.0.1`. See
 `crates/smb/tests/README.md`. They use
