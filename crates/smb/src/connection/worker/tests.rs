@@ -207,6 +207,11 @@ pub(crate) async fn start_worker(addr: SocketAddr) -> Arc<WorkerImpl> {
         .unwrap()
 }
 
+/// Whether `result` is the error of a call that failed for `violation`.
+pub(crate) fn is_violation<T>(result: &crate::Result<T>, violation: SecurityViolation) -> bool {
+    matches!(result, Err(Error::SecurityViolation(v)) if *v == violation)
+}
+
 pub(crate) fn receive_options(msg_id: u64) -> ReceiveOptions<'static> {
     ReceiveOptions {
         msg_id,
@@ -304,18 +309,6 @@ async fn receive_with_timeout_overrides_the_connection_timeout() {
     worker.stop().await.unwrap();
 }
 
-/// Stopping a worker whose connection is open and idle returns promptly.
-#[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
-async fn stop_on_an_idle_connection_returns_promptly() {
-    let addr = serve(vec![Step::Pause(Duration::from_secs(10))]);
-    let worker = start_worker(addr).await;
-    std::thread::sleep(Duration::from_millis(100));
-
-    let start = Instant::now();
-    worker.stop().await.unwrap();
-    assert!(start.elapsed() < Duration::from_secs(2));
-}
-
 /// Regression test for #208: on a connection the server has closed, requests fail at once
 /// with `ConnectionStopped` instead of waiting out the connection timeout, the same error
 /// in every mode, and closing the worker afterwards does not panic.
@@ -364,32 +357,24 @@ async fn encrypted_message_for_unknown_session_disconnects() {
         Step::Pause(Duration::from_secs(10)),
     ]);
     let worker = start_worker(addr).await;
-    let is_violation = |result: &crate::Result<()>| {
-        matches!(
-            result,
-            Err(Error::SecurityViolation(
-                SecurityViolation::UnknownEncryptedSession { session_id: 0x1234 }
-            ))
-        )
-    };
+    let violation = SecurityViolation::UnknownEncryptedSession { session_id: 0x1234 };
 
     let start = Instant::now();
-    let result = worker.receive_next(&receive_options(1)).await.map(|_| ());
+    let result = worker.receive_next(&receive_options(1)).await;
     assert!(start.elapsed() < Duration::from_secs(5));
-    assert!(is_violation(&result), "{result:?}");
+    assert!(is_violation(&result, violation), "{result:?}");
 
     let start = Instant::now();
-    let result = worker.receive_next(&receive_options(2)).await.map(|_| ());
+    let result = worker.receive_next(&receive_options(2)).await;
     assert!(start.elapsed() < Duration::from_secs(1));
-    assert!(is_violation(&result), "{result:?}");
+    assert!(is_violation(&result, violation), "{result:?}");
     let result = worker
         .send(OutgoingMessage::new(smb_msg::EchoRequest::default().into()))
-        .await
-        .map(|_| ());
-    assert!(is_violation(&result), "{result:?}");
+        .await;
+    assert!(is_violation(&result, violation), "{result:?}");
     // `SingleWorker` already released the connection, and reports why.
     let stop = worker.stop().await;
-    assert!(stop.is_ok() || is_violation(&stop), "{stop:?}");
+    assert!(stop.is_ok() || is_violation(&stop, violation), "{stop:?}");
 }
 
 /// A response with a bad signature (MS-SMB2 3.2.5.1.3). By default it drops the
@@ -423,20 +408,13 @@ async fn bad_signature_drops_the_connection_by_default() {
         .session_started(&signing_session(SESSION, &info))
         .await
         .unwrap();
-    let is_violation = |result: &crate::Result<()>| {
-        matches!(
-            result,
-            Err(Error::SecurityViolation(
-                SecurityViolation::InvalidSignature {
-                    command: smb_msg::Command::Echo,
-                    message_id: 1,
-                }
-            ))
-        )
+    let violation = SecurityViolation::InvalidSignature {
+        command: Command::Echo,
+        message_id: 1,
     };
 
-    let result = worker.receive_next(&receive_options(1)).await.map(|_| ());
-    assert!(is_violation(&result), "{result:?}");
+    let result = worker.receive_next(&receive_options(1)).await;
+    assert!(is_violation(&result, violation), "{result:?}");
 
     let next = worker.receive_next(&receive_options(2)).await;
     let send = worker
@@ -446,11 +424,11 @@ async fn bad_signature_drops_the_connection_by_default() {
         assert_eq!(next.unwrap().message.header.message_id, 2);
         assert!(send.is_ok(), "{send:?}");
     } else {
-        assert!(is_violation(&next.map(|_| ())));
-        assert!(is_violation(&send.map(|_| ())));
+        assert!(is_violation(&next, violation));
+        assert!(is_violation(&send, violation));
     }
     let stop = worker.stop().await;
-    assert!(stop.is_ok() || is_violation(&stop), "{stop:?}");
+    assert!(stop.is_ok() || is_violation(&stop, violation), "{stop:?}");
 }
 
 /// A session reports a violation that drops the connection
@@ -460,7 +438,6 @@ async fn bad_signature_drops_the_connection_by_default() {
 #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
 async fn violation_reported_while_a_request_waits() {
     let violation = SecurityViolation::DecryptionFailed { session_id: 1 };
-    let is_violation = |result: &crate::Result<()>| matches!(result, Err(Error::SecurityViolation(v)) if *v == violation);
     let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(20))])).await;
     let waiter = spawn!(worker => worker.receive_next(&receive_options(1)));
     // Let the waiter start waiting.
@@ -469,35 +446,39 @@ async fn violation_reported_while_a_request_waits() {
     let reported = spawn!(worker => worker.security_violation(violation));
     let reported = finish(reported, "security_violation").await;
     assert!(matches!(reported, Error::SecurityViolation(v) if v == violation));
-    let waited = finish(waiter, "waiting request").await.map(|_| ());
-    assert!(is_violation(&waited), "{waited:?}");
+    let waited = finish(waiter, "waiting request").await;
+    assert!(is_violation(&waited, violation), "{waited:?}");
 
     let later =
         spawn!(worker => worker.send(OutgoingMessage::new(smb_msg::EchoRequest::default().into())));
-    let later = finish(later, "later request").await.map(|_| ());
-    assert!(is_violation(&later), "{later:?}");
+    let later = finish(later, "later request").await;
+    assert!(is_violation(&later, violation), "{later:?}");
     let stop = spawn!(worker => worker.stop());
     let stop = finish(stop, "stop").await;
-    assert!(stop.is_ok() || is_violation(&stop), "{stop:?}");
+    assert!(stop.is_ok() || is_violation(&stop, violation), "{stop:?}");
 }
 
-/// `stop()` while a request waits on a server that sends nothing returns promptly, and
-/// releases the request with `ConnectionStopped`. In `single_threaded`, the waiting
-/// request holds the transport while it reads, so `stop()` must close the connection
-/// without it.
+/// `stop()` on a connection whose server sends nothing returns promptly, and releases a
+/// waiting request with `ConnectionStopped`. In `single_threaded`, the waiting request
+/// holds the transport while it reads, so `stop()` must close the connection without it.
 #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
-async fn stop_while_a_request_waits_returns_promptly() {
-    let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(20))])).await;
-    let waiter = spawn!(worker => worker.receive_next(&receive_options(1)));
-    // Let the waiter start waiting.
-    std::thread::sleep(Duration::from_millis(200));
+async fn stop_on_an_idle_connection_returns_promptly() {
+    for request_waits in [false, true] {
+        let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(20))])).await;
+        let waiter =
+            request_waits.then(|| spawn!(worker => worker.receive_next(&receive_options(1))));
+        // Let the waiter, if any, start waiting.
+        std::thread::sleep(Duration::from_millis(200));
 
-    let stop = spawn!(worker => worker.stop());
-    let stop = finish(stop, "stop").await;
-    assert!(stop.is_ok(), "{stop:?}");
-    let waited = finish(waiter, "waiting request").await;
-    assert!(
-        matches!(waited, Err(Error::ConnectionStopped)),
-        "{waited:?}"
-    );
+        let stop = spawn!(worker => worker.stop());
+        let stop = finish(stop, "stop").await;
+        assert!(stop.is_ok(), "request waits: {request_waits}: {stop:?}");
+        if let Some(waiter) = waiter {
+            let waited = finish(waiter, "waiting request").await;
+            assert!(
+                matches!(waited, Err(Error::ConnectionStopped)),
+                "{waited:?}"
+            );
+        }
+    }
 }

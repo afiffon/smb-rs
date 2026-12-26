@@ -13,8 +13,8 @@ use crate::{
     connection::worker::{
         Worker,
         tests::{
-            LIMIT, Step, echo_response, finish, receive_options, serve, spawn, start_worker,
-            transform_message,
+            LIMIT, Step, echo_response, finish, is_violation, receive_options, serve, spawn,
+            start_worker, transform_message,
         },
     },
     msg_handler::OutgoingMessage,
@@ -95,9 +95,7 @@ impl End {
     fn is_expected_error<T>(self, result: &crate::Result<T>) -> bool {
         match self {
             End::UserStop | End::ServerCloses => matches!(result, Err(Error::ConnectionStopped)),
-            End::ViolationReported | End::ViolationReceived => {
-                matches!(result, Err(Error::SecurityViolation(v)) if *v == VIOLATION)
-            }
+            End::ViolationReported | End::ViolationReceived => is_violation(result, VIOLATION),
         }
     }
 }
