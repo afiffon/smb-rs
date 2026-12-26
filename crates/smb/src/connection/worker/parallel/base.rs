@@ -95,6 +95,11 @@ where
         self.stop_state.is_stopped()
     }
 
+    /// Whether the connection stopped, and why.
+    pub(crate) fn stop_state(&self) -> &StopState {
+        &self.stop_state
+    }
+
     /// This is a function that should be used by multi worker implementations (async/mtd),
     /// after gettting a messages from the server, this function processes it and
     /// notifies the awaiting tasks.

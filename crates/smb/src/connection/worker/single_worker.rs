@@ -107,6 +107,11 @@ impl Worker for SingleWorker {
 }
 
 impl SingleWorker {
+    /// Whether the connection stopped, and why.
+    pub(crate) fn stop_state(&self) -> &StopState {
+        &self.stop_state
+    }
+
     /// Receives the next message with the read timeout set to `timeout`, then sets it back to
     /// the connection's `restore_timeout`, whether the receive succeeded or not.
     ///

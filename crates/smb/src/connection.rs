@@ -486,7 +486,7 @@ impl Connection {
 
         // `connect` takes `&self`, so concurrent calls can all pass its "Already connected"
         // check. Only the first one to get here keeps its worker; the others stop theirs.
-        if self.handler.worker.set(worker.clone()).is_err() {
+        if !self.handler.set_worker(worker.clone()) {
             if let Err(e) = worker.stop().await {
                 log::debug!("Failed to stop the worker of a concurrent connect: {e}");
             }
@@ -568,7 +568,10 @@ pub(crate) struct ConnectionMessageHandler {
     conn_info: OnceCell<Arc<ConnectionInfo>>,
 
     /// Number of credits available to the client at the moment, for the next requests.
-    curr_credits: Semaphore,
+    ///
+    /// The worker closes it when the connection stops, which fails the calls waiting for
+    /// credits and later ones. See [`Self::set_worker`].
+    curr_credits: Arc<Semaphore>,
     /// The current message ID to be used in the next message.
     curr_msg_id: AtomicU64,
     /// The number of credits granted to the client by the server, including the being-used ones.
@@ -583,7 +586,7 @@ impl ConnectionMessageHandler {
             worker: OnceCell::new(),
             conn_info: OnceCell::new(),
             credits_backlog: credits_backlog.unwrap_or(128),
-            curr_credits: Semaphore::new(1),
+            curr_credits: Arc::new(Semaphore::new(1)),
             curr_msg_id: AtomicU64::new(0),
             credit_pool: AtomicU16::new(1),
             sessions: Mutex::new(HashMap::with_capacity(1)),
@@ -592,6 +595,19 @@ impl ConnectionMessageHandler {
 
     pub fn worker(&self) -> Option<&Arc<WorkerImpl>> {
         self.worker.get()
+    }
+
+    /// Sets the connection's worker, and has it close the credits when the connection
+    /// stops. The worker holds only the semaphore, not this handler. Returns whether it
+    /// was set: `false` if the connection already has a worker.
+    fn set_worker(&self, worker: Arc<WorkerImpl>) -> bool {
+        let set = self.worker.set(worker.clone()).is_ok();
+        if set {
+            worker
+                .stop_state()
+                .close_on_stop(Arc::clone(&self.curr_credits));
+        }
+        set
     }
 
     const SET_CREDIT_CHARGE_CMDS: &'static [Command] = &[
@@ -622,8 +638,27 @@ impl ConnectionMessageHandler {
         })
     }
 
+    /// Waits for `count` credits and takes them. Fails with the stopped connection's error
+    /// if it stopped, also while waiting.
     #[maybe_async]
-    async fn process_sequence_outgoing(&self, msg: &mut OutgoingMessage) -> crate::Result<()> {
+    async fn take_credits(&self, worker: &WorkerImpl, count: u32) -> crate::Result<()> {
+        // They come back with a response, in `process_sequence_incoming`, or in
+        // `UnsentRequest` if the request is never sent.
+        self.curr_credits
+            .acquire_many(count)
+            .await
+            .map_err(|_| worker.stop_state().error())?
+            .forget();
+        Ok(())
+    }
+
+    /// Takes the credits and the message ID for a request, and sets them in its header.
+    #[maybe_async]
+    async fn process_sequence_outgoing(
+        &self,
+        worker: &WorkerImpl,
+        msg: &mut OutgoingMessage,
+    ) -> crate::Result<UnsentRequest<'_>> {
         if let Some(neg) = self.conn_info.get() {
             if neg.negotiation.caps.large_mtu() {
                 // Calculate the cost of the message (charge).
@@ -633,9 +668,7 @@ impl ConnectionMessageHandler {
                     1
                 };
 
-                // First, acquire credits from the semaphore, and forget them.
-                // They may be returned via the response message, at `process_sequence_incoming` below.
-                self.curr_credits.acquire_many(cost as u32).await?.forget();
+                self.take_credits(worker, cost as u32).await?;
 
                 let mut request = cost;
                 // Request additional credits if required: if balance < extra, add to request the diff:
@@ -649,7 +682,7 @@ impl ConnectionMessageHandler {
                 msg.message.header.message_id =
                     self.curr_msg_id.fetch_add(cost as u64, Ordering::SeqCst);
 
-                return Ok(());
+                return Ok(UnsentRequest::new(self, msg, cost));
             } else {
                 debug_assert_eq!(msg.message.header.credit_request, 0);
                 debug_assert_eq!(msg.message.header.credit_charge, 0);
@@ -658,10 +691,8 @@ impl ConnectionMessageHandler {
 
         // Default case: logically waiting for single credit per message,
         // which will make the client wait for next response before allowing next request.
-        self.curr_credits
-            .acquire_many(Self::CREDITS_PER_MSG_NO_LARGE_MTU)
-            .await?
-            .forget();
+        self.take_credits(worker, Self::CREDITS_PER_MSG_NO_LARGE_MTU)
+            .await?;
         debug_assert!(
             self.curr_credits.available_permits() == 0,
             "Expected 0 credits available with no large mtu, got {}",
@@ -672,7 +703,11 @@ impl ConnectionMessageHandler {
             .curr_msg_id
             .fetch_add(Self::CREDITS_PER_MSG_NO_LARGE_MTU as u64, Ordering::SeqCst);
 
-        Ok(())
+        Ok(UnsentRequest::new(
+            self,
+            msg,
+            Self::CREDITS_PER_MSG_NO_LARGE_MTU as u16,
+        ))
     }
 
     /// Adds the credits a response granted, when large MTU is negotiated.
@@ -705,16 +740,14 @@ impl ConnectionMessageHandler {
             .add_permits((granted_credits as usize).min(room));
     }
 
-    #[maybe_async]
-    async fn process_sequence_incoming(&self, msg: &IncomingMessage) -> crate::Result<()> {
+    /// Returns the credits of a request the server answered. `granted` and `charged` are the
+    /// response's credit fields; without large MTU, a request always costs one credit.
+    fn process_sequence_incoming(&self, granted: u16, charged: u16) {
         if let Some(neg) = self.conn_info.get()
             && neg.negotiation.caps.large_mtu()
         {
-            self.add_granted_credits(
-                msg.message.header.credit_request,
-                msg.message.header.credit_charge,
-            );
-            return Ok(());
+            self.add_granted_credits(granted, charged);
+            return;
         }
 
         // Default case: return a single credit to the pool.
@@ -726,7 +759,6 @@ impl ConnectionMessageHandler {
             Self::CREDITS_PER_MSG_NO_LARGE_MTU,
             self.curr_credits.available_permits()
         );
-        Ok(())
     }
 
     /// Starts the notification job on the handler's worker.
@@ -736,6 +768,55 @@ impl ConnectionMessageHandler {
             .get()
             .ok_or_else(|| Error::InvalidState("Worker is uninitialized".into()))?;
         NotificationJobImpl::start(Arc::downgrade(self), worker, conn_info.endpoint_label())
+    }
+}
+
+/// The credits and message IDs of a request that hasn't been sent. Dropping it, because the
+/// send failed or was cancelled, gives them back.
+///
+/// Each credit is permission to use one message ID, and the server accepts only the IDs it
+/// granted (MS-SMB2 3.2.4.1.6, 3.3.5.2.3). So a credit is given back only together with its
+/// ID. If a later request already took the next ID, neither is: the server still waits for
+/// the skipped ID, and using the credit for a newer one would go past what it granted.
+struct UnsentRequest<'a> {
+    handler: &'a ConnectionMessageHandler,
+    message_id: u64,
+    credits: u16,
+}
+
+impl<'a> UnsentRequest<'a> {
+    fn new(handler: &'a ConnectionMessageHandler, msg: &OutgoingMessage, credits: u16) -> Self {
+        Self {
+            handler,
+            message_id: msg.message.header.message_id,
+            credits,
+        }
+    }
+
+    /// The request was sent, or part of it may have been: only a response from the server
+    /// brings its credits back.
+    fn sent(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for UnsentRequest<'_> {
+    fn drop(&mut self) {
+        let next_id = self.message_id + self.credits as u64;
+        let id_returned = self.handler.curr_msg_id.compare_exchange(
+            next_id,
+            self.message_id,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        match id_returned {
+            Ok(_) => self.handler.curr_credits.add_permits(self.credits as usize),
+            Err(_) => log::debug!(
+                "Request {} was not sent, but a later one took the next ID; losing {} credits.",
+                self.message_id,
+                self.credits
+            ),
+        }
     }
 }
 
@@ -751,30 +832,65 @@ impl MessageHandler for ConnectionMessageHandler {
         };
         msg.message.header.flags = msg.message.header.flags.with_priority_mask(priority_value);
 
-        let is_cancel = msg.message.content.as_cancel().is_ok();
-        if !is_cancel {
-            self.process_sequence_outgoing(&mut msg).await?;
-        } else if msg.message.header.message_id == 0 {
-            return Err(Error::InvalidState(
-                "Cancel message must have a valid message ID".into(),
-            ));
+        let worker = self
+            .worker
+            .get()
+            .ok_or(Error::InvalidState("Worker is uninitialized".into()))?;
+
+        if msg.message.content.as_cancel().is_ok() {
+            // Takes no credits and no message ID of its own (MS-SMB2 3.2.4.1.6).
+            if msg.message.header.message_id == 0 {
+                return Err(Error::InvalidState(
+                    "Cancel message must have a valid message ID".into(),
+                ));
+            }
+            return worker.send(msg).await;
         }
 
-        self.worker
-            .get()
-            .ok_or(Error::InvalidState("Worker is uninitialized".into()))?
-            .send(msg)
-            .await
+        let unsent = self.process_sequence_outgoing(worker, &mut msg).await?;
+        let result = worker.send(msg).await;
+        match &result {
+            // Refused before anything was written.
+            Err(Error::TransportError(TransportError::MessageTooLarge(_))) => {}
+            // `SingleWorker` writes the message itself, and may have written part of it.
+            Ok(_) | Err(Error::TransportError(_)) => unsent.sent(),
+            // The message never reached the transport, or the connection stopped.
+            Err(_) => {}
+        }
+        result
     }
 
     #[maybe_async]
     async fn recvo(&self, options: ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
-        let msg = self
+        let async_grants = AtomicU16::new(0);
+        let options = ReceiveOptions {
+            async_grants: Some(&async_grants),
+            ..options
+        };
+        let result = self
             .worker
             .get()
             .ok_or(Error::InvalidState("Worker is uninitialized".into()))?
             .receive(&options)
-            .await?;
+            .await;
+        // Account for the response's credits before anything can reject it.
+        let msg = match result {
+            Ok(msg) => {
+                let header = &msg.message.header;
+                self.process_sequence_incoming(header.credit_request, header.credit_charge);
+                msg
+            }
+            Err(e) => {
+                // With no response, the server may still hold the request's credits, so the
+                // client can't use them. An interim response already granted new ones. The
+                // charge isn't known here, so this leaves `credit_pool` as it is.
+                let granted = async_grants.load(Ordering::SeqCst);
+                if granted > 0 {
+                    self.process_sequence_incoming(granted, granted);
+                }
+                return Err(e);
+            }
+        };
 
         // Command matching (if needed).
         if let Some(cmd) = options.cmd
@@ -789,8 +905,6 @@ impl MessageHandler for ConnectionMessageHandler {
                 "Expected server-to-redir message".into(),
             ));
         }
-
-        self.process_sequence_incoming(&msg).await?;
 
         msg.check_status(&options)
     }
@@ -866,10 +980,18 @@ impl Drop for ConnectionMessageHandler {
 pub(crate) mod tests {
     use super::worker::{
         WorkerImpl,
-        tests::{frame, message, response, start_worker},
+        tests::{
+            Step, echo_response, finish, frame, is_violation, message, receive_options, response,
+            serve, spawn, start_worker, transform_message,
+        },
     };
     use super::{Connection, ConnectionConfig, ConnectionMessageHandler, SigningMode};
-    use crate::{Error, msg_handler::HandlerReference};
+    use crate::{
+        Error, SecurityViolation,
+        msg_handler::{
+            HandlerReference, IncomingMessage, MessageHandler, OutgoingMessage, ReceiveOptions,
+        },
+    };
     use smb_dtyp::{Guid, binrw_util::prelude::FileTime};
     use smb_fscc::QueryDirectoryInfoClass;
     use smb_msg::*;
@@ -901,7 +1023,7 @@ pub(crate) mod tests {
         worker: Arc<WorkerImpl>,
     ) -> HandlerReference<ConnectionMessageHandler> {
         let handler = ConnectionMessageHandler::new(Guid::default(), None);
-        assert!(handler.worker.set(worker).is_ok());
+        assert!(handler.set_worker(worker));
         HandlerReference::new(handler)
     }
 
@@ -1096,6 +1218,146 @@ pub(crate) mod tests {
         );
     }
 
+    /// How the connection of [`calls_without_credits_fail_when_the_connection_stops`] ends.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum End {
+        Violation,
+        ServerClose,
+        UserClose,
+    }
+
+    /// Without large MTU a connection has one credit, so while a request waits for its
+    /// response, the next call waits for the credit. When the connection stops, no response
+    /// returns it: the waiting call and later ones fail promptly with the reason the
+    /// connection stopped, and `close()` returns. They used to wait forever.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn calls_without_credits_fail_when_the_connection_stops() {
+        let idle = || Step::Pause(Duration::from_secs(20));
+        let soon = || Step::Pause(Duration::from_millis(500));
+        let cases = [
+            (
+                End::Violation,
+                vec![soon(), Step::Write(transform_message(0x1234)), idle()],
+            ),
+            (End::ServerClose, vec![soon()]),
+            (End::UserClose, vec![idle()]),
+        ];
+        for (end, script) in cases {
+            let expected = |result: &crate::Result<IncomingMessage>| match end {
+                End::Violation => is_violation(
+                    result,
+                    SecurityViolation::UnknownEncryptedSession { session_id: 0x1234 },
+                ),
+                End::ServerClose | End::UserClose => {
+                    matches!(result, Err(Error::ConnectionStopped))
+                }
+            };
+            let addr = serve(script);
+            let conn = Arc::new(connection_for_test(addr, ConnectionConfig::default()));
+            let worker = start_worker(addr).await;
+            assert!(conn.handler.set_worker(worker));
+
+            let sent = conn.handler.send(EchoRequest::default().into()).await;
+            assert!(sent.is_ok(), "{end:?}: {sent:?}");
+            let holds_credit = spawn!(conn => conn.handler.recvo(receive_options(0)));
+            let waits_for_credit =
+                spawn!(conn => conn.handler.send_recv(EchoRequest::default().into()));
+            // Let both start waiting. The server acts after 500 ms.
+            std::thread::sleep(Duration::from_millis(200));
+            if end == End::UserClose {
+                let closed = spawn!(conn => conn.close());
+                let closed = finish(closed, &format!("{end:?}: close")).await;
+                assert!(closed.is_ok(), "{end:?}: {closed:?}");
+            }
+
+            for (what, call) in [
+                ("request with the credit", holds_credit),
+                ("call waiting for a credit", waits_for_credit),
+            ] {
+                let result = finish(call, &format!("{end:?}: {what}")).await;
+                assert!(expected(&result), "{end:?}: {what}: {result:?}");
+            }
+            let later = spawn!(conn => conn.handler.send_recv(EchoRequest::default().into()));
+            let later = finish(later, &format!("{end:?}: later call")).await;
+            assert!(expected(&later), "{end:?}: later call: {later:?}");
+            // Its result depends on the mode: the connection may already be released.
+            finish(
+                spawn!(conn => conn.close()),
+                &format!("{end:?}: last close"),
+            )
+            .await
+            .ok();
+        }
+    }
+
+    /// A request that fails before it is sent gives back its credit and its message ID, so
+    /// the next request sends the ID the server expects. If a later request took the next
+    /// ID, neither comes back (MS-SMB2 3.3.5.2.3).
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn unsent_request_returns_its_credit_and_message_id() {
+        use std::sync::atomic::Ordering;
+        let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(20))])).await;
+        let handler = handler_for_test(worker);
+        let echo = || OutgoingMessage::new(EchoRequest::default().into());
+
+        // There is no session to encrypt it for.
+        let unsent = handler.sendo(echo().with_encrypt(true)).await;
+        assert!(matches!(unsent, Err(Error::InvalidState(_))), "{unsent:?}");
+        assert_eq!(handler.curr_credits.available_permits(), 1);
+        let next = handler.sendo(echo()).await.unwrap();
+        assert_eq!(next.msg_id, 0);
+        assert_eq!(handler.curr_credits.available_permits(), 0);
+
+        let mut skipped = echo();
+        skipped.message.header.message_id = 1;
+        handler.curr_msg_id.store(3, Ordering::SeqCst);
+        drop(super::UnsentRequest::new(&handler, &skipped, 1));
+        assert_eq!(handler.curr_credits.available_permits(), 0);
+        assert_eq!(handler.curr_msg_id.load(Ordering::SeqCst), 3);
+    }
+
+    /// When a receive fails on an open connection, the credits the server granted come back,
+    /// and no others: without a response, the server may still hold them.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn failed_receive_returns_only_granted_credits() {
+        // An interim response to message 0 (MS-SMB2 3.3.4.2).
+        let mut interim = response(Command::Echo, 0, 0, EchoResponse::default());
+        interim.header.to_async(8);
+        interim.header.status = Status::Pending as u32;
+        #[rustfmt::skip]
+        let cases = [
+            // case, server's response, credits afterwards
+            ("no response", None, 0),
+            ("rejected response", Some(echo_response(0)), 1),
+            ("interim response, no final one", Some(frame(message(&interim))), 1),
+        ];
+        for (case, bytes, credits) in cases {
+            let mut script: Vec<_> = bytes.into_iter().map(Step::Write).collect();
+            script.push(Step::Pause(Duration::from_secs(20)));
+            let handler = handler_for_test(start_worker(serve(script)).await);
+            handler.send(EchoRequest::default().into()).await.unwrap();
+            let options = ReceiveOptions {
+                cmd: Some(Command::Read),
+                allow_async: true,
+                timeout: Some(Duration::from_millis(300)),
+                ..Default::default()
+            };
+            let result = handler.recvo(options).await;
+            match case {
+                "rejected response" => assert!(
+                    matches!(result, Err(Error::UnexpectedMessageCommand(_))),
+                    "{case}: {result:?}"
+                ),
+                _ => assert!(
+                    matches!(result, Err(Error::OperationTimeout(..))),
+                    "{case}: {result:?}"
+                ),
+            }
+            let available = handler.curr_credits.available_permits();
+            assert_eq!(available, credits, "{case}");
+        }
+    }
+
     /// Dropping a connected handler on a thread without a Tokio runtime doesn't panic (in
     /// `async` it spawned the worker's stop, which panics there), and closes the connection.
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
@@ -1167,12 +1429,8 @@ pub(crate) mod tests {
         use crate::{
             connection::{
                 transformer::tests::{conn_info, has_session, ready_session},
-                worker::{
-                    Worker,
-                    tests::{Step, echo_response, serve, session_closed_notification},
-                },
+                worker::{Worker, tests::session_closed_notification},
             },
-            msg_handler::{OutgoingMessage, ReceiveOptions},
             session::ChannelMessageHandler,
         };
         use smb_msg::SessionFlags;

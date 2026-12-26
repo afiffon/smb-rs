@@ -3,6 +3,7 @@ use smb_msg::{Command, PlainRequest, PlainResponse, RequestContent, ResponseCont
 use smb_transport::IoVec;
 #[cfg(not(feature = "async"))]
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU16;
 use std::sync::{Arc, PoisonError};
 #[cfg(feature = "async")]
 use tokio_util::sync::CancellationToken;
@@ -252,6 +253,11 @@ pub struct ReceiveOptions<'a> {
     /// A timeout for the receive operation.
     /// If not set, the default timeout of the connection is used.
     pub(crate) timeout: Option<std::time::Duration>,
+
+    /// Set to the credits granted by the async responses to the request, as they arrive.
+    /// The connection uses it to keep them when the receive fails.
+    #[getset(skip)]
+    pub(crate) async_grants: Option<&'a AtomicU16>,
 }
 
 impl<'a> Default for ReceiveOptions<'a> {
@@ -266,6 +272,7 @@ impl<'a> Default for ReceiveOptions<'a> {
             async_cancel: None,
             async_msg_ids: None,
             timeout: None,
+            async_grants: None,
         }
     }
 }
