@@ -1,8 +1,5 @@
 [workspace]
-members = ["crates/*", "smb-cli", "bindings/smb-ffi"]
-# Not bindings/smb-ffi: it builds `smb` in async mode only, which would clash
-# with the other threading modes in a workspace-wide build. Use `-p smb-ffi`.
-default-members = ["crates/*", "smb-cli"]
+members = ["crates/*", "smb-cli"]
 resolver = "2"
 
 [workspace.package]
@@ -109,10 +106,6 @@ reqwest = { version = "0.12.5", default-features = false }
 # 0.23.27: required by rustls-platform-verifier 0.7.
 rustls = { version = "0.23.27", default-features = false }
 rustls-platform-verifier = { version = "0.7", default-features = false }
-
-# Bindings
-# Exact pin: must match the uniffi-rs version uniffi-bindgen-cpp is built for.
-uniffi = "=0.32.2"
 
 # CLI
 indicatif = "0.18"
