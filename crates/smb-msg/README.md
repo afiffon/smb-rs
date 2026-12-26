@@ -1,30 +1,26 @@
-# SMB Messages
+# smb-msg
 
-This crate contains SMB-specific messages and structures,
-that are used by the SMB protocol.
+Part of the [`smb-rs`](https://github.com/afiffon/smb-rs) project, and used by its [`smb`](https://crates.io/crates/smb) crate.
 
-Mostly, it contains SMB messages (like SMB2 Headers, SMB2 Requests & Responses, etc.).
-It also contains additional structures that are used by SMB specifically
-(for example, DFS referrals), but common structures (such as GUID) are found in the `smb-types` crate.
+The SMB2 and SMB3 messages from
+[MS-SMB2](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/5606ad47-5ee0-437a-817e-70c366052962):
+headers, requests, and responses, as structs that can be read and written with `binrw`. It also covers a few related
+structures, such as DFS referrals.
 
-> This crate is a part of the `smb-rs` project
+To connect to a server, use the `smb` crate. Use this one to build your own SMB tools.
 
-## Usage
+## Features
 
-This crate is meant to be used with anyone who wants to implement SMB-related functionality in Rust.
-See the documentation of the crate for more information.
+Choose the side of the protocol you implement:
 
-Configure the features to your use case: use `server`, `client`, or `both`.
+- `client`: write requests and read responses.
+- `server`: read requests and write responses.
+- `both` (default): read and write everything.
 
-## Documentation Note
+## Documentation
 
-Documentation for most of the structures in this crate is based on the official Microsoft documentation,
-and is vibe-documented accordingly (you can see the instructions in `.github/copilot-instructions.md` :)).
+Structs and fields are named after their counterparts in MS-SMB2, so you can read the two side by side.
+Most of the documentation is AI-assisted and based on that specification. If they disagree, trust the specification.
 
-My tip for those who want an advanced, in-depth understanding of the SMB2 protocol - open up the official MS-SMB2 documentation from Microsoft,
-and read it alongside the code and documentation here.
-Most structs are named properly and are easily mappable to the official documentation, so you can get a deep understanding of the protocol that way.
-
-## Code Generation
-
-See the `smb-dtyp-derive` crate for more information about the code generation proc-macros used in this crate.
+Types shared with other protocols are in [`smb-dtyp`](https://crates.io/crates/smb-dtyp), and file system structures are
+in [`smb-fscc`](https://crates.io/crates/smb-fscc).

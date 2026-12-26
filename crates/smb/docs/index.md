@@ -1,13 +1,11 @@
-# SMB
+# smb
 
-the `smb` crate is a pure rust SMB client, supports the SMB2 protocol (including SMB3).
+`smb` is a pure-Rust client for the SMB2 and SMB3 protocols, and the main crate of the
+[`smb-rs`](https://github.com/afiffon/smb-rs) project.
 
 ## Basic usage
 
-The most basic functionality that an SMB client should provide is the ability to
-connect to an SMB server, authenticate, and perform simple file operations.
-
-The [`Client`] struct provides a simple interface for interacting with an SMB server. Let's see how we use it.
+[`Client`] is the main entry point: it connects to servers, authenticates, and opens files.
 
 ```rust,no_run
 use smb::{Client, ClientConfig, UncPath, FileCreateArgs, FileAccessMask};
@@ -17,24 +15,26 @@ use std::str::FromStr;
 # #[cfg(feature = "async")]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // instantiate the client
+    // Create the client
     let client = Client::new(ClientConfig::default());
 
     // Connect to a share
     let target_path = UncPath::from_str(r"\\server\share").unwrap();
     client.share_connect(&target_path, "username", "password".to_string()).await?;
 
-    // And open a file on the server
+    // Open a file on the server
     let file_to_open = target_path.with_path("file.txt");
     let file_open_args = FileCreateArgs::make_open_existing(FileAccessMask::new().with_generic_read(true));
     let file = client.create_file(&file_to_open, &file_open_args).await?;
-    // now, you can do a bunch of operations against `file`, and close it at the end.
+    // Now use `file`, and close it when you are done.
     Ok(())
 }
 ```
 
-To configure the client, start from [`ClientConfig::default()`](ClientConfig::default) and change settings with the
-`with_*` and `set_*` methods; read them back with getters of the same name:
+### Configuration
+
+Start from [`ClientConfig::default()`](ClientConfig::default) and change settings with the `with_*` and `set_*`
+methods. Read them back with getters of the same name:
 
 ```rust
 use smb::ClientConfig;
@@ -44,9 +44,10 @@ config.connection_mut().set_compression(true);
 assert!(config.connection().compression());
 ```
 
-Cool! we got ourselves a live connection to an SMB server, and we also got a file open.
+### Resources
 
-But wait... How do we know it's actually a file? Well, we don't. The [`Client::create_file`] method returns the [`Resource`] struct, which is a union to a file, directory, or a pipe - the supported SMB resources in this crate (printers are currently not implemented specifically). What we need to do next, is to find out what type of resource we've got:
+A path can lead to a file, a directory, or a named pipe, so [`Client::create_file`] returns a [`Resource`]: an enum of
+the three. Match on it to find out what you opened. (Printers are not supported.)
 
 ```rust,no_run
 # use smb::*;
@@ -67,12 +68,15 @@ match &file {
         // We have a pipe
     }
 }
-// Note: we could also use `.unwrap_file()` here,
-// or similar method provided by Resource to find out what kind of resource this is!
+// If you know what to expect, use a method such as `.unwrap_file()`,
+// which panics if the resource is of another type.
 # Ok(())}
 ```
 
-Cool! Let's assume we got ourselves a file. Then, we can do the obvious operation of reading or writing a block of data from or to the file:
+### Reading and writing
+
+Read or write a block of data at any offset. Both methods return the number of bytes processed, which may be less
+than you asked for:
 
 ```rust,no_run
 # use smb::*;
@@ -90,7 +94,7 @@ file.write_at(&data, 0).await?;
 # Ok(())}
 ```
 
-At the end, close the file.
+Close the file when you are done:
 
 ```rust,no_run
 # use smb::*;
@@ -107,29 +111,36 @@ file.close().await?;
 
 ## Feature flags
 
-| Type | Algorithm | Async | Multi-threaded | Single-threaded | Feature Name |
-| --- | --- | --- | --- | --- | --- |
-| Authentication | Kerberos | ✅ | ✅ | ✅ | `kerberos` |
-| Transport | QUIC | ✅ | ❌ | ❌ | `quic` |
-| **Signing** | * | | | | `sign` |
-| Signing | HMAC_SHA256 | ✅ | ✅ | ✅ | `sign_hmac` |
-| Signing | AES-128-GCM | ✅ | ✅ | ✅ | `sign_gmac` |
-| Signing | AES-128-CCM | ✅ | ✅ | ✅ | `sign_cmac` |
-| **Encryption** | * | | | | `encrypt` |
-| Encryption | AES-128-CCM | ✅ | ✅ | ✅ | `encrypt_aes128ccm` |
-| Encryption | AES-128-GCM | ✅ | ✅ | ✅ | `encrypt_aes128gcm` |
-| Encryption | AES-256-CCM | ✅ | ✅ | ✅ | `encrypt_aes256ccm` |
-| Encryption | AES-256-GCM | ✅ | ✅ | ✅ | `encrypt_aes256gcm` |
-| **Compression** | * | | | | `compress` |
-| Compression | LZ4 | ✅ | ✅ | ✅ | `compress_lz4` |
-| Compression | Pattern_V1 | 🟡 | 🟡 | 🟡 | `compress_pattern_v1`* |
-| Compression | LZNT1/LZ77/+Huffman | ❌ | ❌ | ❌ | - |
+Enable exactly one threading model: `async` (default), `multi_threaded`, or `single_threaded`.
+See [Threading models](docs::threading_models).
 
-* The Pattern_V1 compression algorithm currently supports in-bound decompression only.
+The other features work with every threading model, unless noted otherwise:
 
-## Advanced documentation
+| Feature | Default | What it adds |
+| --- | --- | --- |
+| **`sign`** | Yes | All the signing algorithms below |
+| `sign_hmac` | Yes | HMAC-SHA256 |
+| `sign_cmac` | Yes | AES-128-CMAC |
+| `sign_gmac` | Yes | AES-128-GMAC |
+| **`encrypt`** | Yes | All the encryption algorithms below |
+| `encrypt_aes128ccm` | Yes | AES-128-CCM |
+| `encrypt_aes128gcm` | Yes | AES-128-GCM |
+| `encrypt_aes256ccm` | Yes | AES-256-CCM |
+| `encrypt_aes256gcm` | Yes | AES-256-GCM |
+| **`compress`** | Yes | All the compression algorithms below |
+| `compress_lz4` | Yes | LZ4 |
+| `compress_pattern_v1` | Yes | Pattern_V1, for decompression only |
+| `netbios-transport` | Yes | SMB over NetBIOS (port 139) |
+| `quic` | No | SMB over QUIC (port 443); `async` only |
+| `kerberos` | No | Kerberos authentication |
+| `posix` | No | SMB3 POSIX extensions |
+| `std-fs-impls` | Yes | Copying to and from local files (`std::fs::File` or `tokio::fs::File`) |
+
+The LZNT1, LZ77, and LZ77+Huffman compression algorithms are not supported. The `rdma` feature is experimental, and
+[does not build at the moment](https://github.com/afiffon/smb-rs/blob/main/crates/smb-transport/README.rdma.md).
+
+## Learn more
 <!-- markdownlint-disable reference-links-images -->
-* [Switching between threading models][docs::threading_models]
-
-* [Performing parallel file operations][docs::parallelize]
+* [Threading models][docs::threading_models]: choose between async, multi-threaded, and single-threaded.
+* [Parallel operations][docs::parallelize]: get the most out of your network.
 <!-- markdownlint-enable reference-links-images -->
