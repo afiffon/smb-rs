@@ -7,8 +7,11 @@ use crate::{
     msg_handler::{OutgoingMessage, ReceiveOptions, UNSOLICITED_MESSAGE_ID},
 };
 use binrw::BinWrite;
-use smb_msg::{Command, EncryptedHeader, Header, HeaderFlags, Status};
-use smb_transport::{SmbTransport, TcpTransport};
+use smb_msg::{
+    Command, EchoResponse, EncryptedHeader, EncryptedMessage, Notification, NotifySessionClosed,
+    PlainResponse, ResponseContent, ServerToClientNotification,
+};
+use smb_transport::{SmbTcpMessageHeader, SmbTransport, TcpTransport};
 use std::{
     io::{Cursor, Write},
     net::{SocketAddr, TcpListener},
@@ -62,105 +65,87 @@ pub(crate) fn finish<T>(pending: Pending<T>, what: &str) -> T {
         .unwrap_or_else(|_| panic!("{what} did not return within {LIMIT:?}"))
 }
 
-/// The header of a plain, unsigned, successful SMB2 response (SERVER_TO_REDIR, MS-SMB2
-/// 2.2.1.2) with the given fields.
-pub(crate) fn response_header(command: Command, message_id: u64, session_id: u64) -> Header {
-    Header {
-        credit_charge: 0,
-        status: Status::Success as u32,
-        command,
-        credit_request: 1,
-        flags: HeaderFlags::new().with_server_to_redir(true),
-        next_command: 0,
+/// A plain, unsigned, successful SMB2 response (SERVER_TO_REDIR, MS-SMB2 2.2.1.2) with the
+/// given header fields and content.
+pub(crate) fn response(
+    command: Command,
+    message_id: u64,
+    session_id: u64,
+    content: impl Into<ResponseContent>,
+) -> PlainResponse {
+    let mut response = PlainResponse::new_with_command(content.into(), command);
+    response.header.credit_request = 1;
+    response.header.flags.set_server_to_redir(true);
+    response.header.message_id = message_id;
+    response.header.session_id = session_id;
+    response
+}
+
+/// A [`response`] to an SMB2 ECHO request.
+pub(crate) fn echo(message_id: u64, session_id: u64) -> PlainResponse {
+    response(
+        Command::Echo,
         message_id,
-        tree_id: Some(0),
-        async_id: None,
         session_id,
-        signature: 0,
-    }
+        EchoResponse::default(),
+    )
 }
 
-/// An SMB2 message: `header`, then `body`, without its transport header.
-pub(crate) fn message(header: &Header, body: &[u8]) -> Vec<u8> {
-    let mut smb = Vec::new();
-    header.write(&mut Cursor::new(&mut smb)).unwrap();
-    smb.extend_from_slice(body);
-    smb
+/// The bytes of an SMB2 message, without its transport header.
+pub(crate) fn message<T>(message: &T) -> Vec<u8>
+where
+    T: for<'a> BinWrite<Args<'a> = ()>,
+{
+    let mut smb = Cursor::new(Vec::new());
+    message.write_le(&mut smb).unwrap();
+    smb.into_inner()
 }
 
-/// A plain, unsigned SMB2 response (SERVER_TO_REDIR) with the given header fields and body,
-/// without its transport header.
-pub(crate) fn plain_response(
-    command: Command,
-    message_id: u64,
-    session_id: u64,
-    body: &[u8],
-) -> Vec<u8> {
-    message(&response_header(command, message_id, session_id), body)
-}
-
-/// Like [`plain_response`], but marked as signed (SMB2_FLAGS_SIGNED, MS-SMB2 2.2.1) with
-/// a garbage signature, which no key verifies.
-#[cfg_attr(not(feature = "sign_cmac"), allow(dead_code))]
-pub(crate) fn badly_signed_response(
-    command: Command,
-    message_id: u64,
-    session_id: u64,
-    body: &[u8],
-) -> Vec<u8> {
-    let mut header = response_header(command, message_id, session_id);
-    header.flags.set_signed(true);
-    header.signature = u128::from_le_bytes([0x55; 16]);
-    message(&header, body)
-}
-
-/// Prefixes an SMB2 message with its 4-byte transport header.
+/// The bytes of an SMB2 message, with its transport header.
 pub(crate) fn frame(smb: Vec<u8>) -> Vec<u8> {
-    let mut framed = (smb.len() as u32).to_be_bytes().to_vec();
+    let mut framed = Cursor::new(Vec::new());
+    SmbTcpMessageHeader {
+        stream_protocol_length: smb.len() as u32,
+    }
+    .write(&mut framed)
+    .unwrap();
+    let mut framed = framed.into_inner();
     framed.extend_from_slice(&smb);
     framed
 }
 
-/// A plain SMB2 ECHO response body (MS-SMB2 2.2.29): StructureSize 4, Reserved.
-/// smb-msg writes response bodies only with its `server` feature.
-pub(crate) const ECHO_BODY: [u8; 4] = [4, 0, 0, 0];
-
-/// A plain, unsigned SMB2 ECHO response with the given message id, framed with its
-/// 4-byte transport header.
+/// A framed [`echo`] response outside any session.
 pub(crate) fn echo_response(message_id: u64) -> Vec<u8> {
-    frame(plain_response(Command::Echo, message_id, 0, &ECHO_BODY))
+    frame(message(&echo(message_id, 0)))
 }
 
 /// A plain, unsigned SERVER_TO_CLIENT_NOTIFICATION of type SmbNotifySessionClosed
 /// (MS-SMB2 2.2.44) for `session_id`, with [`UNSOLICITED_MESSAGE_ID`], unframed.
 pub(crate) fn session_closed_notification(session_id: u64) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&12u16.to_le_bytes()); // StructureSize
-    body.extend_from_slice(&0u16.to_le_bytes()); // Reserved
-    body.extend_from_slice(&0u32.to_le_bytes()); // NotificationType: SmbNotifySessionClosed
-    body.extend_from_slice(&0u32.to_le_bytes()); // SMB2_NOTIFY_SESSION_CLOSED.Reserved
-    plain_response(
+    let notification = ServerToClientNotification {
+        notification: Notification::NotifySessionClosed(NotifySessionClosed {}),
+    };
+    message(&response(
         Command::ServerToClientNotification,
         UNSOLICITED_MESSAGE_ID,
         session_id,
-        &body,
-    )
+        ResponseContent::ServerToClientNotification(notification),
+    ))
 }
 
 /// A framed SMB2 TRANSFORM_HEADER message (MS-SMB2 2.2.41) for `session_id`, whose
 /// signature and payload are garbage: no keys can decrypt it.
 pub(crate) fn transform_message(session_id: u64) -> Vec<u8> {
-    let payload = [0xaa; 68];
-    let header = EncryptedHeader {
-        signature: u128::from_le_bytes([0x55; 16]),
-        nonce: [0x33; 16],
-        original_message_size: payload.len() as u32,
-        session_id,
-    };
-    let mut smb = Vec::new();
-    header.write(&mut Cursor::new(&mut smb)).unwrap();
-    smb.extend_from_slice(&payload);
-    frame(smb)
+    let encrypted_message = vec![0xaa; 68];
+    frame(message(&EncryptedMessage {
+        header: EncryptedHeader {
+            signature: u128::from_le_bytes([0x55; 16]),
+            nonce: [0x33; 16],
+            original_message_size: encrypted_message.len() as u32,
+            session_id,
+        },
+        encrypted_message,
+    }))
 }
 
 /// One step of a loopback server's script. See [`serve`].
@@ -389,16 +374,15 @@ async fn bad_signature_drops_the_connection_by_default() {
         transformer::tests::{conn_info, signing_session},
     };
     const SESSION: u64 = 0x10;
+    // Marked as signed (MS-SMB2 2.2.1), with a signature no key verifies.
+    let mut badly_signed = echo(1, SESSION);
+    badly_signed.header.flags.set_signed(true);
+    badly_signed.header.signature = u128::from_le_bytes([0x55; 16]);
     let addr = serve(vec![
         // Lets the test register the session before the worker reads.
         Step::Pause(Duration::from_millis(500)),
-        Step::Write(frame(badly_signed_response(
-            Command::Echo,
-            1,
-            SESSION,
-            &ECHO_BODY,
-        ))),
-        Step::Write(frame(plain_response(Command::Echo, 2, SESSION, &ECHO_BODY))),
+        Step::Write(frame(message(&badly_signed))),
+        Step::Write(frame(message(&echo(2, SESSION)))),
         Step::Pause(Duration::from_secs(10)),
     ]);
     let worker = start_worker(addr).await;

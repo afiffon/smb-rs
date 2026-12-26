@@ -416,10 +416,7 @@ mod tests {
             },
             worker::{
                 Worker, WorkerImpl,
-                tests::{
-                    ECHO_BODY, Step, plain_response, serve, session_closed_notification,
-                    start_worker,
-                },
+                tests::{Step, echo, message, serve, session_closed_notification, start_worker},
             },
         },
         msg_handler::{IncomingMessage, MessageHandler, OutgoingMessage},
@@ -432,6 +429,15 @@ mod tests {
     async fn incoming(message: Vec<u8>) -> IncomingMessage {
         let incoming = Transformer::default().transform_incoming(message).await;
         incoming.unwrap()
+    }
+
+    /// The body of a SESSION_SETUP response, with a one-byte security buffer.
+    #[cfg(all(feature = "encrypt_aes128ccm", feature = "sign_cmac"))]
+    fn setup_body() -> smb_msg::SessionSetupResponse {
+        smb_msg::SessionSetupResponse {
+            session_flags: SessionFlags::new(),
+            buffer: vec![0xaa],
+        }
     }
 
     /// What a check of an incoming message ends with.
@@ -492,7 +498,7 @@ mod tests {
         worker.negotaite_complete(&info).await.unwrap();
         let upstream = handler_for_test(worker.clone());
         let signed = SessionFlags::new();
-        let echo = |session_id| plain_response(Command::Echo, 1, session_id, &ECHO_BODY);
+        let echo = |session_id| message(&echo(1, session_id));
 
         #[rustfmt::skip]
         #[cfg_attr(not(feature = "encrypt_aes128ccm"), allow(unused_mut))]
@@ -641,15 +647,11 @@ mod tests {
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn binding_response_on_an_encrypting_session_must_be_signed() {
         use crate::connection::{
-            transformer::tests::session_with_channel,
-            worker::tests::{message, response_header},
+            transformer::tests::session_with_channel, worker::tests::response,
         };
         use smb_msg::Status;
         use smb_transport::IoVec;
         const SESSION: u64 = 0x32;
-        // An SMB2 SESSION_SETUP response body (MS-SMB2 2.2.6): StructureSize 9, no flags,
-        // a one-byte security buffer at offset 72.
-        const SETUP_BODY: [u8; 9] = [9, 0, 0, 0, 72, 0, 1, 0, 0xaa];
         let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
         let info = conn_info(SigningMode::Required);
         worker.negotaite_complete(&info).await.unwrap();
@@ -677,13 +679,13 @@ mod tests {
             ("unsigned interim reply", more, false, Outcome::Unsigned(Command::SessionSetup)),
         ];
         for (message_id, (name, status, signed, expected)) in (1..).zip(cases) {
-            let mut header = response_header(Command::SessionSetup, message_id, SESSION);
-            header.status = status;
-            header.flags.set_signed(signed);
-            let mut raw = IoVec::from(message(&header, &SETUP_BODY));
+            let mut reply = response(Command::SessionSetup, message_id, SESSION, setup_body());
+            reply.header.status = status;
+            reply.header.flags.set_signed(signed);
+            let mut raw = IoVec::from(message(&reply));
             if signed {
                 let mut signer = signer.clone();
-                signer.sign_message(&mut header, &mut raw).unwrap();
+                signer.sign_message(&mut reply.header, &mut raw).unwrap();
             }
             let reply = worker
                 .transformer()
@@ -711,13 +713,9 @@ mod tests {
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn setup_response_outside_a_binding_is_a_violation() {
         use crate::connection::{
-            transformer::tests::session_with_channel,
-            worker::tests::{message, response_header},
+            transformer::tests::session_with_channel, worker::tests::response,
         };
         use smb_transport::IoVec;
-        // An SMB2 SESSION_SETUP response body (MS-SMB2 2.2.6): StructureSize 9, no flags,
-        // a one-byte security buffer at offset 72.
-        const SETUP_BODY: [u8; 9] = [9, 0, 0, 0, 72, 0, 1, 0, 0xaa];
         let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
         let info = conn_info(SigningMode::Required);
         worker.negotaite_complete(&info).await.unwrap();
@@ -734,13 +732,13 @@ mod tests {
             let session = session_with_channel(session_id, flags, &info);
             worker.session_started(&session).await.unwrap();
             let channel = ChannelMessageHandler::new(session_id, 1, &upstream, &session);
-            let mut header = response_header(Command::SessionSetup, 1, session_id);
-            header.flags.set_signed(signed);
-            let mut raw = IoVec::from(message(&header, &SETUP_BODY));
+            let mut reply = response(Command::SessionSetup, 1, session_id, setup_body());
+            reply.header.flags.set_signed(signed);
+            let mut raw = IoVec::from(message(&reply));
             if signed {
                 let state = session.read().await.unwrap();
                 let mut signer = state.channel.as_ref().unwrap().signer().unwrap().clone();
-                signer.sign_message(&mut header, &mut raw).unwrap();
+                signer.sign_message(&mut reply.header, &mut raw).unwrap();
             }
             let reply = worker
                 .transformer()
@@ -807,11 +805,11 @@ mod tests {
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn unsigned_setup_failure_reply_by_signing_mode() {
         use crate::{
-            connection::worker::tests::{message, response_header},
+            connection::worker::tests::response,
             session::{SessionAndChannel, SessionInfo},
             sync_helpers::RwLock,
         };
-        use smb_msg::Status;
+        use smb_msg::{ErrorResponse, Status};
         use std::sync::Arc;
         let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
         worker
@@ -819,8 +817,6 @@ mod tests {
             .await
             .unwrap();
         let upstream = handler_for_test(worker.clone());
-        // An SMB2 ERROR response body (MS-SMB2 2.2.2): StructureSize 9, no error data.
-        const ERROR_BODY: [u8; 9] = [9, 0, 0, 0, 0, 0, 0, 0, 0];
         let rejected = Outcome::Unsigned(Command::SessionSetup);
 
         #[rustfmt::skip]
@@ -842,9 +838,10 @@ mod tests {
             let channel = ChannelMessageHandler::make_for_setup(&session, &upstream, false)
                 .await
                 .unwrap();
-            let mut header = response_header(Command::SessionSetup, 1, session_id);
-            header.status = Status::LogonFailure as u32;
-            let reply = incoming(message(&header, &ERROR_BODY)).await;
+            let error = ErrorResponse { error_data: vec![] };
+            let mut reply = response(Command::SessionSetup, 1, session_id, error);
+            reply.header.status = Status::LogonFailure as u32;
+            let reply = incoming(message(&reply)).await;
 
             let result = channel._verify_protection(&reply).await;
             let actual =
@@ -870,7 +867,7 @@ mod tests {
             .unwrap();
         let upstream = handler_for_test(worker.clone());
         let named = SessionFlags::new();
-        let echo = |session_id| plain_response(Command::Echo, 1, session_id, &ECHO_BODY);
+        let echo = |session_id| message(&echo(1, session_id));
         let unsigned = Outcome::Unsigned(Command::Echo);
 
         #[rustfmt::skip]

@@ -864,10 +864,13 @@ impl Drop for ConnectionMessageHandler {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::worker::{WorkerImpl, tests::start_worker};
+    use super::worker::{
+        WorkerImpl,
+        tests::{frame, message, response, start_worker},
+    };
     use super::{Connection, ConnectionConfig, ConnectionMessageHandler, SigningMode};
     use crate::{Error, msg_handler::HandlerReference};
-    use smb_dtyp::Guid;
+    use smb_dtyp::{Guid, binrw_util::prelude::FileTime};
     use smb_fscc::QueryDirectoryInfoClass;
     use smb_msg::*;
     use std::{
@@ -904,35 +907,21 @@ pub(crate) mod tests {
 
     /// The SMB2 NEGOTIATE response a server sends to a multi-protocol (SMB1) negotiate
     /// request, framed with its 4-byte transport header (MS-SMB2 3.3.5.3.1).
-    ///
-    /// The body is the captured response in `smb_msg::negotiate`'s tests, with its
-    /// DialectRevision set to the 0x02FF wildcard, no negotiate contexts (they exist only
-    /// for 3.1.1), and the contexts cut off after the security buffer.
     fn smb2_wildcard_negotiate_response() -> Vec<u8> {
-        const BODY: &str = "41000100ff020000b921f8e01507aa41be3867febf5e2e112f00000000\
-            0080000000800000008000a876d878c569db01000000000000000080002a00b0000000602806\
-            062b0601050502a01e301ca01a3018060a2b06010401823702021e060a2b0601040182370202\
-            0a";
-        let mut smb = Vec::new();
-        smb.extend_from_slice(b"\xfeSMB");
-        smb.extend_from_slice(&64u16.to_le_bytes()); // StructureSize
-        smb.extend_from_slice(&0u16.to_le_bytes()); // CreditCharge
-        smb.extend_from_slice(&0u32.to_le_bytes()); // Status: success
-        smb.extend_from_slice(&0u16.to_le_bytes()); // Command: NEGOTIATE
-        smb.extend_from_slice(&1u16.to_le_bytes()); // CreditResponse
-        smb.extend_from_slice(&1u32.to_le_bytes()); // Flags: SERVER_TO_REDIR
-        smb.extend_from_slice(&0u32.to_le_bytes()); // NextCommand
-        smb.extend_from_slice(&0u64.to_le_bytes()); // MessageId
-        smb.extend_from_slice(&[0; 4 + 4 + 8 + 16]); // Reserved, TreeId, SessionId, Signature
-        smb.extend(
-            (0..BODY.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&BODY[i..i + 2], 16).expect("BODY is valid hex")),
-        );
-
-        let mut framed = (smb.len() as u32).to_be_bytes().to_vec();
-        framed.extend_from_slice(&smb);
-        framed
+        let negotiate = NegotiateResponse {
+            security_mode: NegotiateSecurityMode::new().with_signing_enabled(true),
+            dialect_revision: NegotiateDialect::Smb02Wildcard,
+            server_guid: Guid::MAX,
+            capabilities: GlobalCapabilities::new(),
+            max_transact_size: 0x800000,
+            max_read_size: 0x800000,
+            max_write_size: 0x800000,
+            system_time: FileTime::ZERO,
+            server_start_time: FileTime::ZERO,
+            buffer: vec![],
+            negotiate_context_list: None,
+        };
+        frame(message(&response(Command::Negotiate, 0, 0, negotiate)))
     }
 
     /// Reads one framed message, so closing the socket later does not reset it.
@@ -1180,10 +1169,7 @@ pub(crate) mod tests {
                 transformer::tests::{conn_info, has_session, ready_session},
                 worker::{
                     Worker,
-                    tests::{
-                        Step, echo_response, frame, serve, session_closed_notification,
-                        start_worker,
-                    },
+                    tests::{Step, echo_response, serve, session_closed_notification},
                 },
             },
             msg_handler::{OutgoingMessage, ReceiveOptions},

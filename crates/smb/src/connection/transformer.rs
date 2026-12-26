@@ -684,15 +684,14 @@ pub(crate) mod tests {
     async fn encrypted_message_session_checks() {
         use crate::{
             Error, SecurityViolation,
-            connection::worker::tests::{ECHO_BODY, plain_response},
+            connection::worker::tests::{echo, message},
         };
-        use smb_msg::Command;
         const SESSION: u64 = 0x10;
         const OTHER: u64 = 0x20;
         let info = conn_info(SigningMode::Enabled);
         let session = ready_session(SESSION, SessionFlags::new().with_encrypt_data(true), &info);
         let transformer = transformer_with(&info, &[&session]).await;
-        let echo = |session_id| plain_response(Command::Echo, 7, session_id, &ECHO_BODY);
+        let echo = |session_id| message(&echo(7, session_id));
         let tampered = {
             let mut message = server_encrypt(&info, SESSION, echo(SESSION));
             *message.last_mut().unwrap() ^= 1;
