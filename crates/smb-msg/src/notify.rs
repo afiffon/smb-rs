@@ -130,6 +130,7 @@ pub struct ChangeNotifyResponse {
 pub struct ServerToClientNotification {
     /// Size of the SMB2_SERVER_TO_CLIENT_NOTIFICATION structure.
     #[br(temp)]
+    // The fields below and this one, in the layout of MS-SMB2 2.2.44.1: 2 + 2 + 4 + 4 bytes.
     #[bw(calc = 12)]
     _structure_size: u16,
     reserved: u16,
