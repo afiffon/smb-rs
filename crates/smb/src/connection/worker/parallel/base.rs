@@ -47,6 +47,7 @@ where
 
     /// A flag that indicates whether the worker is stopped.
     stopped: AtomicBool,
+    credits: std::sync::OnceLock<Arc<Semaphore>>,
     /// The current timeout configured for the worker.
     timeout: AtomicU64,
 }
@@ -64,6 +65,7 @@ where
     pub awaiting: HashMap<u64, T::AwaitingNotifier>,
     /// Stores the pending messages, waiting to be receive()-d.
     pub pending: HashMap<u64, crate::Result<IncomingMessage>>,
+    adaptive: std::collections::HashSet<u64>,
 }
 
 impl<T> WorkerAwaitState<T>
@@ -71,10 +73,18 @@ where
     T: MultiWorkerBackend,
     T::AwaitingNotifier: std::fmt::Debug,
 {
+    fn delivering(&mut self, id: u64, result: &crate::Result<IncomingMessage>) {
+        if !matches!(result, Ok(m) if m.message.header.status == smb_msg::Status::Pending as u32 && m.message.header.flags.async_command())
+        {
+            self.adaptive.remove(&id);
+        }
+    }
+
     fn new() -> Self {
         Self {
             awaiting: HashMap::new(),
             pending: HashMap::new(),
+            adaptive: Default::default(),
         }
     }
 }
@@ -85,6 +95,29 @@ where
     T: MultiWorkerBackend + std::fmt::Debug,
     T::AwaitingNotifier: std::fmt::Debug,
 {
+    pub(crate) async fn track_adaptive(&self, id: u64) -> crate::Result<()> {
+        let mut state = self.state.lock().await?;
+        if self.stopped() {
+            return Err(Error::ConnectionStopped);
+        }
+        state.adaptive.insert(id);
+        Ok(())
+    }
+
+    pub(crate) fn watch_credits(&self, credits: Arc<Semaphore>) {
+        let credits = self.credits.get_or_init(|| credits);
+        if self.stopped() {
+            credits.close();
+        }
+    }
+
+    pub(crate) fn mark_stopped(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(credits) = self.credits.get() {
+            credits.close();
+        }
+    }
+
     /// Returns whether the worker is stopped.
     pub fn stopped(&self) -> bool {
         self.stopped.load(std::sync::atomic::Ordering::SeqCst)
@@ -153,10 +186,37 @@ where
 
         // Update the state: If awaited, wake up the task. Else, store it.
         let mut state = self.state.lock().await?;
+        let msg = if state.adaptive.contains(&msg_id) {
+            match state.pending.remove(&msg_id) {
+                Some(Ok(early)) => msg.and_then(|mut next| {
+                    let first = &early.message.header;
+                    let later = &mut next.message.header;
+                    if first.status != smb_msg::Status::Pending as u32
+                        || first.async_id.unwrap_or(0) == 0
+                        || first.async_id != later.async_id
+                        || !later.flags.async_command()
+                        || first.session_id != later.session_id
+                        || first.command != later.command
+                    {
+                        return Err(Error::InvalidMessage("Mismatched pending response".into()));
+                    }
+                    // A detached receiver may not have polled yet. Preserve the interim
+                    // grant in the buffered reply, leaving credit accounting to receive.
+                    later.credit_request =
+                        later.credit_request.saturating_add(first.credit_request);
+                    Ok(next)
+                }),
+                Some(Err(error)) => Err(error),
+                None => msg,
+            }
+        } else {
+            msg
+        };
         let message_waiter = state.awaiting.remove(&msg_id);
         match message_waiter {
             Some(tx) => {
                 log::trace!("Waking up awaiting task for key {msg_id}.");
+                state.delivering(msg_id, &msg);
                 T::send_notify(tx, msg)?;
             }
             None => {
@@ -179,14 +239,15 @@ where
     pub(crate) async fn stop_and_fail_waiters(&self) {
         match self.state.lock().await {
             Ok(mut state) => {
-                self.stopped.store(true, Ordering::SeqCst);
+                self.mark_stopped();
+                state.adaptive.clear();
                 for (msg_id, tx) in state.awaiting.drain() {
                     if let Err(e) = T::send_notify(tx, Err(Error::ConnectionStopped)) {
                         log::debug!("Waiter for message {msg_id} already gone: {e}");
                     }
                 }
             }
-            Err(_) => self.stopped.store(true, Ordering::SeqCst),
+            Err(_) => self.mark_stopped(),
         }
     }
 
@@ -233,6 +294,7 @@ where
             notify_messages_channel: Default::default(),
             sender: tx,
             stopped: AtomicBool::new(false),
+            credits: Default::default(),
             timeout: AtomicU64::new(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
         });
 
@@ -297,6 +359,7 @@ where
                     "Message with ID {} is already received, remove from pending.",
                     options.msg_id
                 );
+                state.delivering(options.msg_id, &data);
                 return data;
             }
             if self.stopped() {
@@ -376,6 +439,7 @@ pub(crate) mod tests {
             notify_messages_channel: Default::default(),
             sender,
             stopped: AtomicBool::new(false),
+            credits: Default::default(),
             timeout: AtomicU64::new(0),
         }
     }

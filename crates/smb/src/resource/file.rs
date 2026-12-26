@@ -69,7 +69,33 @@ impl File {
         channel: Option<u32>,
         unbuffered: bool,
     ) -> std::io::Result<usize> {
-        Ok(self.read_block_inner(buf, pos, channel, unbuffered).await?)
+        Ok(self
+            .read_block_inner(buf, pos, channel, unbuffered, false)
+            .await?)
+    }
+
+    /// Reads once, up to the negotiated limit and credits reserved on the selected channel.
+    /// A short read need not mean EOF. Advance only by the returned byte count.
+    /// Dropping the future after dispatch leaves the receiver running. An uncertain
+    /// dispatch or lost response retires the channel, including other operations on it.
+    pub async fn read_block_adaptive(
+        &self,
+        buf: &mut [u8],
+        pos: u64,
+        channel: Option<u32>,
+        unbuffered: bool,
+    ) -> std::io::Result<usize> {
+        Self::check_range(pos, buf.len())?;
+        Ok(self
+            .read_block_inner(buf, pos, channel, unbuffered, true)
+            .await?)
+    }
+
+    fn check_range(pos: u64, length: usize) -> std::io::Result<()> {
+        pos.checked_add(length as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "File range overflows")
+        })?;
+        Ok(())
     }
 
     // Keep SMB errors intact until the std::io adapter boundary.
@@ -79,6 +105,7 @@ impl File {
         pos: u64,
         channel: Option<u32>,
         unbuffered: bool,
+        adaptive: bool,
     ) -> crate::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -105,7 +132,11 @@ impl File {
         let request = OutgoingMessage::new(
             ReadRequest {
                 flags,
-                length: buf.len() as u32,
+                length: if adaptive {
+                    u32::try_from(buf.len()).unwrap_or(u32::MAX)
+                } else {
+                    buf.len() as u32
+                },
                 offset: pos,
                 file_id: self.handle.file_id()?,
                 minimum_count: 1,
@@ -114,11 +145,20 @@ impl File {
         )
         .with_channel_id(channel);
 
-        let response = self
-            .handle
-            .sendo_recvo(request, ReceiveOptions::default().with_allow_async(true))
-            .await;
-        let response = match response {
+        let response = if adaptive {
+            self.handle
+                .handler
+                .upstream
+                .handler
+                .adaptive_io(request, None)
+                .await
+        } else {
+            self.handle
+                .sendo_recvo(request, ReceiveOptions::default().with_allow_async(true))
+                .await
+                .map(|response| (response, buf.len()))
+        };
+        let (response, requested) = match response {
             Ok(response) => response,
             Err(Error::UnexpectedMessageStatus(Status::U32_END_OF_FILE))
             | Err(Error::ReceivedErrorMessage(Status::U32_END_OF_FILE, _)) => return Ok(0),
@@ -132,15 +172,18 @@ impl File {
             self.handle.name()
         );
 
-        if actual_read_length > buf.len() {
+        Self::copy_read(buf, &content.buffer, requested)
+    }
+
+    fn copy_read(buf: &mut [u8], data: &[u8], requested: usize) -> crate::Result<usize> {
+        if data.len() > requested {
             return Err(Error::InvalidReadCount {
-                read: actual_read_length,
-                requested: buf.len(),
+                read: data.len(),
+                requested,
             });
         }
-        buf[..actual_read_length].copy_from_slice(&content.buffer);
-
-        Ok(actual_read_length)
+        buf[..data.len()].copy_from_slice(data);
+        Ok(data.len())
     }
 
     /// Write a block of data to an opened file.
@@ -175,6 +218,34 @@ impl File {
         buf: Arc<[u8]>,
         pos: u64,
         channel: Option<u32>,
+    ) -> std::io::Result<usize> {
+        self.write_inner(&buf, pos, channel, Some(buf.clone()))
+            .await
+    }
+
+    /// Writes a single prefix limited by the selected channel's negotiated maximum
+    /// and reserved credits. Only the transmitted prefix is copied. A short write
+    /// is returned as-is. No replay occurs, even when the outcome is uncertain.
+    /// Dropping the future after dispatch leaves the receiver running. An uncertain
+    /// dispatch or lost response retires the channel, including other operations on it.
+    pub async fn write_block_adaptive(
+        &self,
+        buf: &[u8],
+        pos: u64,
+        channel: Option<u32>,
+    ) -> std::io::Result<usize> {
+        if pos != u64::MAX {
+            Self::check_range(pos, buf.len())?;
+        }
+        self.write_inner(buf, pos, channel, None).await
+    }
+
+    async fn write_inner(
+        &self,
+        buf: &[u8],
+        pos: u64,
+        channel: Option<u32>,
+        shared: Option<Arc<[u8]>>,
     ) -> std::io::Result<usize> {
         #[cfg(feature = "posix")]
         let posix_append = self
@@ -226,44 +297,63 @@ impl File {
                 pos,
                 self.handle.file_id().map_err(std::io::Error::other)?,
                 WriteFlags::new(),
-                buf.len() as u32,
+                if shared.is_none() {
+                    u32::try_from(buf.len()).unwrap_or(u32::MAX)
+                } else {
+                    buf.len() as u32
+                },
             )
             .into(),
         )
-        .with_additional_data(Arc::clone(&buf))
         .with_channel_id(channel);
 
-        let response = self
-            .handle
-            .sendo_recvo(outgoing, ReceiveOptions::default().with_allow_async(true))
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let (response, requested) = if let Some(shared) = shared {
+            self.handle
+                .sendo_recvo(
+                    outgoing.with_additional_data(shared),
+                    ReceiveOptions::default().with_allow_async(true),
+                )
+                .await
+                .map(|response| (response, buf.len()))
+        } else {
+            self.handle
+                .handler
+                .upstream
+                .handler
+                .adaptive_io(outgoing, Some(buf))
+                .await
+        }
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
 
         let content = response
             .message
             .content
             .to_write()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        // MS-SMB2 2.2.22: `Count` is the number of bytes written, so it can't exceed the
-        // `Length` that was sent. A smaller count is a partial write, which callers such as
-        // `std::io::Write::write_all` retry; they also slice their buffer by the count, which
-        // would panic if it were larger.
-        if content.count as usize > buf.len() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                Error::InvalidWriteCount {
-                    written: content.count,
-                    requested: buf.len(),
-                },
-            ));
-        }
-        let actual_written_length = content.count as usize;
+        let actual_written_length = Self::checked_write_count(content.count, requested)?;
         log::debug!(
             "Wrote {} bytes to {}.",
             actual_written_length,
             self.handle.name()
         );
         Ok(actual_written_length)
+    }
+
+    fn checked_write_count(count: u32, requested: usize) -> std::io::Result<usize> {
+        // MS-SMB2 2.2.22: `Count` is the number of bytes written, so it can't exceed the
+        // `Length` that was sent. A smaller count is a partial write, which callers such as
+        // `std::io::Write::write_all` retry; they also slice their buffer by the count, which
+        // would panic if it were larger.
+        if count as usize > requested {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                Error::InvalidWriteCount {
+                    written: count,
+                    requested,
+                },
+            ));
+        }
+        Ok(count as usize)
     }
 
     /// Sends a flush request to the server to flush the file.
@@ -420,7 +510,8 @@ impl ReadAtChannel for File {
         offset: u64,
         channel: Option<u32>,
     ) -> crate::Result<usize> {
-        self.read_block_inner(buf, offset, channel, false).await
+        self.read_block_inner(buf, offset, channel, false, false)
+            .await
     }
 }
 
@@ -518,5 +609,49 @@ mod tests {
         assert_eq!(file.stream_position().unwrap(), 0);
         // An end of file of 2^63 or more must not wrap to a negative value.
         assert_eq!(file.seek(SeekFrom::End(-1)).unwrap(), u64::MAX - 1);
+    }
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::File;
+    use crate::resource::tests::closed_handle_for_test;
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn adaptive_empty_buffers_do_not_dispatch_and_invalid_offsets_fail() {
+        let file = File::new(closed_handle_for_test("empty").await, 0);
+        let actual = file
+            .read_block_adaptive(&mut [], 0, None, false)
+            .await
+            .unwrap();
+        assert_eq!(actual, 0);
+        let actual = file.write_block_adaptive(&[], 0, None).await.unwrap();
+        assert_eq!(actual, 0);
+        let actual = file
+            .read_block_adaptive(&mut [0; 2], u64::MAX - 1, None, false)
+            .await
+            .unwrap_err()
+            .kind();
+        assert_eq!(actual, std::io::ErrorKind::InvalidInput);
+        let actual = file
+            .write_block_adaptive(&[0; 2], u64::MAX - 1, None)
+            .await
+            .unwrap_err()
+            .kind();
+        assert_eq!(actual, std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn adaptive_counts_are_bounded_by_sent_length() {
+        assert_eq!(File::checked_write_count(0, 4).unwrap(), 0);
+        assert_eq!(File::checked_write_count(2, 4).unwrap(), 2);
+        assert_eq!(
+            File::checked_write_count(5, 4).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let mut buf = [0; 8];
+        assert!(File::copy_read(&mut buf, &[1; 5], 4).is_err());
+        assert_eq!(File::copy_read(&mut buf, &[1; 2], 4).unwrap(), 2);
+        assert_eq!(buf, [1, 1, 0, 0, 0, 0, 0, 0]);
     }
 }

@@ -227,18 +227,16 @@ impl ChannelMessageHandler {
         self.session_id
     }
 
-    pub fn channel_id(&self) -> u32 {
-        self.channel_id
+    pub(crate) async fn send_adaptive(
+        &self,
+        mut msg: OutgoingMessage,
+        data: Option<&[u8]>,
+    ) -> crate::Result<crate::connection::Dispatched> {
+        self.prepare_outgoing(&mut msg).await?;
+        self.upstream.send_adaptive(msg, data).await
     }
 
-    pub fn session_state(&self) -> &Arc<RwLock<SessionAndChannel>> {
-        &self.session_state
-    }
-}
-
-#[maybe_async(AFIT)]
-impl MessageHandler for ChannelMessageHandler {
-    async fn sendo(&self, mut msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
+    async fn prepare_outgoing(&self, msg: &mut OutgoingMessage) -> crate::Result<()> {
         {
             let session = self.session_state.read().await?;
             let session = session.session.read().await?;
@@ -268,6 +266,22 @@ impl MessageHandler for ChannelMessageHandler {
             }
         }
         msg.message.header.session_id = self.session_id;
+        Ok(())
+    }
+
+    pub fn channel_id(&self) -> u32 {
+        self.channel_id
+    }
+
+    pub fn session_state(&self) -> &Arc<RwLock<SessionAndChannel>> {
+        &self.session_state
+    }
+}
+
+#[maybe_async(AFIT)]
+impl MessageHandler for ChannelMessageHandler {
+    async fn sendo(&self, mut msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
+        self.prepare_outgoing(&mut msg).await?;
         self.upstream.sendo(msg).await
     }
 

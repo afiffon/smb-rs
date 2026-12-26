@@ -1,3 +1,5 @@
+mod adaptive;
+pub(crate) use adaptive::Dispatched;
 pub mod config;
 pub mod connection_info;
 pub mod preauth_hash;
@@ -484,7 +486,7 @@ impl Connection {
 
         // `connect` takes `&self`, so concurrent calls can all pass its "Already connected"
         // check. Only the first one to get here keeps its worker; the others stop theirs.
-        if self.handler.worker.set(worker.clone()).is_err() {
+        if self.handler.attach_worker(worker.clone()).is_err() {
             if let Err(e) = worker.stop().await {
                 log::debug!("Failed to stop the worker of a concurrent connect: {e}");
             }
@@ -571,7 +573,7 @@ pub(crate) struct ConnectionMessageHandler {
     conn_info: OnceCell<Arc<ConnectionInfo>>,
 
     /// Number of credits available to the client at the moment, for the next requests.
-    curr_credits: Semaphore,
+    curr_credits: Arc<Semaphore>,
     /// The current message ID to be used in the next message.
     curr_msg_id: AtomicU64,
     /// The number of credits granted to the client by the server, including the being-used ones.
@@ -586,13 +588,21 @@ impl ConnectionMessageHandler {
             worker: OnceCell::new(),
             conn_info: OnceCell::new(),
             credits_backlog: credits_backlog.unwrap_or(128),
-            curr_credits: Semaphore::new(1),
+            curr_credits: Arc::new(Semaphore::new(1)),
             curr_msg_id: AtomicU64::new(0),
             credit_pool: AtomicU16::new(1),
             #[cfg(not(feature = "single_threaded"))]
             stop_notifications: Default::default(),
             sessions: Mutex::new(HashMap::with_capacity(1)),
         }
+    }
+
+    fn attach_worker(&self, worker: Arc<WorkerImpl>) -> crate::Result<()> {
+        self.worker
+            .set(worker.clone())
+            .map_err(|_| Error::InvalidState("Already connected".into()))?;
+        worker.watch_credits(self.curr_credits.clone());
+        Ok(())
     }
 
     pub fn worker(&self) -> Option<&Arc<WorkerImpl>> {
@@ -627,6 +637,29 @@ impl ConnectionMessageHandler {
         })
     }
 
+    fn set_priority(&self, msg: &mut OutgoingMessage) {
+        let priority_value = match self.conn_info.get() {
+            Some(neg_info) => match neg_info.negotiation.dialect_rev {
+                Dialect::Smb0311 => 1,
+                _ => 0,
+            },
+            None => 0,
+        };
+        msg.message.header.flags = msg.message.header.flags.with_priority_mask(priority_value);
+    }
+
+    fn request_credits(&self, msg: &mut OutgoingMessage, cost: u16) {
+        let mut request = cost;
+        // Request additional credits if required: if balance < extra, add to request the diff:
+        let current_pool_size = self.credit_pool.load(Ordering::SeqCst);
+        if current_pool_size < self.credits_backlog {
+            request = request.saturating_add(self.credits_backlog - current_pool_size);
+        }
+
+        msg.message.header.credit_charge = cost;
+        msg.message.header.credit_request = request;
+    }
+
     #[maybe_async]
     async fn process_sequence_outgoing(&self, msg: &mut OutgoingMessage) -> crate::Result<()> {
         if let Some(neg) = self.conn_info.get() {
@@ -640,20 +673,15 @@ impl ConnectionMessageHandler {
 
                 // First, acquire credits from the semaphore, and forget them.
                 // They may be returned via the response message, at `process_sequence_incoming` below.
-                self.curr_credits.acquire_many(cost as u32).await?.forget();
+                self.curr_credits
+                    .acquire_many(cost as u32)
+                    .await
+                    .map_err(|_| Error::ConnectionStopped)?
+                    .forget();
 
-                let mut request = cost;
-                // Request additional credits if required: if balance < extra, add to request the diff:
-                let current_pool_size = self.credit_pool.load(Ordering::SeqCst);
-                if current_pool_size < self.credits_backlog {
-                    request = request.saturating_add(self.credits_backlog - current_pool_size);
-                }
-
-                msg.message.header.credit_charge = cost;
-                msg.message.header.credit_request = request;
+                self.request_credits(msg, cost);
                 msg.message.header.message_id =
                     self.curr_msg_id.fetch_add(cost as u64, Ordering::SeqCst);
-
                 return Ok(());
             } else {
                 debug_assert_eq!(msg.message.header.credit_request, 0);
@@ -665,7 +693,8 @@ impl ConnectionMessageHandler {
         // which will make the client wait for next response before allowing next request.
         self.curr_credits
             .acquire_many(Self::CREDITS_PER_MSG_NO_LARGE_MTU)
-            .await?
+            .await
+            .map_err(|_| Error::ConnectionStopped)?
             .forget();
         debug_assert!(
             self.curr_credits.available_permits() == 0,
@@ -809,15 +838,7 @@ impl ConnectionMessageHandler {
 impl MessageHandler for ConnectionMessageHandler {
     #[maybe_async]
     async fn sendo(&self, mut msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
-        let priority_value = match self.conn_info.get() {
-            Some(neg_info) => match neg_info.negotiation.dialect_rev {
-                Dialect::Smb0311 => 1,
-                _ => 0,
-            },
-            None => 0,
-        };
-        msg.message.header.flags = msg.message.header.flags.with_priority_mask(priority_value);
-
+        self.set_priority(&mut msg);
         let is_cancel = msg.message.content.as_cancel().is_ok();
         if !is_cancel {
             self.process_sequence_outgoing(&mut msg).await?;

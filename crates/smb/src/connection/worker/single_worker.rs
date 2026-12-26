@@ -19,6 +19,8 @@ pub struct SingleWorker {
     // which is useful in the async worker.
     transport: Mutex<OnceLock<Box<dyn SmbTransport>>>,
     transformer: Transformer,
+    // None records shutdown if it wins the race with credit registration.
+    credits: OnceLock<Option<Arc<crate::sync_helpers::Semaphore>>>,
     /// The connection's read timeout. A receive with its own timeout restores it afterwards.
     timeout: Duration,
 }
@@ -29,11 +31,13 @@ impl Worker for SingleWorker {
         Ok(Arc::new(Self {
             transport: Mutex::new(OnceLock::from(transport)),
             transformer: Transformer::default(),
+            credits: Default::default(),
             timeout,
         }))
     }
 
     fn stop(&self) -> crate::Result<()> {
+        self.close_credits();
         self.transport
             .lock()?
             .take()
@@ -50,7 +54,7 @@ impl Worker for SingleWorker {
         let mut t = self.transport.lock()?;
         let transport = t.get_mut().ok_or(crate::Error::ConnectionStopped)?;
         let result = transport.send(&msg_to_send).map_err(Error::from);
-        Self::drop_if_closed(&mut t, result)?;
+        self.drop_if_closed(&mut t, result)?;
 
         let raw_msg = if return_raw_data {
             Some(msg_to_send)
@@ -70,7 +74,7 @@ impl Worker for SingleWorker {
             Some(timeout) => Self::receive_with_timeout(transport.as_mut(), timeout, self.timeout),
             None => transport.receive().map_err(Error::from),
         };
-        let msg = Self::drop_if_closed(&mut self_mut, msg)?;
+        let msg = self.drop_if_closed(&mut self_mut, msg)?;
         // Transform the message
         let im = self.transformer.transform_incoming(msg)?;
         // Make sure this is our message.
@@ -90,6 +94,18 @@ impl Worker for SingleWorker {
 }
 
 impl SingleWorker {
+    pub(crate) fn watch_credits(&self, credits: Arc<crate::sync_helpers::Semaphore>) {
+        if self.credits.get_or_init(|| Some(credits.clone())).is_none() {
+            credits.close();
+        }
+    }
+
+    fn close_credits(&self) {
+        if let Some(credits) = self.credits.get_or_init(|| None) {
+            credits.close();
+        }
+    }
+
     /// Receives the next message with the read timeout set to `timeout`, then sets it back to
     /// the connection's `restore_timeout`, whether the receive succeeded or not.
     ///
@@ -126,11 +142,13 @@ impl SingleWorker {
 
     /// Drops the transport once the connection is gone, so later calls fail at once.
     fn drop_if_closed<T>(
+        &self,
         transport: &mut OnceLock<Box<dyn SmbTransport>>,
         result: crate::Result<T>,
     ) -> crate::Result<T> {
         if let Err(Error::ConnectionStopped) = result {
             log::error!("Connection closed.");
+            self.close_credits();
             transport.take();
         }
         result
@@ -140,5 +158,24 @@ impl SingleWorker {
 impl std::fmt::Debug for SingleWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SingleWorker").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::connection::worker::tests::{serve, start_worker};
+    use crate::sync_helpers::Semaphore;
+    use std::sync::Arc;
+
+    #[test]
+    fn late_credit_registration_during_shutdown_closes_semaphore() {
+        let worker = start_worker(serve(vec![]));
+        let credits = Arc::new(Semaphore::new(1));
+
+        // Pause stop() after closing credits, before removing the transport.
+        worker.close_credits();
+        worker.watch_credits(credits.clone());
+
+        assert!(credits.is_closed());
     }
 }
