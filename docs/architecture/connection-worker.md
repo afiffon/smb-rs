@@ -583,7 +583,7 @@ is dropped. `receive_exact` and `send_raw` are
 Note: `std::net::TcpStream::set_read_timeout(Some(Duration::ZERO))` returns an
 `InvalidInput` error (documented `std` behavior). `SingleWorker` maps a `0`
 ("forever") or `Duration::MAX` timeout to `None` before it reaches the socket
-(`socket_read_timeout`); `worker.rs`'s
+(`socket_read_timeout`); `worker/tests.rs`'s
 `receive_with_timeout_overrides_the_connection_timeout` covers both in every
 mode.
 
@@ -766,7 +766,7 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
 | --- | --- | --- |
 | `closed_send_channel_is_a_typed_disconnect`: builds a `ParallelWorker` with `base::tests::worker_for_test` and a dropped channel receiver, and expects `send()` to return `ConnectionStopped` | `parallel/base.rs` | async + multi_threaded (the `Backend` alias is picked by `cfg`) |
 | `buffered_response_is_returned_after_stop` (#208), `stop_releases_waiters_before_stopping_the_backend` | `parallel/base.rs` | async + multi_threaded |
-| `slow_responses_keep_framing` (#207), `stop_on_an_idle_connection_returns_promptly`, `closed_connection_fails_fast_and_stops_cleanly` (#208): a real worker over a loopback socket | `connection/worker.rs` | all three |
+| `slow_responses_keep_framing` (#207), `stop_on_an_idle_connection_returns_promptly`, `closed_connection_fails_fast_and_stops_cleanly` (#208): a real worker over a loopback socket | `connection/worker/tests.rs` | all three |
 | `stop_and_close_release_waiters_and_end_both_loops`: a table of cases over a loopback socket. User stop when idle, mid-header, mid-body, and with a send blocked on a peer that doesn't read; server FIN mid-header, mid-body, and later; server RST. Each case checks that a waiting request gets `ConnectionStopped`, that `stop()` and the waiting request return within 2 s (the initial send and `queue_blocking_send` are awaited without that deadline), and that both loops end (before `stop()` when the server closed) | `parallel/tests.rs` | async + multi_threaded |
 | `concurrent_stops` (two `stop()`s at once, on an open connection and racing a server close: one `Ok`, one `InvalidState`), `drop_without_stop` (the loops still end once the server closes, and the worker and backend are freed: no reference cycle) | `parallel/tests.rs` | async + multi_threaded |
 | `test_concurrent_connect_is_invalid_state` (#215): two concurrent `connect()` calls against a loopback server that answers the SMB1 negotiate only after both arrive; one gets `InvalidState`, neither panics | `connection.rs` | all three |
@@ -783,7 +783,7 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
 For worker-level unit tests, `base::tests::worker_for_test(sender)` builds a
 worker with no backend, and `base::tests::backend(worker)` returns its
 backend, whose test-only `loops_finished()` reports whether both loops
-ended. `connection/worker.rs`'s `tests` module has `echo_response(msg_id)`,
+ended. `connection/worker/tests.rs` has `echo_response(msg_id)`,
 which builds a plain SMB2 ECHO response that the transformer accepts,
 `serve(script)`, a loopback server that runs a script of `Step`s (write
 bytes, pause, wait for client data; it closes at the end, with RST if the
@@ -813,7 +813,7 @@ Options for writing one:
 - **Loopback TCP.** `std::net::TcpListener` / `tokio::net::TcpListener` on
   `127.0.0.1:0`, with `TcpTransport::new(..)` + `connect`. For #207, the
   server pauses in the middle of a message (see `serve` in
-  `connection/worker.rs`).
+  `connection/worker/tests.rs`).
 - **Driving the worker.** `<WorkerImpl as Worker>::start(Box::new(mock), timeout)`
   starts the real loops. The receive path needs bytes that
   `Transformer::transform_incoming` accepts. A plain (unsigned,
@@ -830,7 +830,8 @@ Options for writing one:
 ### Integration tests (need a Samba server)
 
 `crates/smb/tests/*.rs` (for example `closes.rs`, which covers
-client/connection/session/tree close followed by expected errors). Start
+client/connection/session/tree close followed by expected errors, and
+`security.rs`, which corrupts a signed response through a proxy). Start
 `docker compose up -d tests` (it publishes ports 445/139) and set
 `SMB_RUST_TESTS_SERVER` if you don't use `127.0.0.1`. See
 `crates/smb/tests/README.md`. They use
