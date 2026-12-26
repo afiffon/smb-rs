@@ -1,18 +1,35 @@
-# SMB-CLI
+# smb-cli
 
-this is a sample-ish program that uses the `smb` crate to build a command line utility.
+Part of the [`smb-rs`](https://github.com/afiffon/smb-rs) project: a command-line tool built on its [`smb`](https://crates.io/crates/smb) crate, and an example of how to use it.
 
 ## Usage
 
+Run it from the project's root:
+
 ```sh
+# Show all commands and options
 cargo run -- --help
+
+# List the shares on a server, or the contents of a directory
+cargo run -- -u USERNAME -p PASSWORD info '\\server'
+cargo run -- -u USERNAME -p PASSWORD info '\\server\share\dir'
+
+# Download a file
+cargo run -- -u USERNAME -p PASSWORD copy '\\server\share\file.txt' file.txt
 ```
 
-Check out the subcommands `info` and `copy` for more details.
+| Command | What it does |
+| --- | --- |
+| `info` | Shows information about a server, share, directory, or file |
+| `copy` | Copies files to or from a share |
+| `watch` | Reports changes in a directory |
+| `security` | Shows or changes the permissions of a file or directory |
+
+Kerberos and QUIC are off by default. To include them, run `cargo run --features kerberos,quic -- --help`.
 
 ## Profiling
 
-From the project's root, build with:
+Build from the project's root:
 
 ```sh
 cargo build --profile profiling --features profiling
@@ -20,11 +37,10 @@ cargo build --profile profiling --features profiling
 
 ### macOS
 
-- Build the program as described above.
-- Install `instruments` from Xcode.
-- Launch the program from command line.
-- Open `instruments` and attach, using the right profiler.
-- Enter in the command line to actually begin the execution of the program.
+1. Install Instruments, which comes with Xcode.
+1. Start the program from the command line. It waits for you to press Enter.
+1. Attach to it from Instruments, with the profiler you need.
+1. Press Enter in the command line to continue.
 
->[!note]
-> Launching the program from within `instruments` doesn't work properly, since local network connections are blocked. This also happens when using `lldb` to attach to the process. The program must be launched from the command line, and then `instruments` can attach to it.
+> [!NOTE]
+> Don't start the program from Instruments or `lldb`: macOS then blocks its connections to the local network.
