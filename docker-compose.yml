@@ -1,29 +1,21 @@
 services:
   tests:
-    build:
-      context: crates/smb/tests
-      dockerfile: Dockerfile
-      tags:
-        - ghcr.io/afiffon/smb-tests:latest
-      platforms:
-        - linux/amd64
+    build: crates/smb/tests
+    hostname: dc
     ports:
-      - 445:445
-      - 139:139
+      - ${SMB_TESTS_PORT:-445}:445
+      - ${SMB_TESTS_NETBIOS_PORT:-139}:139
+      # Not 88: macOS has a KDC of its own there.
+      - ${SMB_TESTS_KDC_PORT:-10088}:88
     networks:
       - default
       - default2
+    # Samba stores NT ACLs in security.* extended attributes.
     cap_add:
       - SYS_ADMIN
-      - SYS_PTRACE
     environment:
-      ACCOUNT_LocalAdmin: 123456
-      SAMBA_CONF_LOG_LEVEL: 10
-      SAMBA_VOLUME_CONFIG_MyShare: "[MyShare]; path=/shares/MyShare; read only = no; browseable = yes; create mask = 0777; directory mask = 0777; smb encrypt = desired"
-      SAMBA_VOLUME_CONFIG_PublicShare: "[PublicShare]; path=/shares/PublicShare; read only = no; browseable = yes; guest ok = yes; smb encrypt = disabled"
-      SAMBA_GLOBAL_CONFIG_smb_SPACE_ports: "139 445"
-      SAMBA_GLOBAL_CONFIG_smb_SPACE_encrypt: "auto"
-      SAMBA_GLOBAL_CONFIG_server_SPACE_multi_SPACE_channel_SPACE_support: "yes"
+      # More [global] options, to test the client against another configuration.
+      EXTRA_GLOBAL_CONFIG: ${SMB_TESTS_EXTRA_GLOBAL_CONFIG:-}
   dev:
     build:
       context: .

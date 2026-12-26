@@ -96,10 +96,11 @@ User-facing background is in `crates/smb/docs/threading_models.md` and
   `rpc`, `share_access`; shared helpers in `common.rs`). These run against a
   Samba server. See `crates/smb/tests/README.md`.
   - Server image: `crates/smb/tests/Dockerfile`, built and run through the
-    `tests` service in `docker-compose.yml` (ports 445 and 139, account
-    `LocalAdmin` / `123456`, shares `MyShare` and `PublicShare`).
-  - Environment: `SMB_RUST_TESTS_SERVER` (default `127.0.0.1`),
-    `SMB_RUST_TESTS_USER_NAME`, and `SMB_RUST_TESTS_PASSWORD`.
+    `tests` service in `docker-compose.yml` (ports 445 and 139, KDC on 10088,
+    account `LocalAdmin` / `123456`, shares `MyShare` and `PublicShare`). It
+    accepts NTLM, Kerberos and guests.
+  - `SMB_RUST_TESTS_AUTH` (`ntlm` or `kerberos`) selects the authentication
+    method for all of them. The other variables are in the README.
   - Tests are `#[serial]` (`serial_test`) and logged with `test-log`.
 - **Transport tests**: `crates/smb-transport/tests/quic_fingerprint.rs`
   (loopback QUIC, feature `quic`).
@@ -121,7 +122,7 @@ cargo build --no-default-features --features "multi_threaded,sign,encrypt,compre
 cargo test -p smb --no-default-features --features multi_threaded --lib
 
 # integration tests
-docker compose up -d tests
+docker compose up -d --build --wait tests
 cargo test --no-default-features --features "async,sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport" -- --nocapture
 
 # message crate in both directions (CI)
@@ -131,8 +132,8 @@ cargo test -p smb-msg --features both --no-default-features
 
 ### CI (`.github/workflows/build.yml`)
 
-- `test` job: in the `rustlang/rust:nightly` container with a Samba service
-  (`ghcr.io/afiffon/smb-tests:latest`). It runs a matrix over
+- `test` job: on an Ubuntu runner with nightly Rust, against the Samba server
+  from `docker-compose.yml`, which it builds. It runs a matrix over
   `async`, `multi_threaded`, and `single_threaded`, each with the
   workflow's `COMMON_FEATURES`
   (`sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport`; plus `quic` for async). Steps:
@@ -140,11 +141,18 @@ cargo test -p smb-msg --features both --no-default-features
   `cargo clippy ... -- -Dclippy::all` with `RUSTFLAGS=-D warnings`, then
   build, a minimal-features `cargo check -p smb --no-default-features
   --features <mode>` (builds without optional features, #205), the `smb-msg`
-  server/both tests, the full `cargo test`, and `cargo doc`.
+  server/both tests, the full `cargo test` (NTLM), the integration tests again
+  with Kerberos, and `cargo doc`.
+- `test-samba-alternative` job: the integration tests against Samba settings the
+  `test` job's server doesn't have (AES-CCM, AES-CMAC), and the multichannel
+  test. Async only: a job that varies the server doesn't vary the mode.
+- `test-windows` job: the integration tests with NTLM against the Windows
+  runner's own SMB server. Async only. It skips the Samba-only tests by name;
+  the reasons are in the workflow and in `crates/smb/tests/README.md`.
 - `build` job: Ubuntu and Windows, Rust 1.93 and stable, building all three
   modes with `COMMON_FEATURES` (no `quic`) and `Cargo.lock` removed. Rust
   comes from the runner's preinstalled rustup; CI uses no third-party
-  actions (the `test` and `publish` jobs run in Rust containers).
+  actions (the `publish` job runs in a Rust container).
 - `semver` job: runs `scripts/semver-checks.sh` (cargo-semver-checks against
   the last crates.io release, `smb` once per threading mode) with a pinned
   `cargo-semver-checks`. A matrix runs the script's four groups

@@ -70,6 +70,8 @@ async fn test_basic_guest() -> smb::Result<()> {
         log::info!("Guest session with {signing_mode:?}");
         let result = with_temp_env!(
             [
+                // A guest has no Kerberos ticket.
+                (TestEnv::AUTH, Some(TestEnv::AUTH_NTLM.to_string())),
                 (TestEnv::USER, Some(TestEnv::GUEST_USER.to_string())),
                 (TestEnv::PASSWORD, Some(TestEnv::GUEST_PASSWORD.to_string())),
             ],
@@ -163,6 +165,10 @@ async fn do_test_basic_auth_fail() -> smb::Result<()> {
         // Signing is required here, so we must reject that unauthenticated reply
         // rather than trust its claimed LogonFailure status (MS-SMB2 3.2.5.1.3).
         smb::Error::SecurityViolation(smb::SecurityViolation::UnsignedMessage { .. }) => {}
+        // With Kerberos, the KDC refuses the logon before the server sees any token.
+        smb::Error::SspiError(error) if TestEnv::is_kerberos() => {
+            assert_eq!(error.error_type, sspi::ErrorKind::KdcInvalidRequest);
+        }
         error => {
             panic!("Expected LogonFailure or an unauthenticated reply rejection, got {error:?}")
         }
