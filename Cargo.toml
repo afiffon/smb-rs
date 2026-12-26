@@ -28,6 +28,7 @@ smb-rpc = { path = "crates/smb-rpc", version = "=0.14.0" }
 smb-rpc-derive = { path = "crates/smb-rpc-derive", version = "=0.14.0" }
 smb-fscc = { path = "crates/smb-fscc", version = "=0.14.0" }
 smb-transport = { path = "crates/smb-transport", version = "=0.14.0", default-features = false }
+smb-sspi-native = { path = "crates/smb-sspi-native", version = "=0.14.0" }
 
 # Binary encoding/decoding
 binrw = "0.15"
@@ -63,6 +64,8 @@ temp-env = "0.3.5"
 sspi = { version = "=0.24.0", default-features = false }
 # Same release as sspi 0.24 (`SessionKeys::session_key` and `AuthIdentity::password` are secrecy types).
 secrecy = "0.10"
+# Windows only, for smb-sspi-native. The release that sspi 0.24 uses.
+windows = "0.62"
 
 # Crypto
 sha2 = "0.11"

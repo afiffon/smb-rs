@@ -1,0 +1,23 @@
+[package]
+name = "smb-sspi-native"
+description = "Windows' own SSPI for `smb-rs`: log on as the current user, or with a password"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+# The crate is empty on other systems.
+[target.'cfg(windows)'.dependencies]
+log = { workspace = true }
+thiserror = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
+    "Win32_System_Rpc",
+    "Win32_System_Threading",
+] }

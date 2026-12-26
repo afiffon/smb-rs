@@ -2825,6 +2825,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "smb-sspi-native"
+version = "0.14.0"
+dependencies = [
+ "log",
+ "thiserror",
+ "windows",
+]
+
+[[package]]
 name = "smb-tests"
 version = "0.14.0"
 dependencies = [
