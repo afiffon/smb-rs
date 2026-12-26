@@ -366,8 +366,7 @@ The `smb` crate builds in exactly one of three modes: `async`,
 ## CI and dependencies
 
 - **Don't change CI images or workflow setup on your own.** If tests need a
-  newer `smb-tests` image, change the Dockerfile and ask the maintainer to
-  build it. Keep the test containers' configuration shared and consistent
+  newer Samba, change `crates/smb/tests/Dockerfile`, which CI builds itself. Keep the test containers' configuration shared and consistent
   (#180, #197).
 - **Declare dependency versions once, as compatible ranges.**
   - Third-party versions live in the root `Cargo.toml`

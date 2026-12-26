@@ -114,7 +114,7 @@ cargo test --no-default-features --features "<mode>,$F"
   edits), build in a separate directory: `CARGO_TARGET_DIR=target/agent-<name>`.
 - The workspace test command includes the Samba integration tests in
   `crates/smb/tests`. They need the server from the `tests` service in
-  `docker-compose.yml` (`docker compose up -d tests`); see
+  `docker-compose.yml` (`docker compose up -d --build --wait tests`); see
   [crates/smb/tests/README.md](../crates/smb/tests/README.md). If you did not run
   them, say so clearly in the PR.
 

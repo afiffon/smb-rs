@@ -1,4 +1,4 @@
-use common::{TestConstants, make_server_connection};
+use common::{TestConstants, TestEnv, make_server_connection};
 #[cfg(feature = "async")]
 use futures_util::StreamExt;
 use serial_test::serial;
@@ -182,10 +182,13 @@ async fn test_smb_integration_dialect_encrpytion_mode(
 
     // Query file info.
     let all_info = file.query_info::<FileAllInformation>().await?;
-    assert_eq!(
-        all_info.name.file_name.to_string(),
+    // Windows Server 2025 leaves the name empty.
+    let expected_name = if TestEnv::is_windows_server() {
+        String::new()
+    } else {
         "\\".to_string() + TEST_FILE
-    );
+    };
+    assert_eq!(all_info.name.file_name.to_string(), expected_name);
 
     // Query filesystem info.
     file.query_fs_info::<FileFsSizeInformation>().await?;

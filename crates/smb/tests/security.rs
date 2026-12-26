@@ -65,7 +65,8 @@ struct TamperingProxy {
 }
 
 impl TamperingProxy {
-    const HOST: &'static str = "127.0.0.1";
+    /// A name the server has a Kerberos service principal for, unlike an IP address.
+    const HOST: &'static str = "localhost";
 
     fn start() -> Self {
         let listener = TcpListener::bind((Self::HOST, 0)).unwrap();

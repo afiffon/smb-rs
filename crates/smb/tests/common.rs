@@ -11,8 +11,44 @@ impl TestEnv {
     pub const PASSWORD: &'static str = "SMB_RUST_TESTS_PASSWORD";
     pub const DEFAULT_PASSWORD: &'static str = "123456";
 
+    /// The only authentication method the tests use: `ntlm` (the default) or `kerberos`.
+    /// Never both, since SSPI may fall back from Kerberos to NTLM.
+    pub const AUTH: &'static str = "SMB_RUST_TESTS_AUTH";
+    pub const AUTH_NTLM: &'static str = "ntlm";
+    pub const AUTH_KERBEROS: &'static str = "kerberos";
+    /// The default user with Kerberos, which needs the realm.
+    pub const DEFAULT_KERBEROS_USER: &'static str = "LocalAdmin@SMB.TEST";
+
+    /// Set to `windows` if the server is Windows; otherwise it is Samba.
+    pub const SERVER_TYPE: &'static str = "SMB_RUST_TESTS_SERVER_TYPE";
+
     pub const GUEST_USER: &'static str = "/GUEST";
     pub const GUEST_PASSWORD: &'static str = "";
+
+    pub fn is_kerberos() -> bool {
+        match var(Self::AUTH).as_deref() {
+            Err(_) | Ok(Self::AUTH_NTLM) => false,
+            Ok(Self::AUTH_KERBEROS) => true,
+            Ok(other) => panic!("{}: unknown value {other:?}", Self::AUTH),
+        }
+    }
+
+    pub fn is_windows_server() -> bool {
+        var(Self::SERVER_TYPE).is_ok_and(|server| server == "windows")
+    }
+
+    /// The user name and the password to log on with.
+    pub fn credentials() -> (String, String) {
+        let default_user = if Self::is_kerberos() {
+            Self::DEFAULT_KERBEROS_USER
+        } else {
+            Self::DEFAULT_USER
+        };
+        (
+            var(Self::USER).unwrap_or(default_user.to_string()),
+            var(Self::PASSWORD).unwrap_or(Self::DEFAULT_PASSWORD.to_string()),
+        )
+    }
 }
 
 pub struct TestConstants;
@@ -23,13 +59,7 @@ impl TestConstants {
 }
 
 pub fn default_connection_config() -> ConnectionConfig {
-    ConnectionConfig::default()
-        .with_timeout(Some(std::time::Duration::from_secs(10)))
-        .with_auth_methods(
-            connection::AuthMethodsConfig::default()
-                .with_kerberos(false)
-                .with_ntlm(true),
-        )
+    ConnectionConfig::default().with_timeout(Some(std::time::Duration::from_secs(10)))
 }
 
 /// Creates a new SMB client and connects to the specified share on the server.
@@ -48,7 +78,7 @@ pub async fn make_server_connection(
 
 /// Returns the server address for the tests connection.
 pub fn smb_tests_server() -> String {
-    var(TestEnv::SERVER).unwrap_or("127.0.0.1".to_string())
+    var(TestEnv::SERVER).unwrap_or("localhost".to_string())
 }
 
 #[maybe_async::maybe_async]
@@ -59,21 +89,46 @@ pub async fn make_server_connection_ex(
     make_connection_to(&smb_tests_server(), share, config).await
 }
 
-/// Like [`make_server_connection_ex`], but connects to `server` instead of the tests server.
+/// Like [`make_server_connection_ex`], but connects to `server` instead of the tests server,
+/// with the authentication method that [`TestEnv::AUTH`] selects.
 #[maybe_async::maybe_async]
 pub async fn make_connection_to(
     server: &str,
     share: &str,
-    config: ClientConfig,
+    mut config: ClientConfig,
 ) -> smb::Result<(Client, UncPath)> {
-    let user = var(TestEnv::USER).unwrap_or(TestEnv::DEFAULT_USER.to_string());
-    let password = var(TestEnv::PASSWORD).unwrap_or(TestEnv::DEFAULT_PASSWORD.to_string());
+    let kerberos = TestEnv::is_kerberos();
+    config.connection_mut().set_auth_methods(
+        connection::AuthMethodsConfig::default()
+            .with_kerberos(kerberos)
+            .with_ntlm(!kerberos),
+    );
+    connect_with(server, share, config).await
+}
+
+/// Connects to `server` with the authentication methods in `config`.
+#[maybe_async::maybe_async]
+pub async fn connect_with(
+    server: &str,
+    share: &str,
+    mut config: ClientConfig,
+) -> smb::Result<(Client, UncPath)> {
+    // The server's name is part of its Kerberos service principal, and the port isn't.
+    let server = match server.rsplit_once(':') {
+        Some((host, port)) => {
+            let port = port.parse().expect("invalid port of the tests server");
+            config.connection_mut().set_port(Some(port));
+            host
+        }
+        None => server,
+    };
+    let (user, password) = TestEnv::credentials();
     let smb = Client::new(config);
     log::info!("Connecting to {server}");
 
     let unc_path = UncPath::new(server)?.with_share(share)?;
     // Connect & Authenticate
-    smb.share_connect(&unc_path, user.as_str(), password.clone())
+    smb.share_connect(&unc_path, user.as_str(), password)
         .await?;
     log::info!("Connected to {unc_path}");
     Ok((smb, unc_path))

@@ -70,6 +70,8 @@ async fn test_basic_guest() -> smb::Result<()> {
         log::info!("Guest session with {signing_mode:?}");
         let result = with_temp_env!(
             [
+                // A guest has no Kerberos ticket.
+                (TestEnv::AUTH, Some(TestEnv::AUTH_NTLM.to_string())),
                 (TestEnv::USER, Some(TestEnv::GUEST_USER.to_string())),
                 (TestEnv::PASSWORD, Some(TestEnv::GUEST_PASSWORD.to_string())),
             ],
@@ -98,7 +100,8 @@ async fn test_basic_guest() -> smb::Result<()> {
 /// then run unsigned, and `Required` signs. Encryption is disabled so that SMB 3.x
 /// traffic after the session setup is plain, and its signing is what protects it.
 /// `Disabled` can't use SMB 3.1.1, which signs its TREE_CONNECT (MS-SMB2 3.2.4.2.4):
-/// the connection is refused before it reaches the server.
+/// the connection is refused before it reaches the server. The Windows server requires
+/// signing, so `Disabled` is refused with every dialect.
 #[test_log::test(maybe_async::test(
     not(feature = "async"),
     async(feature = "async", tokio::test(flavor = "multi_thread"))
@@ -118,14 +121,23 @@ async fn test_basic_signing_modes() -> Result<(), Box<dyn std::error::Error>> {
                 .with_max_dialect(Some(dialect))
                 .with_signing_mode(signing_mode)
                 .with_encryption_mode(EncryptionMode::Disabled);
-            let refused = signing_mode == SigningMode::Disabled && dialect == Dialect::Smb0311;
+            let expected = if signing_mode != SigningMode::Disabled {
+                None
+            } else if dialect == Dialect::Smb0311 {
+                Some(SecurityPolicyError::SigningDisabledNeedsOlderDialect {
+                    max_dialect: Some(dialect),
+                })
+            } else if TestEnv::is_windows_server() {
+                Some(SecurityPolicyError::ServerRequiresSigning)
+            } else {
+                None
+            };
             let result = _do_minimal_connection_test(Some(conn_config), None).await;
-            match result {
-                Ok(()) if !refused => {}
-                Err(smb::Error::SecurityPolicy(
-                    SecurityPolicyError::SigningDisabledNeedsOlderDialect { .. },
-                )) if refused => {}
-                result => failures.push(format!("{dialect:?}, {signing_mode:?}: {result:?}")),
+            match (result, expected) {
+                (Ok(()), None) => {}
+                (Err(smb::Error::SecurityPolicy(refusal)), Some(expected))
+                    if refusal == expected => {}
+                (result, _) => failures.push(format!("{dialect:?}, {signing_mode:?}: {result:?}")),
             }
         }
     }
@@ -163,6 +175,10 @@ async fn do_test_basic_auth_fail() -> smb::Result<()> {
         // Signing is required here, so we must reject that unauthenticated reply
         // rather than trust its claimed LogonFailure status (MS-SMB2 3.2.5.1.3).
         smb::Error::SecurityViolation(smb::SecurityViolation::UnsignedMessage { .. }) => {}
+        // With Kerberos, the KDC refuses the logon before the server sees any token.
+        smb::Error::SspiError(error) if TestEnv::is_kerberos() => {
+            assert_eq!(error.error_type, sspi::ErrorKind::KdcInvalidRequest);
+        }
         error => {
             panic!("Expected LogonFailure or an unauthenticated reply rejection, got {error:?}")
         }

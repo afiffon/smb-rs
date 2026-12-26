@@ -26,47 +26,40 @@ env:
   COMMON_FEATURES: "sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport"
 
 jobs:
+  # Everything, per threading mode, against Samba: once with NTLM and once with
+  # Kerberos. The server is the one in docker-compose.yml, built here.
   test:
     runs-on: ubuntu-latest
-    container:
-      image: rustlang/rust:nightly
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
         compile_features: [async, multi_threaded, single_threaded]
 
-    services:
-      samba:
-        image: ghcr.io/afiffon/smb-tests:latest
-        env:
-          ACCOUNT_LocalAdmin: 123456
-          SAMBA_CONF_LOG_LEVEL: 1
-          SAMBA_VOLUME_CONFIG_MyShare: "[MyShare]; path=/shares/MyShare; read only = no; browseable = yes; create mask = 0777; directory mask = 0777; smb encrypt = desired"
-          SAMBA_VOLUME_CONFIG_PublicShare: "[PublicShare]; path=/shares/PublicShare; read only = no; browseable = yes; guest ok = yes; smb encrypt = disabled"
-          SAMBA_GLOBAL_CONFIG_smb_SPACE_ports: "139 445"
-          SAMBA_GLOBAL_CONFIG_smb_SPACE_encrypt: "auto"
-        options: --name samba --privileged --cap-add NET_ADMIN
-
     env:
-      SMB_RUST_TESTS_SERVER: samba
+      SSPI_KDC_URL: tcp://localhost:10088
       RUST_LOG: debug
       RUSTFLAGS: "-D warnings"
 
     steps:
       - uses: actions/checkout@v4
+      # Uses the runner's preinstalled rustup (no third-party action).
+      - name: Set up Rust
+        run: |
+          rustup toolchain install nightly --profile minimal --component rustfmt,clippy
+          rustup default nightly
+      # Waits for the health check: a Kerberos logon to the share.
+      - name: Start the Samba server
+        run: docker compose up -d --build --wait tests
       - name: Prepare async tests
         if: ${{ matrix.compile_features == 'async' }}
         run: |
           echo "COMMON_FEATURES=${COMMON_FEATURES},quic" >> "${GITHUB_ENV}"
-          apt update
-          apt install -y libibverbs1 ibverbs-utils librdmacm1 libibumad3 ibverbs-providers rdma-core libibverbs-dev iproute2 perftest librdmacm-dev rdmacm-utils libprotobuf-dev protobuf-compiler clang
       - name: Format/${{ matrix.compile_features }}
         run: |
-          rustup component add rustfmt
           cargo fmt --verbose --check
       - name: Lint/${{ matrix.compile_features }}
         run: |
-          rustup component add clippy
           cargo clippy --verbose --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" -- -Dclippy::all
       - name: Build/${{ matrix.compile_features }}
         run: |
@@ -83,9 +76,106 @@ jobs:
 
           # Full client tests with all features
           cargo test --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" -- --nocapture
+      # --include-ignored: the tests that need a KDC.
+      - name: Integration tests with Kerberos/${{ matrix.compile_features }}
+        env:
+          SMB_RUST_TESTS_AUTH: kerberos
+        run: |
+          cargo test -p smb --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" --test "*" -- --nocapture --include-ignored
       - name: Doc/${{ matrix.compile_features }}
         run: |
           cargo doc --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" --no-deps
+      # Lists every logon with its mechanism, [SMB2,krb5] or [SMB2,NTLMSSP].
+      - name: Samba log
+        if: ${{ always() }}
+        run: docker compose logs tests
+
+  # The configurations the test job's server doesn't cover, in async only: the
+  # server is what differs here, not the threading mode.
+  test-samba-alternative:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # By default, Samba picks AES-128-GCM and AES-128-GMAC with this client.
+      SMB_TESTS_EXTRA_GLOBAL_CONFIG: |
+        server smb3 encryption algorithms = AES-128-CCM
+        server smb3 signing algorithms = AES-128-CMAC, HMAC-SHA256
+      SSPI_KDC_URL: tcp://localhost:10088
+      RUST_LOG: debug
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Start the Samba server
+        run: docker compose up -d --build --wait tests
+      - name: Integration tests with NTLM
+        run: |
+          cargo test -p smb --no-default-features --features "async,${COMMON_FEATURES}" --test "*" -- --nocapture
+      - name: Integration tests with Kerberos
+        env:
+          SMB_RUST_TESTS_AUTH: kerberos
+        run: |
+          cargo test -p smb --no-default-features --features "async,${COMMON_FEATURES}" --test "*" -- --nocapture --include-ignored
+      # Connects to the container's own address, since the server lists its
+      # interfaces, and the client must be able to reach them.
+      - name: Multichannel test
+        run: |
+          SMB_RUST_TESTS_SERVER=$(docker compose exec -T tests hostname -i | cut -d ' ' -f 1)
+          export SMB_RUST_TESTS_SERVER
+          cargo test -p smb --no-default-features --features "async,${COMMON_FEATURES},test-multichannel" --test multichannel -- --nocapture
+      - name: Samba log
+        if: ${{ always() }}
+        run: docker compose logs tests
+
+  # The integration tests, with NTLM, against a Windows runner's own SMB
+  # server. In async only, as in test-samba-alternative.
+  test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      SMB_RUST_TESTS_SERVER: 127.0.0.1
+      SMB_RUST_TESTS_SERVER_TYPE: windows
+      SMB_RUST_TESTS_USER_NAME: smbtest
+      RUST_LOG: debug
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      # A local user with a random password, and the MyShare share. The server
+      # keeps its settings. It requires signing in NEGOTIATE, although
+      # Get-SmbServerConfiguration says otherwise and setting it has no effect;
+      # test_basic_signing_modes expects that.
+      - name: Create the user and the share
+        run: |
+          $password = "Aa1!" + [guid]::NewGuid()
+          echo "::add-mask::$password"
+          "SMB_RUST_TESTS_PASSWORD=$password" >> $env:GITHUB_ENV
+          $user = $env:SMB_RUST_TESTS_USER_NAME
+          New-LocalUser -Name $user -Password (ConvertTo-SecureString $password -AsPlainText -Force)
+
+          New-Item -ItemType Directory -Path C:\shares\MyShare
+          icacls C:\shares\MyShare /grant "${user}:(OI)(CI)F"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-SmbShare -Name MyShare -Path C:\shares\MyShare -FullAccess $user
+      # What doesn't apply to a Windows server:
+      # - posix: Samba's SMB3 POSIX extensions. Without the feature, posix.rs
+      #   is empty and long_dir.rs lists an ordinary directory.
+      # - test_basic_guest: needs PublicShare and guest access, which Windows
+      #   disables.
+      # - test_basic_integration_netbios: Windows doesn't listen on port 139 of
+      #   the loopback address.
+      # - test_shares_enum_ndr64_only_rejected_by_samba: Windows supports NDR64.
+      - name: Integration tests
+        run: |
+          $features = "async,${{ env.COMMON_FEATURES }}" -replace ",posix", ""
+          cargo test -p smb --no-default-features --features $features --test "*" --no-fail-fast -- --nocapture --skip test_basic_guest --skip test_basic_integration_netbios --skip test_shares_enum_ndr64_only_rejected_by_samba
 
   build:
     strategy:

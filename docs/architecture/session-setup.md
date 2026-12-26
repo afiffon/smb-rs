@@ -131,4 +131,5 @@ disable NTLM (`AuthMethodsConfig::with_ntlm(false)`, or `--no-ntlm` in
 `setup::exchange_tests` runs whole setups in every threading mode against a
 loopback server that hashes and signs like a real one, with an `Authenticator`
 that follows a script. They need no KDC. The integration tests in
-`crates/smb/tests` use NTLM only.
+`crates/smb/tests` run with NTLM or with Kerberos, never with both enabled; CI
+does both. See `crates/smb/tests/README.md`.

@@ -386,10 +386,6 @@ impl Connection {
                     netname: client_netname.into(),
                 }
                 .into(),
-                EncryptionCapabilities {
-                    ciphers: encrypting_algorithms,
-                }
-                .into(),
                 CompressionCapabilities {
                     flags: CompressionCapsFlags::new()
                         .with_chained(!compression_algorithms.is_empty()),
@@ -398,6 +394,15 @@ impl Connection {
                 .into(),
                 SigningCapabilities { signing_algorithms }.into(),
             ];
+            // Windows rejects this context with INVALID_PARAMETER if it lists no ciphers.
+            if has_encryption {
+                ctx_list.push(
+                    EncryptionCapabilities {
+                        ciphers: encrypting_algorithms,
+                    }
+                    .into(),
+                );
+            }
             #[cfg(feature = "posix")]
             if self.config.posix_extension_mode != PosixExtensionMode::Disabled {
                 ctx_list.push(
@@ -937,6 +942,30 @@ pub(crate) mod tests {
         let handler = ConnectionMessageHandler::new(Guid::default(), None);
         assert!(handler.worker.set(worker).is_ok());
         HandlerReference::new(handler)
+    }
+
+    /// Windows rejects an encryption context without ciphers, so there must be none.
+    #[test]
+    fn negotiate_has_no_encryption_context_without_ciphers() {
+        let connection = connection_for_test(
+            "127.0.0.1:445".parse().unwrap(),
+            ConnectionConfig::default(),
+        );
+        for ciphers in [vec![], vec![EncryptionCipher::Aes128Gcm]] {
+            let offers_encryption = !ciphers.is_empty();
+            let request = connection._make_smb2_neg_request(
+                vec![Dialect::Smb0311],
+                vec![SigningAlgorithmId::AesCmac],
+                ciphers,
+                vec![],
+            );
+            let has_context = request
+                .negotiate_context_list
+                .unwrap()
+                .iter()
+                .any(|c| c.context_type == NegotiateContextType::EncryptionCapabilities);
+            assert_eq!(has_context, offers_encryption);
+        }
     }
 
     /// The SMB2 NEGOTIATE response a server sends to a multi-protocol (SMB1) negotiate
