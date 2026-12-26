@@ -7,8 +7,8 @@ for them, the transport traits, framing, timeouts, shutdown, and error kinds.
 
 Line references (`path:line`) were taken at commit `87c5e68`, before the
 fixes for #207/#208. Those fixes moved some lines, so search for the function
-name when a line no longer matches. Sections 6, 7, 9, 11 and 12 describe the
-behaviour after the fixes.
+name when a line no longer matches. Sections 5, 6, 7, 9, 11 and 12 describe
+the behaviour after the fixes, and section 5 names functions instead of lines.
 
 See also: [overview.md](overview.md) and the older design note in
 `crates/smb/src/connection/README.md`.
@@ -140,26 +140,52 @@ SmbTransport / SmbTransportRead / SmbTransportWrite  (crates/smb-transport/src/t
 6. It loops on `receive_next_cancellable` with the **same `msg_id`**
    (`:139-174`). Each interim response must carry the same `async_id`. Credits
    granted on interim responses are added to the final response's
-   `credit_request` (`:137`, `:160-167`), so `process_sequence_incoming` can
-   account for them (MS-SMB2 3.3.4.2).
+   `credit_request`, so `process_sequence_incoming` can account for them
+   (MS-SMB2 3.3.4.2). They are also stored in `options.async_grants`, in case
+   the receive fails and there is no final response to carry them.
 
 Each `receive_next` call in this loop is a new wait with a fresh timeout. In
 parallel mode, each call registers a new waiter for the same `msg_id`.
 
 ### The caller side (`ConnectionMessageHandler`)
 
-- `sendo` (`connection.rs:769`) sets the priority mask, then calls
-  `process_sequence_outgoing` (`:610`). That function acquires credits from
-  the `curr_credits` semaphore (which blocks until credits are available) and
-  assigns `message_id` from `curr_msg_id`. Then it calls `worker.send(msg)`.
-  CANCEL requests skip the sequencing step.
-- `recvo` (`connection.rs:796`) calls `worker.receive(&options)`, checks the
-  command and the server-to-redir flag, returns credits through
-  `process_sequence_incoming` (`:668`), and checks the status.
+- `sendo` sets the priority mask, then calls `process_sequence_outgoing`. That
+  function acquires credits from the `curr_credits` semaphore (which blocks
+  until credits are available) and assigns `message_id` from `curr_msg_id`.
+  Then it calls `worker.send(msg)`. CANCEL requests skip the sequencing step.
+- `recvo` calls `worker.receive(&options)`, returns the credits through
+  `process_sequence_incoming`, and checks the command, the server-to-redir
+  flag and the status.
 - Without large MTU, the connection has exactly 1 credit, so requests are
   serialized. With large MTU, many requests can be in flight at once, and
   responses can arrive out of order. That is why the parallel worker needs
   routing by message id.
+
+### Credits when a call fails
+
+**The connection stopped.** No response can bring credits any more.
+`ConnectionMessageHandler::set_worker` gives the worker's `StopState` the
+`curr_credits` semaphore (`StopState::close_on_stop`), and recording the stop
+reason closes it, whatever the reason: `stop()`, a server close, or a
+violation. Calls waiting for credits and later calls then fail at once with
+`stop_state().error()`, so they get the violation if there was one. The worker
+holds only the semaphore, never the handler, so there is no reference cycle.
+
+**The connection is still open.** A credit is permission to use one message
+ID, and the server accepts only the IDs it granted (MS-SMB2 3.2.4.1.6,
+3.3.5.2.3). So the client gets back only what it really has:
+
+| Failure | Credits |
+| --- | --- |
+| The request was never sent (it can't be signed or encrypted, it is too large for the transport, or the `async` call was dropped first) | Returned, together with the message ID, by `UnsentRequest`'s `Drop`. If a later request already took the next ID, neither is returned: the skipped ID stays unused. |
+| A response arrived and was rejected (wrong command, not a response) | Returned: the server granted them. Accounting comes before the checks. |
+| The receive failed after an interim response (a timeout, a cancelled watch) | What the interim response granted (`async_grants`). |
+| No response (timeout), or the response was discarded (a bad signature under `minimal-security-checks`) | **Not returned**: the server may still hold them, and grants in a discarded response can't be trusted. |
+| The transport failed halfway through a write (`single_threaded`) | Not returned: the server may have the request. |
+
+The last two rows leave a connection without large MTU with no credit, so the
+next call waits until the connection stops. A late response to a request that
+timed out is dropped, with its credits.
 
 ## 4. `SingleWorker` (`single_threaded`)
 
@@ -203,7 +229,7 @@ parallel mode, each call registers a new waiter for the same `msg_id`.
 
 `crates/smb/src/connection/worker/parallel/base.rs`
 
-### State (`base.rs:25-67`)
+### State (`ParallelWorker`, `WorkerAwaitState`)
 
 | Field | Purpose |
 | --- | --- |
@@ -212,7 +238,7 @@ parallel mode, each call registers a new waiter for the same `msg_id`.
 | `transformer` | Signing, encryption, and compression. |
 | `notify_messages_channel: std::sync::Mutex<Option<mpsc::Sender<IncomingMessage>>>` | Destination for msg id `u64::MAX` (oplock break and server-to-client notifications): the notification job's channel. `start_notify_channel` sets it, and refuses once the connection stopped. `stop_and_fail_waiters` drops it, which ends the job. A `std` mutex in both modes: it is never held across an `.await`. |
 | `sender: mpsc::Sender<B::SendMessage>` | User threads push serialized messages here. The send loop drains it. |
-| `stop_state: StopState` | Whether the connection stopped, and why (`StopReason`: `Requested`, `ConnectionClosed`, or `SecurityViolation(v)`; the first reason wins). Set by `stop_and_fail_waiters(reason)`, which `ParallelWorker::stop()`, `disconnect_on` and the backends' receive-loop exit call, and by `incoming_data_callback` for a violation. `stopped()` reads it in `send` and `receive_next`, and `error()` gives callers `ConnectionStopped` or the violation. |
+| `stop_state: StopState` | Whether the connection stopped, and why (`StopReason`: `Requested`, `ConnectionClosed`, or `SecurityViolation(v)`; the first reason wins). Set by `stop_and_fail_waiters(reason)`, which `ParallelWorker::stop()`, `disconnect_on` and the backends' receive-loop exit call, and by `incoming_data_callback` for a violation. `stopped()` reads it in `send` and `receive_next`, and `error()` gives callers `ConnectionStopped` or the violation. Recording the reason also closes the connection's credits (section 3). |
 | `timeout: AtomicU64` (ms) | Connection timeout, used as the default per-receive wait. |
 
 Ownership: `ParallelWorker.backend_impl -> Arc<Backend>`. The backend does
@@ -225,26 +251,25 @@ and the connection the backend holds, once both loops end
 `sender`, alive, the send channel's receiver never sees "all senders
 dropped" while the loops run.
 
-### Backend abstraction (`backend_trait.rs:12-43`, `MultiWorkerBackend`)
+### Backend abstraction (`backend_trait.rs`, `MultiWorkerBackend`)
 
 | Item | `AsyncBackend` | `ThreadingBackend` |
 | --- | --- | --- |
 | `SendMessage` | `IoVec` | `SendLoopMessage`: `Send(IoVec)` or `Stop` |
-| send channel (`make_send_channel_pair`) | `tokio::sync::mpsc::channel(100)` (bounded, `async_backend.rs:218`) | `std::sync::mpsc::channel()` (unbounded, `threading_backend.rs:205`) |
+| send channel (`make_send_channel_pair`) | `tokio::sync::mpsc::channel(100)` (bounded) | `std::sync::mpsc::channel()` (unbounded) |
 | `AwaitingNotifier` / `AwaitingWaiter` | `tokio::sync::oneshot` | `std::sync::mpsc::{Sender, Receiver}` |
-| `wait_on_waiter(rx, timeout)` | `async_backend.rs:187-203` | `threading_backend.rs:176-190` |
-| `send_notify(tx, msg)` | `async_backend.rs:205-212` | `threading_backend.rs:192-199` |
+| `wait_on_waiter(rx, timeout)` | `select!` of the receiver and a sleep | `recv_timeout` |
 | loops | tokio tasks | `std::thread::spawn` |
 | loop cancellation | `CancellationToken` + `select!` over each whole loop step | `AtomicBool stopped`, `SendLoopMessage::Stop`, and a transport shutdown handle that closes the connection to end blocked reads and writes |
 
 ### Sending
 
-1. `ParallelWorker::send` (`base.rs:253-276`) runs
+1. `ParallelWorker::send` runs
    `transformer.transform_outgoing(msg)` (signing, compression, and
    encryption, in the caller's thread or task), then
    `B::wrap_msg_to_send(iovec)`, then `self.sender.send(...)`. A closed
-   channel is mapped to **`Error::ConnectionStopped`** (`:270-273`). The test
-   `closed_send_channel_is_a_typed_disconnect` (`base.rs:352-369`) covers this.
+   channel is mapped to the stopped connection's error. The test
+   `closed_send_channel_is_a_typed_disconnect` covers this.
 2. The backend's send loop receives from the channel and calls
    `ParallelWorker::outgoing_data_callback(IoVec, wtransport)`, which calls
    `wtransport.send(&m)` (writes the framing header and the iovec, see
@@ -262,38 +287,41 @@ for the full timeout.
 ### Receiving and routing
 
 The receive loop calls `rtransport.receive()` and passes the result to
-`ParallelWorker::incoming_data_callback` (`base.rs:96-168`):
+`ParallelWorker::incoming_data_callback`:
 
 1. `message?`: a transport error is returned as `Error::TransportError(_)`,
    and the loop decides what to do with it.
 2. `transformer.transform_incoming` decrypts, decompresses, and verifies the
-   signature (`transformer.rs:264`). On `TranformFailed` (sic) with
-   `msg_id: Some(id)` (a signature verification failure), the error is routed
-   to that id's waiter. Without a msg id, the error goes back to the loop,
-   which logs it.
-3. `msg_id == u64::MAX` (`:124`): only `OplockBreakNotify` or
+   signature. A `SecurityViolation` that should end the connection
+   (`should_disconnect`: by default every violation) is recorded in
+   `stop_state`, and the callback returns `ConnectionStopped`: the loop ends as
+   on a server close, and its cleanup fails every waiter with the violation.
+   Any other error goes to the waiter of the message it is about
+   (`Error::associated_msg_id`): a `TranformFailed` (sic) with a message id, or
+   an `InvalidSignature` under `minimal-security-checks`. Without an id, the
+   error goes back to the loop, which logs it.
+3. `msg_id == UNSOLICITED_MESSAGE_ID` (`u64::MAX`): only `OplockBreakNotify` or
    `ServerToClientNotification` are accepted. They are forwarded to
    `notify_messages_channel` if one is set (the sender is cloned out of the
    lock first), otherwise they are dropped with a log line.
 4. Otherwise, under the state lock: if `awaiting` has a waiter for `msg_id`,
    it is removed and signalled with `B::send_notify(tx, msg)`. If not, the
-   message goes into `pending` (`:155-166`).
+   message goes into `pending`.
 
-`ParallelWorker::receive_next` (`base.rs:278-314`):
+`ParallelWorker::receive_next`:
 
-1. Under the state lock: if `self.stopped()`, it returns the stopped
-   connection's error (`stop_state.error()`).
-   If `pending` has the id, it removes and returns that entry. Otherwise it
+1. Under the state lock: if `pending` has the id, it removes and returns that
+   entry, also after the connection stopped. Otherwise, if `self.stopped()`, it
+   returns the stopped connection's error (`stop_state.error()`). Otherwise it
    creates a notifier/waiter pair and inserts the notifier into `awaiting`.
 2. Outside the lock: `B::wait_on_waiter(rx, timeout)`, where `timeout` is
-   `options.timeout` or, if unset, the connection timeout (`:306-308`).
-   - `Duration::ZERO` means wait forever (`threading_backend.rs:180`,
-     `async_backend.rs:191`).
+   `options.timeout` or, if unset, the connection timeout.
+   - `Duration::ZERO` means wait forever.
    - On timeout it returns `Error::OperationTimeout(ReceiveNextMessage, t)`.
    - If the notifier is dropped, it returns `Error::ConnectionStopped`. The
      tests `closed_response_channel_is_a_typed_disconnect` and
-     `response_timeout_is_distinct_from_disconnect` in both backends check
-     this.
+     `response_timeout_is_distinct_from_disconnect` check this in both
+     backends.
    - On timeout, the stale entry **stays in `awaiting`**. A late response is
      then sent to a dropped receiver, so `send_notify` fails with
      `MessageProcessingError`, which the receive loop logs.
@@ -767,13 +795,15 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
 | `closed_send_channel_is_a_typed_disconnect`: builds a `ParallelWorker` with `base::tests::worker_for_test` and a dropped channel receiver, and expects `send()` to return `ConnectionStopped` | `parallel/base.rs` | async + multi_threaded (the `Backend` alias is picked by `cfg`) |
 | `buffered_response_is_returned_after_stop` (#208), `stop_releases_waiters_before_stopping_the_backend` | `parallel/base.rs` | async + multi_threaded |
 | `slow_responses_keep_framing` (#207), `stop_on_an_idle_connection_returns_promptly`, `closed_connection_fails_fast_and_stops_cleanly` (#208): a real worker over a loopback socket | `connection/worker/tests.rs` | all three |
-| `stop_and_close_release_waiters_and_end_both_loops`: a table of cases over a loopback socket. User stop when idle, mid-header, mid-body, and with a send blocked on a peer that doesn't read; server FIN mid-header, mid-body, and later; server RST. Each case checks that a waiting request gets `ConnectionStopped`, that `stop()` and the waiting request return within 2 s (the initial send and `queue_blocking_send` are awaited without that deadline), and that both loops end (before `stop()` when the server closed) | `parallel/tests.rs` | async + multi_threaded |
+| `stop_and_close_release_waiters_and_end_both_loops`: a table of cases over a loopback socket. User stop when idle, mid-header, mid-body, and with a send blocked on a peer that doesn't read (several messages, each below the transport's 16 MiB limit); a violation reported or received, idle and with a blocked send; server FIN mid-header, mid-body, and later; server RST. Each case checks that a waiting request gets `ConnectionStopped` or the violation, that `stop()` and the waiting request return within 2 s (the initial send and `queue_blocking_send` are awaited without that deadline), and that both loops end (before `stop()` when the server closed) | `parallel/tests.rs` | async + multi_threaded |
 | `concurrent_stops` (two `stop()`s at once, on an open connection and racing a server close: one `Ok`, one `InvalidState`), `drop_without_stop` (the loops still end once the server closes, and the worker and backend are freed: no reference cycle) | `parallel/tests.rs` | async + multi_threaded |
 | `test_concurrent_connect_is_invalid_state` (#215): two concurrent `connect()` calls against a loopback server that answers the SMB1 negotiate only after both arrive; one gets `InvalidState`, neither panics | `connection.rs` | all three |
 | `closed_response_channel_is_a_typed_disconnect`, `response_timeout_is_distinct_from_disconnect` | `parallel/tests.rs` | async + multi_threaded |
 | `job_ends_when_the_connection_stops`: after a user stop and after a server close, the notification job ends and releases the handler (strong count 1, weak count 0) within 2 s | `connection/notification_job.rs` | async + multi_threaded |
 | `start_without_a_runtime_is_an_error`: starting the job on a plain thread is `InvalidState`, not a panic, and the job can still be started afterwards | `connection/notification_job.rs` | async |
 | `handler_with_a_job_is_freed_when_dropped`: a handler with a running job is freed once the user drops it (`Weak::upgrade` fails within 2 s) | `connection/notification_job.rs` | all three (`single_threaded` starts no job) |
+| `calls_without_credits_fail_when_the_connection_stops`: with the only credit taken, a waiting call and a later one fail within 2 s with the violation or `ConnectionStopped`, after a violation, a server close and `close()`; `close()` returns | `connection.rs` | all three |
+| `unsent_request_returns_its_credit_and_message_id`, `failed_receive_returns_only_granted_credits`: the table in [Credits when a call fails](#credits-when-a-call-fails) | `connection.rs` | all three |
 | `notifications_are_delivered_and_dont_stall_receive`: notifications reach the session, and more than the async channel holds don't stall the receive loop | `connection.rs` | async + multi_threaded |
 | `pauses_keep_message_framing`, `shutdown_wakes_a_blocked_read`, `io_error_kinds_map_to_explicit_errors`, `read_timeout_needs_a_configured_timeout` (sync), `shutdown_handle_wakes_a_blocked_read_and_write` | `crates/smb-transport/src/tcp/transport.rs` | transport sync / async |
 | `transport_errors_convert_to_one_error_per_condition`, `io_adapters_preserve_categories_and_typed_causes` | `crates/smb/src/error.rs` | all |
