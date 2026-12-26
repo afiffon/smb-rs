@@ -61,6 +61,9 @@ impl Transformer {
     }
 
     /// Notifies that a session has started.
+    ///
+    /// Fails if another ready session has the same ID. The ID comes from the server, and
+    /// taking it over would leave that session without its keys.
     pub async fn session_started(
         &self,
         session: &Arc<RwLock<SessionAndChannel>>,
@@ -73,10 +76,17 @@ impl Transformer {
         }
 
         let session_id = { session.read().await?.session_id };
-        self.sessions
-            .write()
-            .await?
-            .insert(session_id, session.clone());
+        let mut sessions = self.sessions.write().await?;
+        if let Some(existing) = sessions.get(&session_id)
+            && !Arc::ptr_eq(existing, session)
+            && existing.read().await?.session.read().await?.is_ready()
+        {
+            return Err(crate::Error::InvalidState(format!(
+                "Session {session_id} already exists on this connection!",
+            )));
+        }
+        sessions.insert(session_id, session.clone());
+        drop(sessions);
 
         log::trace!(
             "Session {} started and inserted to worker {:p}.",
@@ -93,13 +103,17 @@ impl Transformer {
         session: &Arc<RwLock<SessionAndChannel>>,
     ) -> crate::Result<()> {
         let session_id = { session.read().await?.session_id };
-        self.sessions
-            .write()
-            .await?
-            .remove(&session_id)
-            .ok_or(crate::Error::InvalidState(format!(
+        let mut sessions = self.sessions.write().await?;
+        if !sessions
+            .get(&session_id)
+            .is_some_and(|existing| Arc::ptr_eq(existing, session))
+        {
+            return Err(crate::Error::InvalidState(format!(
                 "Session {session_id} not found!",
-            )))?;
+            )));
+        }
+        sessions.remove(&session_id);
+        drop(sessions);
 
         log::trace!(
             "Session {} ended and removed from worker {:p}.",

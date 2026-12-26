@@ -64,6 +64,11 @@ impl OutgoingMessage {
         self
     }
 
+    pub fn with_compress(mut self, compress: bool) -> Self {
+        self.compress = compress;
+        self
+    }
+
     pub fn with_channel_id(mut self, channel_id: Option<u32>) -> Self {
         self.channel_id = channel_id;
         self

@@ -37,17 +37,19 @@ when `Authenticator::authentication_completed()`.
 
 `complete_setup` follows the order of MS-SMB2 3.2.5.3.1:
 
-1. A response that is neither signed nor encrypted is a
-   `SecurityViolation::UnsignedMessage`, unless its flags make it a guest or
-   anonymous session.
+1. An unsigned response is a `SecurityViolation::UnsignedMessage`, unless its
+   flags make a **new** session a guest or anonymous one. A binding's response
+   is always signed, whatever its flags. Encryption doesn't replace the
+   signature: the new session has no keys yet, so only another session's keys
+   could have decrypted the response.
 2. Finalize the preauthentication hash. It ends with the last request: the
    successful response is not part of it.
 3. Give the response's token to the context. It must complete, with nothing
    more to send.
 4. Take the session key, and derive the session's and the channel's keys.
 5. Verify the response's signature with the new channel's key.
-6. Only now install the channel, register the session with the worker, and
-   make it ready.
+6. Only now install the channel, make the session ready (which may still
+   reject it, for example a guest), and register it with the worker.
 
 The signature can't be checked earlier, because its key may depend on the
 token inside the same response. So the transformer
@@ -56,10 +58,20 @@ response on **unverified**, with `form.signed` unset. `complete_setup` is the
 only code that accepts one. Elsewhere it fails the usual checks (a ready
 session treats it as `UnexpectedSessionSetupResponse`).
 
-A new session is registered last because registering replaces any session with
-the same ID, and the ID comes from the response being verified.
-`SessionSetup::registered` tells the cleanup whether there is something to
-remove.
+The signature covers the header as the server sent it, so step 5 reads it from
+the raw message. The worker changes the parsed one: it adds the credits of an
+earlier `STATUS_PENDING` response.
+
+A new session is registered last because its ID comes from the server.
+`Transformer::session_started` also refuses an ID that another ready session
+has, since even an accepted guest response isn't signed. `session_ended` removes
+only the very session it is given. `SessionSetup::registered` tells the cleanup
+whether there is something to remove.
+
+Until it is registered, the worker doesn't know the session. An encrypted
+message for it is then a `SecurityViolation::UnknownEncryptedSession`, which
+drops the connection. The client has sent nothing on the session yet, so only an
+unsolicited message could arrive that early.
 
 ## 3. Failures
 
@@ -67,7 +79,10 @@ A failure status is reported to the caller. The exception is
 `SigningMode::Required` on a new session, once a session ID and a key exist:
 an unsigned failure is then a `SecurityViolation::UnsignedMessage`, because it
 may be forged. In the first round nothing could have signed it, so its status
-is reported. A Kerberos failure (for example, clock skew) is therefore usually
+is reported. The worker can't verify a *signed* failure of a new session either,
+because the session isn't registered; that is an error too, without the status.
+Servers don't sign one, since the request wasn't signed (3.3.4.1.1).
+A Kerberos failure (for example, clock skew) is therefore usually
 reported with its real status.
 
 ## 4. Binding a channel
@@ -80,6 +95,7 @@ the ready primary session:
   responses with it (`Session.SigningKey`, 3.2.5.1.3).
 - The final response is signed with the new channel's key (3.3.5.5.3), and
   verified in `complete_setup` like any other.
+- A guest or anonymous flag fails the binding (3.2.5.3.3).
 - A failure never touches the primary session.
 
 ## 5. SSPI flags
@@ -87,14 +103,30 @@ the ready primary session:
 `SspiAuthenticator::get_context_requirements` must not contain `USE_SESSION_KEY`.
 It asks Kerberos for user-to-user authentication: the first token is a TGT-REQ
 rather than an AP-REQ. Windows then needs more rounds, and Samba answers
-`LOGON_FAILURE`. NTLM doesn't need the flag: SSPI requires the SPNEGO MIC
-anyway when the server selects NTLM.
+`LOGON_FAILURE`.
 
-With both methods enabled, SSPI may fall back from Kerberos to NTLM. To test
-Kerberos itself, disable NTLM (`AuthMethodsConfig::with_ntlm(false)`, or
-`--no-ntlm` in `smb-cli`).
+The flag had a side effect: it made SSPI require the server's SPNEGO MIC, which
+proves that the server knows the password. Without it, SSPI requires the MIC for
+NTLM only if the server's challenge has `supportedMech`.
+`SspiAuthenticator::_check_ntlm_mic` closes that gap: it fails if NTLM completes
+before the server's last token, except for the `/GUEST` user. It matters for
+guest sessions, whose final response has no signature.
 
-## 6. Tests
+**With both methods enabled, Kerberos is not guaranteed.** SSPI falls back to
+NTLM if it can't get a ticket, for example because the KDC is unreachable, and
+an attacker on the network can cause that. To require Kerberos, or to test it,
+disable NTLM (`AuthMethodsConfig::with_ntlm(false)`, or `--no-ntlm` in
+`smb-cli`). The debug log names the mechanism of each step.
+
+## 6. Compression and pending responses
+
+- SESSION_SETUP requests are never compressed. The preauthentication hash covers
+  the SMB2 message, not its compressed form, and a Kerberos token is large
+  enough to be compressed.
+- The server may send `STATUS_PENDING` before any response. It isn't part of the
+  hash.
+
+## 7. Tests
 
 `setup::exchange_tests` runs whole setups in every threading mode against a
 loopback server that hashes and signs like a real one, with an `Authenticator`

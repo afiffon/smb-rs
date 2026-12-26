@@ -2,6 +2,9 @@ use crate::connection::{SigningMode, worker::WorkerImpl};
 use crate::session::authenticator::{Authenticator, SspiAuthenticator};
 
 use super::*;
+use binrw::BinRead;
+use smb_msg::Header;
+use std::io::Cursor;
 
 /// Session setup processor.
 ///
@@ -193,8 +196,6 @@ where
             self.last_setup_response = Some(response.message.content.to_sessionsetup()?);
         }
 
-        log::trace!("setup success, finishing up.");
-        T::on_setup_success(self).await?;
         Ok(())
     }
 
@@ -206,6 +207,8 @@ where
     /// token (Kerberos: the AP-REP carries the subkey). Until its signature is verified
     /// here, nothing it says is used except its token, which the security context
     /// authenticates by itself, and nothing outside this setup changes.
+    ///
+    /// Only a new guest or anonymous session has no signature to verify.
     async fn complete_setup(&mut self, response: IncomingMessage) -> crate::Result<()> {
         let setup_response = response.message.content.as_sessionsetup()?;
         let flags = setup_response.session_flags;
@@ -213,8 +216,10 @@ where
             .await?;
 
         // MS-SMB2 3.2.5.3.1: the final response of an authenticated session is signed.
+        // So is that of any binding, whatever its flags (3.3.5.5.3). Encryption doesn't replace
+        // the signature here: this session has no keys yet, so another one's decrypted it.
         let signed = self.is_signed(&response);
-        if !signed && !response.form.encrypted && !flags.is_guest_or_null_session() {
+        if !signed && (T::BINDING || !flags.is_guest_or_null_session()) {
             let violation = SecurityViolation::UnsignedMessage {
                 command: Command::SessionSetup,
             };
@@ -226,8 +231,13 @@ where
         self.complete_authentication(&setup_response.buffer).await?;
 
         let channel = self.make_channel().await?;
-        if signed && !response.form.signed_or_encrypted() {
-            let mut header = response.message.header.clone();
+        if signed {
+            // Not `response.message.header`: the worker updates its credits after an interim
+            // response.
+            let raw_header = response.raw.first().ok_or_else(|| {
+                Error::InvalidMessage("Session setup response has no data.".into())
+            })?;
+            let mut header = Header::read_le(&mut Cursor::new(&raw_header[..]))?;
             match channel
                 .signer()?
                 .clone()
@@ -243,9 +253,10 @@ where
 
         // The response is authentic: the session may now be used.
         self.session_state()?.write().await?.set_channel(channel);
-        self.register_session().await?;
         self.flags = Some(flags);
-        Ok(())
+        // Before registering, because it may still reject the session.
+        T::on_setup_success(self).await?;
+        self.register_session().await
     }
 
     /// Whether the server signed this response.
@@ -304,8 +315,9 @@ where
     /// Registers the session with the connection's worker, which signs, verifies, encrypts
     /// and decrypts its messages from then on.
     ///
-    /// A new session is registered only once the server has proven that it owns the session
-    /// ID: registering replaces any session with the same ID.
+    /// A new session is registered last, once it is authentic and ready, so that a failed
+    /// setup never touches the worker's sessions. Fails if the worker already has another
+    /// ready session with this ID.
     async fn register_session(&mut self) -> crate::Result<()> {
         if self.registered {
             return Ok(());
@@ -351,7 +363,9 @@ where
         let roptions = ReceiveOptions::default()
             .with_status(&[Status::MoreProcessingRequired, Status::Success])
             .with_cmd(Some(Command::SessionSetup))
-            .with_msg_id(for_msg_id);
+            .with_msg_id(for_msg_id)
+            // A server may answer STATUS_PENDING first, if it is slow to authenticate the user.
+            .with_allow_async(true);
 
         let response = match &self.handler {
             Some(handler) => {
@@ -460,6 +474,8 @@ pub(crate) trait SessionSetupProperties: Sized {
             .into(),
         )
         .with_return_raw_data(true)
+        // The preauthentication hash covers the request as the server sees it, decompressed.
+        .with_compress(false)
     }
 
     async fn make_request<A>(
@@ -547,10 +563,19 @@ impl SessionSetupProperties for SmbSessionBind {
         );
     }
 
-    async fn on_setup_success<A>(_setup: &mut SessionSetup<Self, A>) -> crate::Result<()>
+    async fn on_setup_success<A>(setup: &mut SessionSetup<Self, A>) -> crate::Result<()>
     where
         A: Authenticator,
     {
+        // MS-SMB2 3.2.5.3.3. The server never binds such a session (3.3.5.5).
+        if setup
+            .flags
+            .is_some_and(|flags| flags.is_guest_or_null_session())
+        {
+            return Err(Error::SessionBindRejected(
+                BindRejection::GuestOrAnonymousSession,
+            ));
+        }
         Ok(())
     }
 }
@@ -712,6 +737,7 @@ mod tests {
                 );
                 assert_eq!(actual, (can_sign, can_sign && mode == Required), "{mode:?}");
                 assert_eq!(request.message.header.flags.signed(), signed, "{mode:?}");
+                assert!(!request.compress);
             }
             assert!(
                 bind.message

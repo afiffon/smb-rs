@@ -2,6 +2,8 @@
 //! a scripted authenticator, so any mechanism's exchange can be tested without a KDC.
 
 use super::*;
+#[cfg(feature = "encrypt_aes128ccm")]
+use crate::connection::{transformer::tests::server_encrypt, worker::tests::echo};
 use crate::{
     connection::{
         ConnectionConfig,
@@ -12,6 +14,8 @@ use crate::{
     },
     dialects::DialectImpl,
 };
+#[cfg(feature = "encrypt_aes128ccm")]
+use smb_msg::EncryptedMessage;
 use smb_msg::{Dialect, ErrorResponse, SessionSetupResponse};
 use std::{
     collections::VecDeque,
@@ -47,6 +51,8 @@ struct Reply {
     sign: Sign,
     flags: SessionFlags,
     session_id: u64,
+    /// Sent asynchronously, after a STATUS_PENDING response.
+    pending: bool,
 }
 
 fn reply(status: Status, token: &'static [u8], sign: Sign) -> Reply {
@@ -56,6 +62,7 @@ fn reply(status: Status, token: &'static [u8], sign: Sign) -> Reply {
         sign,
         flags: SessionFlags::new(),
         session_id: SESSION,
+        pending: false,
     }
 }
 
@@ -170,6 +177,19 @@ fn serve_setup(
             let mut response = response(command, message_id, reply.session_id, content);
             response.header.status = reply.status as u32;
             response.header.flags.set_signed(reply.sign != No);
+            if reply.pending {
+                const ASYNC_ID: u64 = 8;
+                response.header.to_async(ASYNC_ID);
+                let mut interim = self::response(
+                    command,
+                    message_id,
+                    reply.session_id,
+                    ErrorResponse { error_data: vec![] },
+                );
+                interim.header.status = Status::Pending as u32;
+                interim.header.to_async(ASYNC_ID);
+                socket.write_all(&frame(message(&interim))).unwrap();
+            }
             let mut raw = IoVec::from(message(&response));
             if let With(key) | Tampered(key) = reply.sign {
                 // An interim response is signed only in a binding, by the primary session.
@@ -201,6 +221,8 @@ struct Outcome {
     result: crate::Result<Arc<RwLock<SessionAndChannel>>>,
     /// Whether the worker has a session with the ID [`SESSION`].
     registered: bool,
+    /// Whether a violation dropped the connection.
+    disconnected: bool,
     requests: Vec<Vec<u8>>,
 }
 
@@ -223,12 +245,24 @@ async fn run<T: SessionSetupProperties>(
 
     let result = setup.setup().await;
     let registered = has_session(worker.transformer(), SESSION).await;
-    // Fails if a violation already dropped the connection.
+    if result.is_err()
+        && !T::BINDING
+        && let Some(session) = &setup.session_state
+    {
+        let session = session.read().await.unwrap();
+        let session = session.session.read().await.unwrap();
+        assert!(session.is_invalid(), "a failed setup left a usable session");
+    }
+    let echo = OutgoingMessage::new(smb_msg::EchoRequest::default().into());
+    let sent = worker.send(echo).await;
+    let disconnected = matches!(sent, Err(Error::SecurityViolation(_)));
+    // Fails if the connection was already dropped.
     worker.stop().await.ok();
     drop((setup, upstream, worker));
     Outcome {
         result,
         registered,
+        disconnected,
         requests: server.join().unwrap(),
     }
 }
@@ -262,6 +296,10 @@ async fn setup_completes_in_any_round() {
             reply(MORE, b"challenge", No),
             reply(SUCCESS, b"mic", With(KEY)),
         ]),
+        ("two rounds, with pending responses", two_rounds(), vec![
+            Reply { pending: true, ..reply(MORE, b"challenge", No) },
+            Reply { pending: true, ..reply(SUCCESS, b"mic", With(KEY)) },
+        ]),
         ("three rounds, with an early key", vec![
             step(b"", b"tgt-req", None, false),
             step(b"tgt-rep", b"ap-req", Some(TICKET), false),
@@ -289,6 +327,33 @@ async fn setup_completes_in_any_round() {
             assert!(session.is_ready());
         }
     }
+}
+
+/// The new session's encryption keys derive from the final key, not from an earlier one.
+#[cfg(feature = "encrypt_aes128ccm")]
+#[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+async fn new_session_decrypts_with_the_final_key() {
+    let info = info(Dialect::Smb0302, SigningMode::Required);
+    // `server_encrypt` uses the key of `session_with_channel`.
+    let steps = vec![
+        step(b"", b"ap-req", Some(TICKET), false),
+        step(b"ap-rep", b"", Some(PRIMARY), true),
+    ];
+    let replies = vec![Reply {
+        flags: SessionFlags::new().with_encrypt_data(true),
+        ..reply(SUCCESS, b"ap-rep", With(PRIMARY))
+    }];
+    let outcome = run::<SmbSessionNew>(&info, steps, replies, None).await;
+
+    let session = outcome.result.unwrap();
+    let session = session.read().await.unwrap();
+    let session = session.session.read().await.unwrap();
+    let plain = message(&echo(1, SESSION));
+    let encrypted = server_encrypt(&info, SESSION, plain.clone());
+    let encrypted = EncryptedMessage::read_le(&mut Cursor::new(encrypted)).unwrap();
+    let mut decryptor = session.decryptor().unwrap().unwrap().clone();
+    let (_, decrypted) = decryptor.decrypt_message(encrypted).unwrap();
+    assert_eq!(decrypted, plain);
 }
 
 /// A success that isn't authentic, or that the security context doesn't agree with, fails
@@ -346,6 +411,7 @@ async fn unacceptable_success_is_rejected() {
         ("context has more to send",
             vec![step(b"", b"a", Some(KEY), false), step(b"b", b"c", Some(KEY), true)],
             vec![reply(SUCCESS, b"b", With(KEY))], invalid_state),
+        ("context has nothing to send", vec![step(b"", b"", None, false)], vec![], invalid_state),
         ("more processing after the context completed",
             vec![step(b"", b"a", Some(KEY), true)], vec![reply(MORE, b"b", No)],
             |e| matches!(e, Error::UnexpectedMessageStatus(s) if *s == MORE as u32)),
@@ -355,42 +421,64 @@ async fn unacceptable_success_is_rejected() {
         let outcome = run::<SmbSessionNew>(&info, steps, replies, None).await;
         match outcome.result {
             Ok(_) => panic!("{name}: accepted"),
-            Err(e) => assert!(expected(&e), "{name}: {e:?}"),
+            Err(e) => {
+                assert!(expected(&e), "{name}: {e:?}");
+                let violation = matches!(e, Error::SecurityViolation(_));
+                let drops = violation && !cfg!(feature = "minimal-security-checks");
+                assert_eq!(outcome.disconnected, drops, "{name}");
+            }
         }
         assert!(!outcome.registered, "{name}: the session is registered");
     }
 }
 
-/// A forged success can't replace a session that has the ID it names, nor can its
-/// cleanup remove that session.
+/// A success can't replace a ready session that has the ID it names, nor can the failed
+/// setup's cleanup remove that session: neither a forged one, nor that of a guest, which isn't
+/// signed, nor even an authentic one.
 #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
-async fn forged_success_does_not_affect_another_session() {
-    let info = info(Dialect::Smb0302, SigningMode::Required);
-    let replies = vec![reply(SUCCESS, b"ap-rep", With(TICKET))];
-    let (addr, _server) = serve_setup(info.clone(), replies);
-    let worker = start_worker(addr).await;
-    worker.negotaite_complete(&info).await.unwrap();
-    let existing = session_with_channel(SESSION, SessionFlags::new(), &info);
-    worker.session_started(&existing).await.unwrap();
-    let upstream = handler_for_test(worker.clone());
-    let authenticator = ScriptedAuthenticator::new(one_round());
-    let mut setup = SessionSetup::<SmbSessionNew, _>::with_authenticator(
-        authenticator,
-        &upstream,
-        &info,
-        7,
-        None,
-    )
-    .await
-    .unwrap();
+async fn success_does_not_affect_another_session() {
+    let guest = Reply {
+        flags: SessionFlags::new().with_is_guest(true),
+        ..reply(SUCCESS, b"ap-rep", No)
+    };
+    for (mode, reply) in [
+        (
+            SigningMode::Required,
+            reply(SUCCESS, b"ap-rep", With(TICKET)),
+        ),
+        (SigningMode::Required, reply(SUCCESS, b"ap-rep", With(KEY))),
+        (SigningMode::Required, guest),
+        (SigningMode::Enabled, guest),
+    ] {
+        let info = info(Dialect::Smb0302, mode);
+        let (addr, _server) = serve_setup(info.clone(), vec![reply]);
+        let worker = start_worker(addr).await;
+        worker.negotaite_complete(&info).await.unwrap();
+        let existing = session_with_channel(SESSION, SessionFlags::new(), &info);
+        worker.session_started(&existing).await.unwrap();
+        let upstream = handler_for_test(worker.clone());
+        let authenticator = ScriptedAuthenticator::new(one_round());
+        let mut setup = SessionSetup::<SmbSessionNew, _>::with_authenticator(
+            authenticator,
+            &upstream,
+            &info,
+            7,
+            None,
+        )
+        .await
+        .unwrap();
 
-    let result = setup.setup().await;
-    assert!(result.is_err());
-    let registered = has_session(worker.transformer(), SESSION).await;
-    assert!(registered);
-    let existing = existing.read().await.unwrap();
-    let existing = existing.session.read().await.unwrap();
-    assert!(existing.is_ready());
+        let result = setup.setup().await;
+        assert!(result.is_err());
+        let same_id = session_with_channel(SESSION, SessionFlags::new(), &info);
+        let ended = worker.session_ended(&same_id).await;
+        assert!(ended.is_err());
+        // Fails unless this very session is still registered.
+        worker.session_ended(&existing).await.unwrap();
+        let existing = existing.read().await.unwrap();
+        let existing = existing.session.read().await.unwrap();
+        assert!(existing.is_ready());
+    }
 }
 
 /// The server doesn't sign the final response of a guest session, so its flags decide
@@ -431,6 +519,7 @@ async fn unsigned_guest_success_by_signing_mode() {
 async fn unsigned_setup_failure_reply_by_signing_mode() {
     let failure = reply(Status::LogonFailure, b"", No);
     for (mode, rejected) in [
+        (SigningMode::Disabled, false),
         (SigningMode::Enabled, false),
         (SigningMode::RequiredUnlessGuest, false),
         (SigningMode::Required, true),
@@ -457,6 +546,15 @@ async fn unsigned_setup_failure_reply_by_signing_mode() {
             assert!(is_status(&error), "{mode:?}: {error:?}");
         }
 
+        let no_key = vec![
+            step(b"", b"negotiate", None, false),
+            step(b"challenge", b"more", None, false),
+        ];
+        let replies = vec![reply(MORE, b"challenge", No), failure];
+        let outcome = run::<SmbSessionNew>(&info, no_key, replies, None).await;
+        let error = outcome.result.err().unwrap();
+        assert!(is_status(&error), "{mode:?}, no key yet: {error:?}");
+
         let outcome = run::<SmbSessionNew>(&info, one_round(), vec![failure], None).await;
         let error = outcome.result.err().unwrap();
         assert!(is_status(&error), "{mode:?}, first round: {error:?}");
@@ -468,35 +566,59 @@ async fn unsigned_setup_failure_reply_by_signing_mode() {
 /// any round. The primary session stays ready whatever the outcome.
 #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
 async fn binding_responses_are_verified_with_their_keys() {
+    #[derive(Debug, PartialEq)]
+    enum Expected {
+        Bound,
+        Violation,
+        GuestRejected,
+    }
+    use Expected::*;
+    let guest = |sign| Reply {
+        flags: SessionFlags::new().with_is_guest(true),
+        ..reply(SUCCESS, b"ap-rep", sign)
+    };
     #[rustfmt::skip]
-    let cases = [
+    let cases = || [
         ("two rounds", two_rounds(), vec![
             reply(MORE, b"challenge", With(PRIMARY)),
             reply(SUCCESS, b"mic", With(KEY)),
-        ], true),
-        ("one round", one_round(), vec![reply(SUCCESS, b"ap-rep", With(KEY))], true),
+        ], Bound),
+        ("one round", one_round(), vec![reply(SUCCESS, b"ap-rep", With(KEY))], Bound),
         ("final response signed by the primary", one_round(),
-            vec![reply(SUCCESS, b"ap-rep", With(PRIMARY))], false),
+            vec![reply(SUCCESS, b"ap-rep", With(PRIMARY))], Violation),
         ("unsigned final response", one_round(),
-            vec![reply(SUCCESS, b"ap-rep", No)], false),
-        ("unsigned interim response", two_rounds(), vec![reply(MORE, b"challenge", No)], false),
+            vec![reply(SUCCESS, b"ap-rep", No)], Violation),
+        ("unsigned final response of a guest", one_round(), vec![guest(No)], Violation),
+        ("unsigned final response of an anonymous user", one_round(),
+            vec![Reply { flags: SessionFlags::new().with_is_null_session(true), ..guest(No) }], Violation),
+        ("signed final response of a guest", one_round(), vec![guest(With(KEY))], GuestRejected),
+        ("unsigned interim response", two_rounds(), vec![reply(MORE, b"challenge", No)], Violation),
     ];
     let info = info(Dialect::Smb0302, SigningMode::Required);
-    for (name, steps, replies, accepted) in cases {
-        let primary = session_with_channel(SESSION, SessionFlags::new(), &info);
+    // A session that encrypts signs its bindings too.
+    let encrypts = [false, true].map(|encrypts| encrypts && cfg!(feature = "encrypt_aes128ccm"));
+    let cases = encrypts
+        .into_iter()
+        .flat_map(|e| cases().map(|case| (e, case)));
+    for (encrypts, (name, steps, replies, expected)) in cases {
+        let primary = session_with_channel(
+            SESSION,
+            SessionFlags::new().with_encrypt_data(encrypts),
+            &info,
+        );
         let outcome = run::<SmbSessionBind>(&info, steps, replies, Some(&primary)).await;
-        match outcome.result {
+        let actual = match outcome.result {
             Ok(session) => {
-                assert!(accepted, "{name}: accepted");
                 let session = session.read().await.unwrap();
                 assert_eq!(session.channel.as_ref().unwrap().id(), 7, "{name}");
+                Bound
             }
-            Err(e) => assert!(
-                !accepted && matches!(e, Error::SecurityViolation(_)),
-                "{name}: {e:?}"
-            ),
-        }
-        assert_eq!(outcome.registered, accepted, "{name}");
+            Err(Error::SecurityViolation(_)) => Violation,
+            Err(Error::SessionBindRejected(_)) => GuestRejected,
+            Err(e) => panic!("{name}: {e:?}"),
+        };
+        assert_eq!(actual, expected, "{name}");
+        assert_eq!(outcome.registered, expected == Bound, "{name}");
         for request in outcome.requests {
             assert_ne!(request[48..64], [0; 16], "{name}: unsigned request");
         }
