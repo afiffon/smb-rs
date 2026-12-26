@@ -35,9 +35,10 @@ whole round.
    commits onto the PR branch before the verifier checks it and before the
    push.
 4. **Verifier (read-only on the code).** A fresh subagent checks every unresolved thread
-   against the code at HEAD, not against the implementers' reports. It runs
-   the full verification, looks for bugs the changes introduced, and drafts
-   one reply per thread with the real commit hashes.
+   against the code at HEAD, not against the implementers' reports. It checks
+   that the code builds, looks for bugs the changes introduced, and drafts
+   one reply per thread with the real commit hashes. The heavy testing is
+   left to CI.
 5. **Fix-up.** If the verifier finds gaps, run another implementation phase
    for them, integrate its commits onto the PR branch the same way, then
    send the verifier back to recheck.
@@ -117,9 +118,10 @@ short:
 
 ## 4. Verify, commit, push
 
-- Run the checks in
-  [CLAUDE.md: Local verification](../../CLAUDE.md#local-verification) for
-  every mode you touched (normally all three).
+- Follow
+  [CLAUDE.md: Local verification](../../CLAUDE.md#local-verification): a
+  simple build in one mode, then push and let CI run the rest. Run more
+  locally only for a good reason.
 - Commit in focused commits with conventional prefixes. Don't bypass hooks or
   signing.
 - Push to the PR branch only. No force-push unless the user asks.
@@ -171,3 +173,5 @@ mutation($thread: ID!) {
   [CLAUDE.md: Pull requests](../../CLAUDE.md#pull-requests)).
 - Report to the user: threads fixed, threads answered, threads left open and
   why, anything skipped or needing their decision.
+- Remove the worktrees and build artifacts the round created (see
+  [CLAUDE.md: Cleanup](../../CLAUDE.md#cleanup)).

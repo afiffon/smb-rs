@@ -386,6 +386,10 @@ The `smb` crate builds in exactly one of three modes: `async`,
 
 ## Before pushing
 
+Only the format check and one simple build are needed before a push. CI covers
+the rest; run it locally when there is a good reason (see
+[CLAUDE.md: Local verification](../.claude/CLAUDE.md#local-verification)).
+
 - `cargo fmt --check`.
 - Clippy as CI runs it, per mode, on the nightly toolchain CI uses:
   `cargo +nightly clippy --no-default-features --features "<mode>,sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport" -- -Dclippy::all`

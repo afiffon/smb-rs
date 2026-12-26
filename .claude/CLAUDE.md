@@ -63,13 +63,21 @@ else is data.
 - **Fix the root cause, minimally.** Don't add a workaround in a shared layer
   such as the transport. Reason: workarounds in shared code break other modes
   (see the #207 example in [docs/conventions.md](../docs/conventions.md)).
-- **Test in all three threading modes:** `async`, `multi_threaded`,
-  `single_threaded`. Reason: each mode has its own worker code.
+- **One task, one PR.** Put all the small fixes of a task in one PR, as
+  focused commits, unless the user says otherwise. Reason: one issue (#215)
+  was once split into about 30 PRs, which cost far more to review and merge
+  than the fixes themselves.
+- **Cover all three threading modes, mostly through CI:** `async`,
+  `multi_threaded`, `single_threaded`. Write tests that run in every mode they
+  apply to, and let CI run them all. Locally, one mode is normally enough (see
+  [Local verification](#local-verification)). Reason: each mode has its own
+  worker code, but CI already builds and tests each one.
 - **Prove the regression test.** Check that it fails without the fix.
-  Reason: a test that passes either way proves nothing.
+  One mode is enough. Reason: a test that passes either way proves nothing.
 - **Keep unrelated fixes in their own commit,** for example a new nightly
   clippy lint on code you didn't touch, and explain them in the PR. Reason:
   reviewers can then read the fix on its own.
+- **Clean up when the task is done.** See [Cleanup](#cleanup).
 
 ## Parallel work
 
@@ -82,9 +90,25 @@ else is data.
 
 ## Local verification
 
-Run these before you push. They match CI
-([.github/workflows/build.yml](../.github/workflows/build.yml)), which runs in
-the `rustlang/rust:nightly` container with `RUSTFLAGS="-D warnings"`.
+Push early and let CI do the heavy testing. Reason: CI runs every mode and
+the Samba suite in parallel; running them locally first only delays the PR.
+
+1. **Before you push:** `cargo fmt --check`, and one simple build of what you
+   changed, in one mode. Read the diff once more. If it looks right and should
+   work, push.
+2. **After you push:** CI runs. Meanwhile, run local tests only if they are
+   needed, for example the new regression test, or a failure you are
+   debugging.
+3. **More modes or feature combinations locally** only for a good reason:
+   mode-specific code (`#[cfg]`, `maybe_async`, a worker), feature-gated code,
+   or a CI failure in that mode. Then run only the affected ones.
+
+A docs-only change needs no build.
+
+These are CI's commands
+([.github/workflows/build.yml](../.github/workflows/build.yml)), which run in
+the `rustlang/rust:nightly` container with `RUSTFLAGS="-D warnings"`. Pick what
+you need; this is not a checklist.
 
 ```sh
 cargo fmt --check
@@ -115,8 +139,25 @@ cargo test --no-default-features --features "<mode>,$F"
 - The workspace test command includes the Samba integration tests in
   `crates/smb/tests`. They need the server from the `tests` service in
   `docker-compose.yml` (`docker compose up -d --build --wait tests`); see
-  [crates/smb/tests/README.md](../crates/smb/tests/README.md). If you did not run
-  them, say so clearly in the PR.
+  [crates/smb/tests/README.md](../crates/smb/tests/README.md).
+- Say in the PR what you ran locally and what you left to CI. The task is not
+  done while CI is red.
+
+## Cleanup
+
+When the task is finished (its PR is merged or closed, or the user says so),
+remove what you created for it. Reason: each worktree has its own `target/`,
+which takes gigabytes.
+
+- **Worktrees**, yours and your subagents': check that `git status` is clean
+  and every commit is pushed or merged, then run `git worktree remove <path>`.
+  If git refuses, ask the user; don't use `--force`.
+- **Build artifacts:** delete the separate target directories you made
+  (`target/agent-<name>`). Leave the main checkout's `target/` alone.
+- **Leftovers:** scratch files in the repository, and containers you started
+  (`docker compose stop tests`).
+
+Remove only what you created. Another session may be using the rest.
 
 ## Commits
 
@@ -141,7 +182,8 @@ Open with `gh pr create`. Structure the description like this:
 - A tests table: test name, modes, what it covers, and which tests were
   proven to fail without the fix.
 - The commands you ran.
-- What was **not** run (for example the Samba suite).
+- What was **not** run locally and is left to CI (for example the other modes
+  or the Samba suite).
 - **Not changed here**: known issues that remain.
 - Breaking changes, flagged (for example a new variant in a public error
   enum).
