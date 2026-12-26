@@ -61,6 +61,9 @@ impl Transformer {
     }
 
     /// Notifies that a session has started.
+    ///
+    /// Fails if another ready session has the same ID. The ID comes from the server, and
+    /// taking it over would leave that session without its keys.
     pub async fn session_started(
         &self,
         session: &Arc<RwLock<SessionAndChannel>>,
@@ -73,10 +76,17 @@ impl Transformer {
         }
 
         let session_id = { session.read().await?.session_id };
-        self.sessions
-            .write()
-            .await?
-            .insert(session_id, session.clone());
+        let mut sessions = self.sessions.write().await?;
+        if let Some(existing) = sessions.get(&session_id)
+            && !Arc::ptr_eq(existing, session)
+            && existing.read().await?.session.read().await?.is_ready()
+        {
+            return Err(crate::Error::InvalidState(format!(
+                "Session {session_id} already exists on this connection!",
+            )));
+        }
+        sessions.insert(session_id, session.clone());
+        drop(sessions);
 
         log::trace!(
             "Session {} started and inserted to worker {:p}.",
@@ -93,13 +103,17 @@ impl Transformer {
         session: &Arc<RwLock<SessionAndChannel>>,
     ) -> crate::Result<()> {
         let session_id = { session.read().await?.session_id };
-        self.sessions
-            .write()
-            .await?
-            .remove(&session_id)
-            .ok_or(crate::Error::InvalidState(format!(
+        let mut sessions = self.sessions.write().await?;
+        if !sessions
+            .get(&session_id)
+            .is_some_and(|existing| Arc::ptr_eq(existing, session))
+        {
+            return Err(crate::Error::InvalidState(format!(
                 "Session {session_id} not found!",
-            )))?;
+            )));
+        }
+        sessions.remove(&session_id);
+        drop(sessions);
 
         log::trace!(
             "Session {} ended and removed from worker {:p}.",
@@ -386,6 +400,16 @@ impl Transformer {
             || message.header.message_id == UNSOLICITED_MESSAGE_ID
             || message.header.status == Status::Pending as u32
             || !(message.header.flags.signed() || self.is_message_signed_ksmbd(message).await)
+        {
+            return Ok(());
+        }
+
+        // A successful SESSION_SETUP response is signed with keys that may depend on its own
+        // token (Kerberos: the AP-REP carries the subkey), so it can't be verified here. It
+        // is passed on with `form.signed` unset, and `SessionSetup::complete_setup`, the only
+        // code that accepts such a response, verifies it once it has the keys.
+        if message.header.command == Command::SessionSetup
+            && message.header.status == Status::Success as u32
         {
             return Ok(());
         }
