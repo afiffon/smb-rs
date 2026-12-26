@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::Error;
 use crate::connection::AuthMethodsConfig;
 use crate::connection::connection_info::ConnectionInfo;
+use crate::crypto::KeyToDerive;
 use maybe_async::maybe_async;
 use secrecy::ExposeSecret;
 use sspi::{
@@ -10,27 +11,40 @@ use sspi::{
     DataRepresentation, InitializeSecurityContextResult, Negotiate, SecurityBuffer, Sspi,
     ntlm::NtlmConfig,
 };
-use sspi::{CredentialsBuffers, NegotiateConfig, SspiImpl, Username};
+use sspi::{CredentialsBuffers, NegotiateConfig, SspiImpl};
 
+/// The client side of an authentication exchange, as the session setup uses it: a security
+/// context that turns the server's tokens into the client's, and ends with a session key.
+#[maybe_async(AFIT)]
+pub(crate) trait Authenticator {
+    /// Processes the server's token (empty in the first round), and returns the next one to
+    /// send. Fails if the authentication has already completed.
+    async fn next(&mut self, gss_token: &[u8]) -> crate::Result<Vec<u8>>;
+
+    fn authentication_completed(&self) -> crate::Result<bool>;
+
+    /// Whether a session key is available. Before [`Self::authentication_completed`], it may
+    /// not be the final one: Kerberos replaces the ticket's key with the acceptor's subkey
+    /// once it processes the server's AP-REP.
+    fn has_session_key(&self) -> crate::Result<bool>;
+
+    /// The session key. Only final once [`Self::authentication_completed`].
+    fn session_key(&self) -> crate::Result<KeyToDerive>;
+}
+
+/// Authenticates with NTLM or Kerberos, negotiated through SPNEGO, using [`sspi`].
 #[derive(Debug)]
-pub struct Authenticator {
+pub(crate) struct SspiAuthenticator {
     server_hostname: String,
-    user_name: Username,
 
     ssp: Negotiate,
     cred_handle: AcquireCredentialsHandleResult<Option<CredentialsBuffers>>,
     current_state: Option<InitializeSecurityContextResult>,
-
-    /// Replaces the SSPI context in tests of the session setup.
-    #[cfg(test)]
-    script: Option<script::Script>,
 }
 
-impl Authenticator {
-    pub fn build(
-        identity: AuthIdentity,
-        conn_info: &Arc<ConnectionInfo>,
-    ) -> crate::Result<Authenticator> {
+impl SspiAuthenticator {
+    pub fn build(identity: AuthIdentity, conn_info: &Arc<ConnectionInfo>) -> crate::Result<Self> {
+        log::debug!("Authenticating user {}.", identity.username.inner());
         let client_computer_name = conn_info
             .config
             .client_name
@@ -42,7 +56,6 @@ impl Authenticator {
             Some(Self::get_available_ssp_pkgs(&conn_info.config.auth_methods)),
             client_computer_name,
         ))?;
-        let user_name = identity.username.clone();
 
         let cred_handle = negotiate_ssp
             .acquire_credentials_handle()
@@ -50,64 +63,12 @@ impl Authenticator {
             .with_auth_data(&sspi::Credentials::AuthIdentity(identity.clone()))
             .execute(&mut negotiate_ssp)?;
 
-        Ok(Authenticator {
+        Ok(Self {
             server_hostname: conn_info.server_name.clone(),
             ssp: negotiate_ssp,
             cred_handle,
             current_state: None,
-            user_name,
-            #[cfg(test)]
-            script: None,
         })
-    }
-
-    pub fn user_name(&self) -> &Username {
-        &self.user_name
-    }
-
-    pub fn authentication_completed(&self) -> crate::Result<bool> {
-        #[cfg(test)]
-        if let Some(script) = &self.script {
-            return Ok(script.completed);
-        }
-        match self.current_state.as_ref().map(|state| state.status) {
-            None | Some(sspi::SecurityStatus::ContinueNeeded) => Ok(false),
-            Some(sspi::SecurityStatus::Ok) => Ok(true),
-            Some(status) => Err(Error::InvalidState(format!(
-                "Unexpected SSPI authentication status: {status:?}."
-            ))),
-        }
-    }
-
-    /// Whether a session key is available. Before [`Self::authentication_completed`], it may
-    /// not be the final one: Kerberos replaces the ticket's key with the acceptor's subkey
-    /// once it processes the server's AP-REP.
-    pub fn has_session_key(&self) -> crate::Result<bool> {
-        #[cfg(test)]
-        if let Some(script) = &self.script {
-            return Ok(script.key.is_some());
-        }
-        match self.ssp.query_context_session_key() {
-            Ok(_) => Ok(true),
-            Err(error) if error.error_type == sspi::ErrorKind::OutOfSequence => Ok(false),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    /// The session key. Only final once [`Self::authentication_completed`].
-    pub fn session_key(&self) -> crate::Result<[u8; 16]> {
-        #[cfg(test)]
-        if let Some(script) = &self.script {
-            return Ok(script.key.expect("the script has no key yet"));
-        }
-        // Use the first 16 bytes of the session key.
-        let key_info = self.ssp.query_context_session_key()?;
-        key_info
-            .session_key
-            .expose_secret()
-            .first_chunk::<16>()
-            .copied()
-            .ok_or_else(|| Error::InvalidState("SSPI session key is shorter than 16 bytes.".into()))
     }
 
     fn make_sspi_target_name(server_fqdn: &str) -> String {
@@ -125,14 +86,46 @@ impl Authenticator {
 
     const SSPI_REQ_DATA_REPRESENTATION: DataRepresentation = DataRepresentation::Native;
 
-    #[maybe_async]
-    pub async fn next(&mut self, gss_token: &[u8]) -> crate::Result<Vec<u8>> {
+    /// This method, despite being very similar to [`sspi::generator::Generator::resolve_with_async_client`],
+    /// adds the `Send` bound to the network client, which is required for our async code.
+    ///
+    /// See [<https://github.com/Devolutions/sspi-rs/issues/526>] for more details.
+    #[cfg(all(feature = "kerberos", feature = "async"))]
+    async fn _resolve_with_async_client(
+        generator: &mut sspi::generator::GeneratorInitSecurityContext<'_>, // Generator returned from `sspi-rs`.
+        network_client: &mut super::sspi_network_client::ReqwestNetworkClient, // Your custom network client.
+    ) -> sspi::Result<InitializeSecurityContextResult> {
+        let mut state = generator.start();
+
+        use sspi::generator::GeneratorState::*;
+        loop {
+            match state {
+                Suspended(ref request) => {
+                    state = generator.resume(network_client.send(request).await);
+                }
+                Completed(client_state) => {
+                    return client_state;
+                }
+            }
+        }
+    }
+
+    fn get_available_ssp_pkgs(config: &AuthMethodsConfig) -> String {
+        let krb_pku2u_config = if cfg!(feature = "kerberos") && config.kerberos {
+            "kerberos,!pku2u"
+        } else {
+            "!kerberos,!pku2u"
+        };
+        let ntlm_config = if config.ntlm { "ntlm" } else { "!ntlm" };
+        format!("{ntlm_config},{krb_pku2u_config}")
+    }
+}
+
+#[maybe_async(AFIT)]
+impl Authenticator for SspiAuthenticator {
+    async fn next(&mut self, gss_token: &[u8]) -> crate::Result<Vec<u8>> {
         if self.authentication_completed()? {
             return Err(Error::InvalidState("Authentication already done.".into()));
-        }
-        #[cfg(test)]
-        if let Some(script) = &mut self.script {
-            return Ok(script.next(gss_token));
         }
 
         let mut output_buffer = vec![SecurityBuffer::new(Vec::new(), BufferType::Token)];
@@ -195,101 +188,40 @@ impl Authenticator {
         Ok(output_buffer)
     }
 
-    /// This method, despite being very similar to [`sspi::generator::Generator::resolve_with_async_client`],
-    /// adds the `Send` bound to the network client, which is required for our async code.
-    ///
-    /// See [<https://github.com/Devolutions/sspi-rs/issues/526>] for more details.
-    #[cfg(all(feature = "kerberos", feature = "async"))]
-    async fn _resolve_with_async_client(
-        generator: &mut sspi::generator::GeneratorInitSecurityContext<'_>, // Generator returned from `sspi-rs`.
-        network_client: &mut super::sspi_network_client::ReqwestNetworkClient, // Your custom network client.
-    ) -> sspi::Result<InitializeSecurityContextResult> {
-        let mut state = generator.start();
-
-        use sspi::generator::GeneratorState::*;
-        loop {
-            match state {
-                Suspended(ref request) => {
-                    state = generator.resume(network_client.send(request).await);
-                }
-                Completed(client_state) => {
-                    return client_state;
-                }
-            }
+    fn authentication_completed(&self) -> crate::Result<bool> {
+        match self.current_state.as_ref().map(|state| state.status) {
+            None | Some(sspi::SecurityStatus::ContinueNeeded) => Ok(false),
+            Some(sspi::SecurityStatus::Ok) => Ok(true),
+            Some(status) => Err(Error::InvalidState(format!(
+                "Unexpected SSPI authentication status: {status:?}."
+            ))),
         }
     }
 
-    fn get_available_ssp_pkgs(config: &AuthMethodsConfig) -> String {
-        let krb_pku2u_config = if cfg!(feature = "kerberos") && config.kerberos {
-            "kerberos,!pku2u"
-        } else {
-            "!kerberos,!pku2u"
-        };
-        let ntlm_config = if config.ntlm { "ntlm" } else { "!ntlm" };
-        format!("{ntlm_config},{krb_pku2u_config}")
-    }
-}
-
-/// A security context that follows a script, to test the session setup with any mechanism's
-/// exchange, without a KDC.
-#[cfg(test)]
-pub(crate) mod script {
-    use super::*;
-    use std::collections::VecDeque;
-
-    /// One call to [`Authenticator::next`], and the state after it.
-    pub(crate) struct ScriptStep {
-        /// The server token it must be called with.
-        pub input: &'static [u8],
-        pub output: &'static [u8],
-        pub key: Option<[u8; 16]>,
-        pub completed: bool,
-    }
-
-    #[derive(Debug)]
-    pub(crate) struct Script {
-        steps: VecDeque<ScriptStep>,
-        pub(super) key: Option<[u8; 16]>,
-        pub(super) completed: bool,
-    }
-
-    impl std::fmt::Debug for ScriptStep {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "{:?} -> {:?}", self.input, self.output)
+    fn has_session_key(&self) -> crate::Result<bool> {
+        match self.ssp.query_context_session_key() {
+            Ok(_) => Ok(true),
+            Err(error) if error.error_type == sspi::ErrorKind::OutOfSequence => Ok(false),
+            Err(error) => Err(error.into()),
         }
     }
 
-    impl Script {
-        pub(super) fn next(&mut self, token: &[u8]) -> Vec<u8> {
-            let step = self.steps.pop_front().expect("the script has ended");
-            assert_eq!(token, step.input, "unexpected server token");
-            self.key = step.key;
-            self.completed = step.completed;
-            step.output.to_vec()
-        }
-    }
-
-    impl Authenticator {
-        pub(crate) fn scripted(conn_info: &Arc<ConnectionInfo>, steps: Vec<ScriptStep>) -> Self {
-            let identity = AuthIdentity {
-                username: Username::parse("user@example.com").unwrap(),
-                password: "password".to_string().into(),
-            };
-            let mut authenticator = Self::build(identity, conn_info).unwrap();
-            authenticator.script = Some(Script {
-                steps: steps.into(),
-                key: None,
-                completed: false,
-            });
-            authenticator
-        }
+    fn session_key(&self) -> crate::Result<KeyToDerive> {
+        // Use the first 16 bytes of the session key.
+        let key_info = self.ssp.query_context_session_key()?;
+        key_info
+            .session_key
+            .expose_secret()
+            .first_chunk::<16>()
+            .copied()
+            .ok_or_else(|| Error::InvalidState("SSPI session key is shorter than 16 bytes.".into()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sspi::{Credentials, ErrorKind, SecurityStatus, ServerRequestFlags};
+    use sspi::{Credentials, ErrorKind, SecurityStatus, ServerRequestFlags, Username};
 
     // Exercise the real SSPI client/server state machines with the same request
     // flags as SMB, without requiring a Samba server or storing captured tokens.
@@ -314,13 +246,11 @@ mod tests {
             .with_auth_data(&credentials)
             .execute(&mut ssp)
             .unwrap();
-        let mut client = Authenticator {
+        let mut client = SspiAuthenticator {
             server_hostname: "127.0.0.1".into(),
-            user_name: identity.username.clone(),
             ssp,
             cred_handle,
             current_state: None,
-            script: None,
         };
         let mut server = Negotiate::new_server(config(), vec![identity]).unwrap();
         let mut server_credentials = server
@@ -406,7 +336,7 @@ mod tests {
     /// domain controller answers with another exchange, and Samba with a logon failure.
     #[test]
     fn kerberos_user_to_user_is_not_requested() {
-        let requirements = Authenticator::get_context_requirements();
+        let requirements = SspiAuthenticator::get_context_requirements();
         assert!(!requirements.contains(ClientRequestFlags::USE_SESSION_KEY));
         assert!(requirements.contains(ClientRequestFlags::MUTUAL_AUTH));
     }

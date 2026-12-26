@@ -2,8 +2,10 @@
 
 How `smb-rs` authenticates a session (or binds a channel to one) and decides
 that it is ready. The code is `SessionSetup` in
-`crates/smb/src/session/setup.rs`, over the SSPI wrapper `Authenticator`
-(`session/authenticator.rs`).
+`crates/smb/src/session/setup.rs`. It is generic over an `Authenticator`
+(`session/authenticator.rs`): the client side of the exchange, which turns the
+server's tokens into the client's. `SspiAuthenticator` is the implementation,
+over the `sspi` crate.
 
 See also: [signing.md](signing.md) for what a ready session signs.
 
@@ -82,7 +84,7 @@ the ready primary session:
 
 ## 5. SSPI flags
 
-`Authenticator::get_context_requirements` must not contain `USE_SESSION_KEY`.
+`SspiAuthenticator::get_context_requirements` must not contain `USE_SESSION_KEY`.
 It asks Kerberos for user-to-user authentication: the first token is a TGT-REQ
 rather than an AP-REQ. Windows then needs more rounds, and Samba answers
 `LOGON_FAILURE`. NTLM doesn't need the flag: SSPI requires the SPNEGO MIC
@@ -95,6 +97,6 @@ Kerberos itself, disable NTLM (`AuthMethodsConfig::with_ntlm(false)`, or
 ## 6. Tests
 
 `setup::exchange_tests` runs whole setups in every threading mode against a
-loopback server that hashes and signs like a real one, with a scripted context
-(`authenticator::script`). They need no KDC. The integration tests in
+loopback server that hashes and signs like a real one, with an `Authenticator`
+that follows a script. They need no KDC. The integration tests in
 `crates/smb/tests` use NTLM only.

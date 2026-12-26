@@ -352,6 +352,11 @@ The `smb` crate builds in exactly one of three modes: `async`,
   constructors for private types, in the module's `#[cfg(test)] mod tests`.
   Make the module `pub(crate)` if another module's tests need them. Example:
   `parallel/base.rs`'s `tests::worker_for_test` (#212).
+- **Inject a test double, don't hook production code.** When a test must
+  replace a dependency (for example SSPI, which needs a KDC), put the
+  dependency behind a trait, and implement the double in the test module. No
+  `#[cfg(test)]` fields or branches in the production type. Example:
+  `Authenticator` and `session/setup/exchange_tests.rs` (#263).
 - **Watch for `maybe_async` pitfalls in tests:**
   - It does not remove `.await` inside macro arguments. Bind the result
     first: `let r = f().await; assert!(r.is_ok());`.
