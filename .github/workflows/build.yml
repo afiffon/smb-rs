@@ -147,9 +147,10 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      # A local user with a random password, and the MyShare share. Signing and
-      # encryption are left to the client, as in the Samba server's
-      # configuration: the tests cover both signed and unsigned sessions.
+      # A local user with a random password, and the MyShare share. The server
+      # keeps its settings. It requires signing in NEGOTIATE, although
+      # Get-SmbServerConfiguration says otherwise and setting it has no effect;
+      # test_basic_signing_modes expects that.
       - name: Create the user and the share
         run: |
           $password = "Aa1!" + [guid]::NewGuid()
@@ -163,10 +164,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           New-SmbShare -Name MyShare -Path C:\shares\MyShare -FullAccess $user
-          Set-SmbServerConfiguration -RequireSecuritySignature $false -EncryptData $false -Force
-          # The running server still requires signing until it restarts.
-          Restart-Service LanmanServer -Force
-          Get-SmbServerConfiguration
       # What doesn't apply to a Windows server:
       # - posix: Samba's SMB3 POSIX extensions. Without the feature, posix.rs
       #   is empty and long_dir.rs lists an ordinary directory.
