@@ -97,7 +97,6 @@ impl Authenticator {
             | ClientRequestFlags::MUTUAL_AUTH
             | ClientRequestFlags::INTEGRITY
             | ClientRequestFlags::FRAGMENT_TO_FIT
-            | ClientRequestFlags::USE_SESSION_KEY
     }
 
     const SSPI_REQ_DATA_REPRESENTATION: DataRepresentation = DataRepresentation::Native;
