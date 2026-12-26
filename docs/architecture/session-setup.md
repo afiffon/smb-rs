@@ -141,13 +141,17 @@ The unsafe code is in `crates/smb-sspi-native`, because `smb` forbids it.
   ignore it (MS-SMB2 3.2.4.2.3), and `SspiAuthenticator` does. But without it, Windows
   sends NTLM outside SPNEGO when it can't use Kerberos, for example for an IP
   address. NTLM then completes with the AUTHENTICATE message, and there is no MIC.
-- **`SecurityContext::next` makes the security checks,** before it returns a token: no NTLM
-  message if NTLM is disabled, whatever Windows chose; no NTLM that completes before
-  the server's MIC (the rule of `_check_ntlm_mic`); and mutual authentication for
-  other packages, which the request flag alone doesn't guarantee.
+- **`SecurityContext::next` makes the security checks,** before it returns a token. A
+  refusal ends the exchange, because Windows would still complete it in another step.
+  - No NTLM message if NTLM is disabled, whatever Windows chose.
+  - NTLM completes only with a MIC in the server's last token. Windows verifies a MIC,
+    but also accepts an empty one or none, from a server that doesn't know the password.
+  - Kerberos completes only with mutual authentication, which the request flag alone
+    doesn't guarantee.
+  - No other package. PKU2U is excluded, as it is with `sspi-rs`.
 - **Each step runs in `spawn_blocking`** in async builds, because Windows may contact a
   domain controller.
-- **No key before the end.** Windows gives the key only once the exchange completes, so
+- **No key before the end.** `SecurityContext` has a key only once the exchange completes, so
   with `SigningMode::Required` an unsigned `LOGON_FAILURE` is reported with its status
   (section 3), unlike with `sspi-rs`.
 - Windows ignores `ConnectionConfig::client_name` and the variables of `sspi-rs`, such as
@@ -172,5 +176,5 @@ that follows a script. They need no KDC. The integration tests in
 `crates/smb/tests` run with NTLM or with Kerberos, never with both enabled; CI
 does both. See `crates/smb/tests/README.md`.
 
-`smb-sspi-native`'s tests run whole exchanges with Windows' own acceptor, as the user who
-runs them. `current_user.rs` logs on to a real Windows server.
+`smb-sspi-native`'s tests run whole exchanges with Windows' own acceptor. `current_user.rs`
+logs on to a real Windows server, so it is ignored by default.

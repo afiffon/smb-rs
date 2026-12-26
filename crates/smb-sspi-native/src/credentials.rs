@@ -26,7 +26,7 @@ use crate::{Error, Result, SecurityContext};
 /// The authentication packages that Windows may negotiate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Packages {
-    /// Whatever Windows prefers: Kerberos if it can get a ticket, otherwise NTLM.
+    /// Kerberos if Windows can get a ticket, otherwise NTLM.
     All,
     Kerberos,
     Ntlm,
@@ -34,11 +34,11 @@ pub enum Packages {
 
 impl Packages {
     /// The `PackageList` of `SEC_WINNT_AUTH_IDENTITY_EXW`.
-    fn list(self) -> Option<&'static str> {
+    fn list(self) -> &'static str {
         match self {
-            Packages::All => None,
-            Packages::Kerberos => Some("!ntlm,!pku2u"),
-            Packages::Ntlm => Some("!kerberos,!pku2u"),
+            Packages::All => "!pku2u",
+            Packages::Kerberos => "!ntlm,!pku2u",
+            Packages::Ntlm => "!kerberos,!pku2u",
         }
     }
 }
@@ -83,11 +83,17 @@ impl WindowsCredentials {
         Self::acquire(Some(luid), None)
     }
 
-    /// A user name and a password. `user_name` may be a user principal name (`user@domain`),
+    /// For `smb`, whose `Credentials` take a password and apply its configuration.
+    ///
+    /// `user_name` may be a user principal name (`user@domain`),
     /// without a `domain`.
     ///
-    /// Windows doesn't check them until it logs on to a server.
+    /// Windows doesn't check them until it logs on to a server. Fails if `user_name` is empty.
+    #[doc(hidden)]
     pub fn password(user_name: &str, domain: Option<&str>, password: &str) -> Result<Self> {
+        if user_name.is_empty() {
+            return Err(Error::EmptyUserName);
+        }
         Self::acquire(
             None,
             Some(&PasswordIdentity {
@@ -111,10 +117,11 @@ impl WindowsCredentials {
         self.handles.account_name.as_deref()
     }
 
-    /// Starts an authentication to `server_name`'s SMB service (`cifs/<server_name>`) with one
+    /// For `smb`: starts an authentication to `server_name`'s SMB service (`cifs/<server_name>`) with one
     /// of `packages`. Each session setup needs a context of its own, and so does each channel.
     ///
     /// Fails if Windows couldn't acquire the credentials for `packages`.
+    #[doc(hidden)]
     pub fn context(&self, packages: Packages, server_name: &str) -> Result<SecurityContext> {
         self.handle(packages)?;
         Ok(SecurityContext::new(self.clone(), packages, server_name))
@@ -234,9 +241,11 @@ impl WideString {
 
 impl Drop for WideString {
     fn drop(&mut self) {
-        self.0.fill(0);
-        // Keeps the compiler from dropping the writes to memory that is about to be freed.
-        std::hint::black_box(&self.0);
+        for unit in &mut self.0 {
+            // SAFETY: a valid, exclusive reference. The compiler may drop ordinary writes to
+            // memory that is about to be freed, but not volatile ones.
+            unsafe { ptr::write_volatile(unit, 0) };
+        }
     }
 }
 
@@ -269,11 +278,8 @@ impl CredentialsHandle {
                 (auth_data.Domain, auth_data.DomainLength) = domain.as_raw()?;
             }
         }
-        let list = packages.list().map(WideString::new);
-        if let Some(list) = &list {
-            (auth_data.PackageList, auth_data.PackageListLength) = list.as_raw()?;
-        }
-        let has_auth_data = identity.is_some() || list.is_some();
+        let list = WideString::new(packages.list());
+        (auth_data.PackageList, auth_data.PackageListLength) = list.as_raw()?;
 
         let luid = luid.map(|luid| LUID {
             LowPart: luid as u32,
@@ -290,7 +296,7 @@ impl CredentialsHandle {
                 luid.as_ref()
                     .map(ptr::from_ref::<LUID>)
                     .map(<*const _>::cast),
-                has_auth_data.then_some((&raw const auth_data).cast::<c_void>()),
+                Some((&raw const auth_data).cast::<c_void>()),
                 None,
                 None,
                 &mut handle,
@@ -323,8 +329,8 @@ impl CredentialsHandle {
 
 impl Drop for CredentialsHandle {
     fn drop(&mut self) {
-        // SAFETY: acquired by AcquireCredentialsHandleW, and freed once. Contexts keep the
-        // credentials that they use.
+        // SAFETY: acquired by AcquireCredentialsHandleW, and freed once. Contexts drop
+        // their own handle before their credentials.
         if let Err(e) = unsafe { FreeCredentialsHandle(&self.0) } {
             log::debug!("Failed to free a credentials handle: {e}");
         }

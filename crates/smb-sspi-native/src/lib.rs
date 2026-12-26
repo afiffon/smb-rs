@@ -12,6 +12,7 @@
 mod context;
 mod credentials;
 mod error;
+mod spnego;
 
 pub use context::SecurityContext;
 pub use credentials::{Packages, WindowsCredentials};

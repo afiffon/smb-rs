@@ -28,17 +28,20 @@ pub enum Error {
         allowed: crate::Packages,
         actual: String,
     },
-    /// NTLM completed before the server's last token, whose SPNEGO MIC proves that the server
-    /// knows the password (MS-SPNG 3.3.5.1).
+    /// NTLM completed without the SPNEGO MIC of the server's last token, which proves that the
+    /// server knows the password (MS-SPNG 3.3.5.1).
     #[error("NTLM completed without the server's SPNEGO MIC, so the server is not verified")]
     MissingServerMic,
     /// The exchange completed, but the server didn't authenticate itself.
     #[error("{package} completed without authenticating the server")]
     NoMutualAuthentication { package: String },
     /// [`SecurityContext::next`][crate::SecurityContext::next] was called after the exchange
-    /// completed.
-    #[error("the authentication has already completed")]
-    AlreadyCompleted,
+    /// completed or failed.
+    #[error("the authentication has already completed or failed")]
+    AlreadyEnded,
+    /// A password logon needs a user name.
+    #[error("the user name is empty")]
+    EmptyUserName,
     /// `InitializeSecurityContext` succeeded with a status that Negotiate doesn't return.
     #[error("unexpected InitializeSecurityContext status {0:#010x}")]
     UnexpectedStatus(u32),

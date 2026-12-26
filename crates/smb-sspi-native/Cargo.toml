@@ -21,3 +21,8 @@ windows = { workspace = true, features = [
     "Win32_System_Rpc",
     "Win32_System_Threading",
 ] }
+
+# docs.rs builds for Linux by default, where the crate is empty.
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = []

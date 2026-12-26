@@ -2,13 +2,11 @@ use std::{fmt, ptr};
 
 use windows::{
     Win32::{
-        Foundation::{
-            SEC_E_INVALID_HANDLE, SEC_E_OK, SEC_E_UNSUPPORTED_FUNCTION, SEC_I_CONTINUE_NEEDED,
-        },
+        Foundation::{SEC_E_OK, SEC_I_CONTINUE_NEEDED},
         Security::{
             Authentication::Identity::{
                 DeleteSecurityContext, ISC_REQ_ALLOCATE_MEMORY, ISC_REQ_DELEGATE, ISC_REQ_FLAGS,
-                ISC_REQ_FRAGMENT_TO_FIT, ISC_REQ_INTEGRITY, ISC_REQ_MUTUAL_AUTH,
+                ISC_REQ_FRAGMENT_TO_FIT, ISC_REQ_INTEGRITY, ISC_REQ_MUTUAL_AUTH, ISC_RET_INTEGRITY,
                 ISC_RET_MUTUAL_AUTH, InitializeSecurityContextW, QueryContextAttributesW,
                 SECBUFFER_TOKEN, SECBUFFER_VERSION, SECPKG_ATTR, SECPKG_ATTR_NEGOTIATION_INFO,
                 SECPKG_ATTR_SESSION_KEY, SECURITY_NATIVE_DREP, SecBuffer, SecBufferDesc,
@@ -20,21 +18,41 @@ use windows::{
     core::PCWSTR,
 };
 
-use crate::{Error, Packages, Result, WindowsCredentials, credentials::SspiBuffer};
+use crate::{Error, Packages, Result, WindowsCredentials, credentials::SspiBuffer, spnego};
 
 /// One authentication exchange with a server.
 ///
 /// It may move between threads. Windows doesn't allow two threads to use a context at once,
 /// so only [`Self::next`], which borrows it mutably, passes its handle to Windows.
 pub struct SecurityContext {
+    /// Before `credentials`, to be dropped first: Windows uses them for this context.
+    handle: Option<ContextHandle>,
     credentials: WindowsCredentials,
     packages: Packages,
     /// The NUL-terminated service principal name.
     target: Vec<u16>,
-    handle: Option<ContextHandle>,
-    completed: bool,
-    session_key: Option<Vec<u8>>,
-    package: Option<String>,
+    state: State,
+}
+
+#[derive(Debug)]
+enum State {
+    InProgress,
+    Completed {
+        package: String,
+        session_key: SessionKey,
+    },
+    /// Windows can still complete an exchange after a step that this crate refused, so no
+    /// other step may follow.
+    Failed,
+}
+
+/// Kept out of `Debug`.
+struct SessionKey(Vec<u8>);
+
+impl fmt::Debug for SessionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
 }
 
 impl SecurityContext {
@@ -49,13 +67,11 @@ impl SecurityContext {
         server_name: &str,
     ) -> Self {
         Self {
+            handle: None,
             credentials,
             packages,
             target: format!("cifs/{server_name}\0").encode_utf16().collect(),
-            handle: None,
-            completed: false,
-            session_key: None,
-            package: None,
+            state: State::InProgress,
         }
     }
 
@@ -66,47 +82,57 @@ impl SecurityContext {
     /// for an IP address. There is no SPNEGO MIC then, so the exchange fails with
     /// [`Error::MissingServerMic`].
     ///
-    /// Blocks: Windows may contact a domain controller.
+    /// An error ends the exchange. Blocks: Windows may contact a domain controller.
     pub fn next(&mut self, token: &[u8]) -> Result<Vec<u8>> {
-        if self.completed {
-            return Err(Error::AlreadyCompleted);
+        if !matches!(self.state, State::InProgress) {
+            return Err(Error::AlreadyEnded);
         }
+        // Until this step succeeds.
+        self.state = State::Failed;
         let step = self.initialize(token)?;
 
         // Before returning a token that the caller would send.
         if self.packages == Packages::Kerberos && Self::has_ntlm_message(&step.output) {
             return Err(Error::NtlmNotAllowed);
         }
-        let Some(handle) = &self.handle else {
-            return Err(Error::NoData {
-                function: "InitializeSecurityContext",
-            });
-        };
-        self.session_key = handle.session_key(step.completed)?;
-        if step.completed {
+        self.state = if step.completed {
+            let Some(handle) = &self.handle else {
+                return Err(Error::NoData {
+                    function: "InitializeSecurityContext",
+                });
+            };
             let package = handle.package()?;
             log::debug!("Windows completed the authentication with {package}.");
-            self.check_completed(&package, &step)?;
-            self.package = Some(package);
-            self.completed = true;
-        }
+            self.check_completed(&package, token, &step)?;
+            State::Completed {
+                package,
+                session_key: SessionKey(handle.session_key()?),
+            }
+        } else {
+            State::InProgress
+        };
         Ok(step.output)
     }
 
     /// Whether the exchange has ended, and authenticated the server.
     pub fn is_completed(&self) -> bool {
-        self.completed
+        matches!(self.state, State::Completed { .. })
     }
 
-    /// The whole session key (`Session.FullSessionKey`), if there is one already. It is final
-    /// only once [`Self::is_completed`].
+    /// The whole session key (`Session.FullSessionKey`), once [`Self::is_completed`].
     pub fn session_key(&self) -> Option<&[u8]> {
-        self.session_key.as_deref()
+        match &self.state {
+            State::Completed { session_key, .. } => Some(&session_key.0),
+            _ => None,
+        }
     }
 
     /// The package that authenticated, `NTLM` or `Kerberos`, once [`Self::is_completed`].
     pub fn package(&self) -> Option<&str> {
-        self.package.as_deref()
+        match &self.state {
+            State::Completed { package, .. } => Some(package),
+            _ => None,
+        }
     }
 
     fn has_ntlm_message(token: &[u8]) -> bool {
@@ -115,11 +141,14 @@ impl SecurityContext {
             .any(|window| window == Self::NTLM_SIGNATURE)
     }
 
-    fn check_completed(&self, package: &str, step: &Step) -> Result<()> {
+    /// `token` is the server's last one, which completed the exchange.
+    fn check_completed(&self, package: &str, token: &[u8], step: &Step) -> Result<()> {
+        let is_ntlm = package.eq_ignore_ascii_case(Self::NTLM);
+        let is_kerberos = package.eq_ignore_ascii_case(Self::KERBEROS);
         let allowed = match self.packages {
-            Packages::All => true,
-            Packages::Kerberos => package.eq_ignore_ascii_case(Self::KERBEROS),
-            Packages::Ntlm => package.eq_ignore_ascii_case(Self::NTLM),
+            Packages::All => is_kerberos || is_ntlm,
+            Packages::Kerberos => is_kerberos,
+            Packages::Ntlm => is_ntlm,
         };
         if !allowed {
             return Err(Error::PackageNotAllowed {
@@ -127,9 +156,13 @@ impl SecurityContext {
                 actual: package.to_string(),
             });
         }
-        if package.eq_ignore_ascii_case(Self::NTLM) {
+        if is_ntlm {
             // Windows reports ISC_RET_MUTUAL_AUTH for NTLM too, whatever the server proved.
-            if !step.output.is_empty() {
+            // The MIC proves nothing if NTLM doesn't sign, or if this token isn't the last.
+            if !step.output.is_empty()
+                || step.attributes & ISC_RET_INTEGRITY == 0
+                || !spnego::has_mech_list_mic(token)
+            {
                 return Err(Error::MissingServerMic);
             }
         } else if step.attributes & ISC_RET_MUTUAL_AUTH == 0 {
@@ -241,12 +274,10 @@ impl SecurityContext {
 
 impl fmt::Debug for SecurityContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Without the session key.
         f.debug_struct("SecurityContext")
             .field("credentials", &self.credentials)
             .field("packages", &self.packages)
-            .field("completed", &self.completed)
-            .field("package", &self.package)
+            .field("state", &self.state)
             .finish_non_exhaustive()
     }
 }
@@ -262,32 +293,22 @@ struct Step {
 struct ContextHandle(SecHandle);
 
 impl ContextHandle {
-    /// `None` if there is no key yet, which is an error once the exchange has `completed`.
-    fn session_key(&self, completed: bool) -> Result<Option<Vec<u8>>> {
+    /// Fails before the exchange completes.
+    fn session_key(&self) -> Result<Vec<u8>> {
         const FUNCTION: &str = "QueryContextAttributes(SESSION_KEY)";
         let mut key = SecPkgContext_SessionKey::default();
         // SAFETY: `key` is the attribute's documented type.
         let result = unsafe { self.query(SECPKG_ATTR_SESSION_KEY, &mut key) };
         let _free = SspiBuffer(key.SessionKey.cast());
-        match result {
-            Ok(()) => {}
-            // What Negotiate and NTLM return before they have a key.
-            Err(e)
-                if !completed
-                    && [SEC_E_UNSUPPORTED_FUNCTION, SEC_E_INVALID_HANDLE].contains(&e.code()) =>
-            {
-                return Ok(None);
-            }
-            Err(e) => return Err(Error::windows(FUNCTION, e)),
-        }
-        if key.SessionKey.is_null() {
+        result.map_err(|e| Error::windows(FUNCTION, e))?;
+        if key.SessionKey.is_null() || key.SessionKeyLength == 0 {
             return Err(Error::NoData { function: FUNCTION });
         }
         // SAFETY: Windows allocated and wrote `SessionKeyLength` bytes there, which `_free`
         // keeps until the end.
         let key =
             unsafe { std::slice::from_raw_parts(key.SessionKey, key.SessionKeyLength as usize) };
-        Ok(Some(key.to_vec()))
+        Ok(key.to_vec())
     }
 
     fn package(&self) -> Result<String> {
