@@ -15,8 +15,7 @@ issue #221: the API is not stable and nothing is packaged yet.
   library that has any async function.
 - **Cancelling an async call stops the wait, not the operation.** Each one runs
   as its own task and finishes in the background, so a cancelled write may still
-  happen. Dropping a running `smb` future instead leaks the server handle of a
-  cancelled open, and stalls the connection after cancelled reads and writes.
+  happen, and a file whose open was cancelled is closed.
 - **Not in the workspace's `default-members`**: the crate always enables
   `smb/async`, which clashes with the other threading modes in a
   workspace-wide build. Use `-p smb-ffi`.
