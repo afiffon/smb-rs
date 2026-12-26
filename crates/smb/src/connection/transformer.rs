@@ -390,6 +390,16 @@ impl Transformer {
             return Ok(());
         }
 
+        // A successful SESSION_SETUP response is signed with keys that may depend on its own
+        // token (Kerberos: the AP-REP carries the subkey), so it can't be verified here. It
+        // is passed on with `form.signed` unset, and `SessionSetup::complete_setup`, the only
+        // code that accepts such a response, verifies it once it has the keys.
+        if message.header.command == Command::SessionSetup
+            && message.header.status == Status::Success as u32
+        {
+            return Ok(());
+        }
+
         // Verify signature (if required, according to the spec)
         let session_id = message.header.session_id;
         let mut signer = self

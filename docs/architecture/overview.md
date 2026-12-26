@@ -7,6 +7,7 @@
 
 For the connection worker and transport internals, see
 [connection-worker.md](connection-worker.md).
+For authentication and session setup, see [session-setup.md](session-setup.md).
 For the message signing policy (`SigningMode`), see [signing.md](signing.md).
 
 ## Crates

@@ -114,7 +114,7 @@ Accessors on `SessionInfo`:
 
 | Layer | Function | Checks |
 | --- | --- | --- |
-| Transformer | `verify_plain_incoming` (`connection/transformer.rs`) | Verifies the signature when the `SIGNED` flag is set. Skips `UNSOLICITED_MESSAGE_ID` (`0xFFFFFFFFFFFFFFFF`, `msg_handler.rs`), `STATUS_PENDING`, and messages that were decrypted (MS-SMB2 3.2.5.1.3). |
+| Transformer | `verify_plain_incoming` (`connection/transformer.rs`) | Verifies the signature when the `SIGNED` flag is set. Skips `UNSOLICITED_MESSAGE_ID` (`0xFFFFFFFFFFFFFFFF`, `msg_handler.rs`), `STATUS_PENDING`, and messages that were decrypted (MS-SMB2 3.2.5.1.3). Leaves a successful SESSION_SETUP response to the session setup ([session-setup.md](session-setup.md)). |
 | Session | `_verify_protection` (`session/channel.rs`) | Session ID matches; encrypted if the session encrypts; signed or encrypted if `signing_required()`, except an unsolicited message (`UNSOLICITED_MESSAGE_ID`, MS-SMB2 3.2.5.1.3). A binding SESSION_SETUP response must be signed, and need not be encrypted; any other SESSION_SETUP response on a ready session is a violation (section 4). |
 
 Reason for the split: the transformer has the keys but not the policy, and the
@@ -145,10 +145,9 @@ Request-specific checks belong with that request, not in the shared pipeline
   doesn't encrypt it, because the request wasn't encrypted and it is a
   SESSION_SETUP (3.3.4.1.4); it signs it because the request was signed
   (3.3.4.1.1), and MUST sign the final one (3.3.5.5.3). The transformer
-  verifies with the setup's channel, which follows 3.2.5.1.3: the primary
-  channel's key (`Session.SigningKey`) for interim replies, and the new
-  channel's key, installed by `make_channel` before the final exchange, for
-  the `STATUS_SUCCESS` reply. MS-SMB2 3.2.5.1.3 itself checks only when
+  verifies interim replies with the setup's channel, which has the primary
+  channel's key (`Session.SigningKey`, 3.2.5.1.3). `SessionSetup::complete_setup`
+  verifies the `STATUS_SUCCESS` reply with the new channel's key. MS-SMB2 3.2.5.1.3 itself checks only when
   `Session.SigningRequired`, which an encrypted session clears; requiring
   the signature anyway is stricter than the spec. Through any other handler,
   a SESSION_SETUP response on a ready session answers no request (smb-rs
@@ -162,12 +161,12 @@ Request-specific checks belong with that request, not in the shared pipeline
   `SessionMessageHandler::session_state`. Samba answers an unsigned one with
   `STATUS_ACCESS_DENIED`.
 - **Session setup responses** are checked by the setup itself, in
-  `SessionSetup::validate_setup_response`: status, session ID, and that a
-  successful non-guest response is signed or encrypted
-  (`SecurityViolation::UnsignedMessage`, MS-SMB2 3.2.5.3.1). While setting up,
-  `_verify_protection` requires signing only if the setup requests are signed
-  (`SigningMode::Required`), so an unsigned failure reply, such as a forged
-  `STATUS_LOGON_FAILURE`, is rejected rather than trusted.
+  `SessionSetup::complete_setup`: a successful non-guest response is signed or
+  encrypted (`SecurityViolation::UnsignedMessage`, MS-SMB2 3.2.5.3.1), and its
+  signature is valid. With `SigningMode::Required`, once there is a session ID
+  and a key, `ChannelMessageHandler::recvo_session_setup` rejects an unsigned
+  failure reply, such as a forged `STATUS_LOGON_FAILURE`, rather than trust it.
+  See [session-setup.md](session-setup.md).
 - **Unsolicited messages are not signed.** An OPLOCK_BREAK notification or a
   SERVER_TO_CLIENT_NOTIFICATION has MessageId `0xFFFFFFFFFFFFFFFF`
   (`UNSOLICITED_MESSAGE_ID`, MS-SMB2 3.2.5.20). It answers no request, and the
@@ -250,8 +249,8 @@ signing or encryption rule. A refusal by the client's own policy is a
 | `UnknownEncryptedSession`: no session with the transform header's SessionId | `Transformer::transform_incoming` | 3.2.5.1.1.1 |
 | `DecryptionFailed`: decryption or authentication fails | `Transformer::transform_incoming` | 3.2.5.1.1.1 |
 | `EncryptedSessionIdMismatch`: decrypted header's SessionId differs from the transform header's | `Transformer::transform_incoming` | 3.2.5.1.1.1 |
-| `InvalidSignature` | `MessageSigner::verify_signature`, from the transformer | 3.2.5.1.3 |
-| `UnsignedMessage` | `ChannelMessageHandler::_verify_protection`, `SessionSetup::validate_setup_response` | 3.2.5.1.3, 3.2.5.3.1 |
+| `InvalidSignature` | `MessageSigner::verify_signature`, from the transformer or `SessionSetup::complete_setup` | 3.2.5.1.3 |
+| `UnsignedMessage` | `ChannelMessageHandler::_verify_protection` and `recvo_session_setup`, `SessionSetup::complete_setup` | 3.2.5.1.3, 3.2.5.3.1 |
 | `UnencryptedMessage` | `ChannelMessageHandler::_verify_protection` | `Session.EncryptData` (set in 3.2.5.3.1) |
 | `UnexpectedSessionSetupResponse`: a SESSION_SETUP response on a ready session outside a binding | `ChannelMessageHandler::_verify_protection` | none: smb-rs sent no request it answers |
 
@@ -282,8 +281,8 @@ connection is dropped:
   Reason: the worker loops end on `ConnectionStopped` only (see "Errors" in
   the conventions), so this reuses one path in all three modes.
 - **Violations a session finds** (above the worker):
-  `ChannelMessageHandler::_verify_protection` and
-  `SessionSetup::validate_setup_response` report them through
+  `ChannelMessageHandler::_verify_protection`, `recvo_session_setup` and
+  `SessionSetup::complete_setup` report them through
   `ChannelMessageHandler::report_violation`, which calls
   `Worker::security_violation`. That provided trait method is the only
   caller of `Worker::disconnect_on`, and calls it only if

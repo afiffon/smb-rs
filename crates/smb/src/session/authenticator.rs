@@ -20,6 +20,10 @@ pub struct Authenticator {
     ssp: Negotiate,
     cred_handle: AcquireCredentialsHandleResult<Option<CredentialsBuffers>>,
     current_state: Option<InitializeSecurityContextResult>,
+
+    /// Replaces the SSPI context in tests of the session setup.
+    #[cfg(test)]
+    script: Option<script::Script>,
 }
 
 impl Authenticator {
@@ -52,6 +56,8 @@ impl Authenticator {
             cred_handle,
             current_state: None,
             user_name,
+            #[cfg(test)]
+            script: None,
         })
     }
 
@@ -60,6 +66,10 @@ impl Authenticator {
     }
 
     pub fn authentication_completed(&self) -> crate::Result<bool> {
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            return Ok(script.completed);
+        }
         match self.current_state.as_ref().map(|state| state.status) {
             None | Some(sspi::SecurityStatus::ContinueNeeded) => Ok(false),
             Some(sspi::SecurityStatus::Ok) => Ok(true),
@@ -69,7 +79,14 @@ impl Authenticator {
         }
     }
 
+    /// Whether a session key is available. Before [`Self::authentication_completed`], it may
+    /// not be the final one: Kerberos replaces the ticket's key with the acceptor's subkey
+    /// once it processes the server's AP-REP.
     pub fn has_session_key(&self) -> crate::Result<bool> {
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            return Ok(script.key.is_some());
+        }
         match self.ssp.query_context_session_key() {
             Ok(_) => Ok(true),
             Err(error) if error.error_type == sspi::ErrorKind::OutOfSequence => Ok(false),
@@ -77,7 +94,12 @@ impl Authenticator {
         }
     }
 
+    /// The session key. Only final once [`Self::authentication_completed`].
     pub fn session_key(&self) -> crate::Result<[u8; 16]> {
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            return Ok(script.key.expect("the script has no key yet"));
+        }
         // Use the first 16 bytes of the session key.
         let key_info = self.ssp.query_context_session_key()?;
         key_info
@@ -92,12 +114,13 @@ impl Authenticator {
         format!("cifs/{server_fqdn}")
     }
 
+    /// `USE_SESSION_KEY` must not be set: it asks for Kerberos user-to-user authentication
+    /// (a TGT-REQ instead of an AP-REQ), which is not how a client logs on to a service.
     fn get_context_requirements() -> ClientRequestFlags {
         ClientRequestFlags::DELEGATE
             | ClientRequestFlags::MUTUAL_AUTH
             | ClientRequestFlags::INTEGRITY
             | ClientRequestFlags::FRAGMENT_TO_FIT
-            | ClientRequestFlags::USE_SESSION_KEY
     }
 
     const SSPI_REQ_DATA_REPRESENTATION: DataRepresentation = DataRepresentation::Native;
@@ -106,6 +129,10 @@ impl Authenticator {
     pub async fn next(&mut self, gss_token: &[u8]) -> crate::Result<Vec<u8>> {
         if self.authentication_completed()? {
             return Err(Error::InvalidState("Authentication already done.".into()));
+        }
+        #[cfg(test)]
+        if let Some(script) = &mut self.script {
+            return Ok(script.next(gss_token));
         }
 
         let mut output_buffer = vec![SecurityBuffer::new(Vec::new(), BufferType::Token)];
@@ -203,6 +230,62 @@ impl Authenticator {
     }
 }
 
+/// A security context that follows a script, to test the session setup with any mechanism's
+/// exchange, without a KDC.
+#[cfg(test)]
+pub(crate) mod script {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// One call to [`Authenticator::next`], and the state after it.
+    pub(crate) struct ScriptStep {
+        /// The server token it must be called with.
+        pub input: &'static [u8],
+        pub output: &'static [u8],
+        pub key: Option<[u8; 16]>,
+        pub completed: bool,
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct Script {
+        steps: VecDeque<ScriptStep>,
+        pub(super) key: Option<[u8; 16]>,
+        pub(super) completed: bool,
+    }
+
+    impl std::fmt::Debug for ScriptStep {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{:?} -> {:?}", self.input, self.output)
+        }
+    }
+
+    impl Script {
+        pub(super) fn next(&mut self, token: &[u8]) -> Vec<u8> {
+            let step = self.steps.pop_front().expect("the script has ended");
+            assert_eq!(token, step.input, "unexpected server token");
+            self.key = step.key;
+            self.completed = step.completed;
+            step.output.to_vec()
+        }
+    }
+
+    impl Authenticator {
+        pub(crate) fn scripted(conn_info: &Arc<ConnectionInfo>, steps: Vec<ScriptStep>) -> Self {
+            let identity = AuthIdentity {
+                username: Username::parse("user@example.com").unwrap(),
+                password: "password".to_string().into(),
+            };
+            let mut authenticator = Self::build(identity, conn_info).unwrap();
+            authenticator.script = Some(Script {
+                steps: steps.into(),
+                key: None,
+                completed: false,
+            });
+            authenticator
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +320,7 @@ mod tests {
             ssp,
             cred_handle,
             current_state: None,
+            script: None,
         };
         let mut server = Negotiate::new_server(config(), vec![identity]).unwrap();
         let mut server_credentials = server
@@ -316,5 +400,14 @@ mod tests {
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn missing_final_spnego_mic_does_not_complete_authentication() {
         check_final_spnego_token(false, true).await;
+    }
+
+    /// #255: `USE_SESSION_KEY` makes Kerberos start with a user-to-user TGT-REQ, which a
+    /// domain controller answers with another exchange, and Samba with a logon failure.
+    #[test]
+    fn kerberos_user_to_user_is_not_requested() {
+        let requirements = Authenticator::get_context_requirements();
+        assert!(!requirements.contains(ClientRequestFlags::USE_SESSION_KEY));
+        assert!(requirements.contains(ClientRequestFlags::MUTUAL_AUTH));
     }
 }

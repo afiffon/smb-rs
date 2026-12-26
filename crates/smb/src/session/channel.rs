@@ -112,10 +112,6 @@ impl ChannelMessageHandler {
     /// 4.11). It must still be encrypted on a session that encrypts.
     #[maybe_async]
     async fn _verify_protection(&self, incoming: &IncomingMessage) -> crate::Result<()> {
-        // While setting up, a client that signs its setup requests (it rejects guest
-        // sessions, so it expects keys) also rejects an unsigned failure reply, such as a
-        // forged STATUS_LOGON_FAILURE. A success reply is checked by session setup, which
-        // knows whether the server made it a guest session.
         let command = incoming.message.header.command;
         let (signing_required, encryption_required, unexpected_setup_response) = {
             let session = self.session_state.read().await?;
@@ -129,23 +125,15 @@ impl ChannelMessageHandler {
             // A binding request is signed and never encrypted (MS-SMB2 3.2.4.1.8), so the
             // server doesn't encrypt its reply (3.3.4.1.4) and signs it instead (3.3.4.1.1;
             // the final one MUST be signed, 3.3.5.5.3). The transformer verifies it with
-            // the setup's channel: the primary channel's key, which is
-            // `Session.SigningKey`, until the final exchange installs the new channel's
-            // key for the STATUS_SUCCESS reply (3.2.5.1.3).
+            // the setup's channel, the primary channel's key, which is `Session.SigningKey`
+            // (3.2.5.1.3). The final one uses the new channel's key, and is verified by
+            // `SessionSetup::complete_setup` instead.
             let binding_response = self.binding && command == Command::SessionSetup;
             // Outside a binding, a ready session never expects a SESSION_SETUP response:
             // smb-rs doesn't reauthenticate, so it answers no request of ours.
             let unexpected_setup_response =
                 ready && command == Command::SessionSetup && !self.binding;
-            let signing_required = if binding_response {
-                true
-            } else if ready {
-                session.signing_required()?
-            } else {
-                session.is_setting_up()
-                    && session.should_sign()?
-                    && incoming.message.header.status != Status::Success as u32
-            };
+            let signing_required = binding_response || (ready && session.signing_required()?);
             let encryption_required = ready && !binding_response && session.should_encrypt()?;
             (
                 signing_required,
@@ -208,42 +196,41 @@ impl ChannelMessageHandler {
         Ok(())
     }
 
-    /// **Insecure! Insecure! Insecure!**
-    ///
     /// Receives a SESSION_SETUP response while authentication is being established.
-    /// Security validation may only be skipped before the session has keys.
+    ///
+    /// **A STATUS_SUCCESS response is returned unverified**: its keys may depend on its own
+    /// token, so only `SessionSetup::complete_setup` can verify its signature. Any other
+    /// response is checked here: a binding's must be signed, and a new session's has no keys
+    /// to be signed with.
     /// # Arguments
     /// * `options` - The options for receiving the message.
-    /// * `skip_security_validation` - Whether to skip security validation of the incoming message.
-    ///   This shall only be used when authentication is still being set up.
-    /// # Returns
-    /// An [`IncomingMessage`] if the message is valid, or an error if the message is invalid.
+    /// * `failure_must_be_signed` - Whether to reject an unsigned response with a status that
+    ///   isn't in `options`, instead of reporting that status.
     #[maybe_async]
     pub(crate) async fn recvo_session_setup(
         &self,
         options: ReceiveOptions<'_>,
-        skip_security_validation: bool,
+        failure_must_be_signed: bool,
     ) -> crate::Result<IncomingMessage> {
-        if options.cmd != Some(smb_msg::Command::SessionSetup) {
+        let command = Command::SessionSetup;
+        if options.cmd != Some(command) {
             return Err(Error::InvalidState(
                 "Session setup receive requires a SESSION_SETUP command filter".into(),
             ));
         }
         let incoming = self._recv_upstream(&options).await?;
+        self._verify_session_id(&incoming)?;
 
-        if !skip_security_validation {
-            self._verify_protection(&incoming).await?;
-        } else {
-            // Note: this is performed here for extra security,
-            // while we could have just checked the session state, let's require
-            // the caller to explicitly state that it is okay to skip security validation.
-            let session = self.session_state.read().await?;
-            let session = session.session.read().await?;
-            if !session.is_initial() {
-                return Err(Error::InvalidState(
-                    "Security checks are only skipped while the session is still being set up"
-                        .into(),
-                ));
+        let status = incoming.message.header.status;
+        if status != Status::Success as u32 {
+            if self.binding {
+                self._verify_protection(&incoming).await?;
+            } else if failure_must_be_signed
+                && !incoming.form.signed_or_encrypted()
+                && !options.status.iter().any(|s| status == *s as u32)
+            {
+                let violation = SecurityViolation::UnsignedMessage { command };
+                return Err(self.report_violation(violation).await);
             }
         }
 
@@ -641,8 +628,9 @@ mod tests {
 
     /// The server answers a binding request signed, not encrypted (MS-SMB2 3.3.4.1.1,
     /// 3.3.4.1.4), even on a session that encrypts everything else. The setup handler
-    /// accepts a signed reply, interim or final, and rejects an unsigned one. It used to
-    /// require encryption, so binding to an encrypted session always failed.
+    /// accepts a signed interim reply, and rejects an unsigned one. It used to require
+    /// encryption, so binding to an encrypted session always failed. The final reply is
+    /// verified by the session setup.
     #[cfg(all(feature = "encrypt_aes128ccm", feature = "sign_cmac"))]
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn binding_response_on_an_encrypting_session_must_be_signed() {
@@ -668,13 +656,11 @@ mod tests {
             state.channel.as_ref().unwrap().signer().unwrap().clone()
         };
         let more = Status::MoreProcessingRequired as u32;
-        let success = Status::Success as u32;
 
         #[rustfmt::skip]
         let cases = [
             // name, status, signed, expected
             ("signed interim reply", more, true, Outcome::Accepted),
-            ("signed final reply", success, true, Outcome::Accepted),
             // Last: by default, the violation drops the connection.
             ("unsigned interim reply", more, false, Outcome::Unsigned(Command::SessionSetup)),
         ];
@@ -745,7 +731,8 @@ mod tests {
                 .transform_incoming(raw.consolidate().clone())
                 .await
                 .unwrap();
-            assert_eq!(reply.form.signed, signed, "{name}");
+            // The transformer leaves a successful one to the session setup.
+            assert!(!reply.form.signed, "{name}");
 
             let result = channel._verify_protection(&reply).await;
             assert!(
@@ -795,63 +782,6 @@ mod tests {
             assert_eq!(&raw.consolidate()[..4], b"\xfdSMB", "{name}: not encrypted");
             assert_disconnected_by(&worker, None).await;
         }
-    }
-
-    /// While a session sets up, an unsigned failure reply, such as a forged
-    /// STATUS_LOGON_FAILURE, is rejected only by a client that signs its setup requests
-    /// (`SigningMode::Required`). The other modes can't tell it from a guest setup's reply,
-    /// and MS-SMB2 3.2.5.1.3 verifies only when `Session.SigningRequired`, which isn't set
-    /// until setup completes (3.2.5.3.1).
-    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
-    async fn unsigned_setup_failure_reply_by_signing_mode() {
-        use crate::{
-            connection::worker::tests::response,
-            session::{SessionAndChannel, SessionInfo},
-            sync_helpers::RwLock,
-        };
-        use smb_msg::{ErrorResponse, Status};
-        use std::sync::Arc;
-        let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
-        worker
-            .negotaite_complete(&conn_info(SigningMode::Required))
-            .await
-            .unwrap();
-        let upstream = handler_for_test(worker.clone());
-        let rejected = Outcome::Unsigned(Command::SessionSetup);
-
-        #[rustfmt::skip]
-        let cases = [
-            (SigningMode::Disabled, Outcome::Accepted),
-            (SigningMode::Enabled, Outcome::Accepted),
-            (SigningMode::RequiredUnlessGuest, Outcome::Accepted),
-            // Last: by default, the violation drops the connection.
-            (SigningMode::Required, rejected),
-        ];
-        for (session_id, (mode, expected)) in (0x40..).zip(cases) {
-            let info = conn_info(mode);
-            let mut session = SessionInfo::new(session_id);
-            session.setup(&[0x11; 16], &None, &info).unwrap();
-            let session = Arc::new(RwLock::new(SessionAndChannel::new(
-                session_id,
-                Arc::new(RwLock::new(session)),
-            )));
-            let channel = ChannelMessageHandler::make_for_setup(&session, &upstream, false)
-                .await
-                .unwrap();
-            let error = ErrorResponse { error_data: vec![] };
-            let mut reply = response(Command::SessionSetup, 1, session_id, error);
-            reply.header.status = Status::LogonFailure as u32;
-            let reply = incoming(message(&reply)).await;
-
-            let result = channel._verify_protection(&reply).await;
-            let actual =
-                outcome(result).unwrap_or_else(|e| panic!("{mode:?}: unexpected error {e:?}"));
-            assert_eq!(actual, expected, "{mode:?}");
-        }
-        let first = SecurityViolation::UnsignedMessage {
-            command: Command::SessionSetup,
-        };
-        assert_disconnected_by(&worker, Some(first)).await;
     }
 
     /// #202: a named session accepts an unsigned response when neither side requires
