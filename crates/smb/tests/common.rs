@@ -106,11 +106,29 @@ pub async fn make_connection_to(
     connect_with(server, share, config).await
 }
 
-/// Connects to `server` with the authentication methods in `config`.
+/// Connects to `server` with the authentication methods in `config`, as the tests' user.
 #[maybe_async::maybe_async]
 pub async fn connect_with(
     server: &str,
     share: &str,
+    config: ClientConfig,
+) -> smb::Result<(Client, UncPath)> {
+    let (user, password) = TestEnv::credentials();
+    connect_as(
+        server,
+        share,
+        Credentials::password(&user, password)?,
+        config,
+    )
+    .await
+}
+
+/// Like [`connect_with`], with other credentials.
+#[maybe_async::maybe_async]
+pub async fn connect_as(
+    server: &str,
+    share: &str,
+    credentials: Credentials,
     mut config: ClientConfig,
 ) -> smb::Result<(Client, UncPath)> {
     // The server's name is part of its Kerberos service principal, and the port isn't.
@@ -122,16 +140,37 @@ pub async fn connect_with(
         }
         None => server,
     };
-    let (user, password) = TestEnv::credentials();
     let smb = Client::new(config);
     log::info!("Connecting to {server}");
 
     let unc_path = UncPath::new(server)?.with_share(share)?;
     // Connect & Authenticate
-    smb.share_connect(&unc_path, user.as_str(), password)
-        .await?;
+    smb.share_connect_with(&unc_path, credentials).await?;
     log::info!("Connected to {unc_path}");
     Ok((smb, unc_path))
+}
+
+/// Writes, reads and deletes a file.
+#[maybe_async::maybe_async]
+pub async fn use_file(client: &Client, path: &UncPath) -> smb::Result<()> {
+    let file = client
+        .create_file(
+            path,
+            &FileCreateArgs::make_create_new(Default::default(), Default::default()),
+        )
+        .await?
+        .unwrap_file();
+
+    file.set_info(smb_fscc::FileDispositionInformation::default())
+        .await?;
+
+    const DATA: &[u8] = b"Hello, World!";
+    file.write_at(DATA, 0).await?;
+    let mut buf = [0u8; DATA.len()];
+    let read_length = file.read_at(&mut buf, 0).await?;
+    assert_eq!(&buf[..read_length], DATA);
+
+    file.close().await
 }
 
 // Re-Export correct version for async or sync

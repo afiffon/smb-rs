@@ -155,9 +155,16 @@ On Windows, the `native-auth` feature:
 * Uses Windows' SSPI for user names and passwords too. To use `sspi-rs` instead, turn it off with
   [`AuthMethodsConfig::with_native_sspi(false)`][crate::connection::AuthMethodsConfig].
 
-```rust,ignore
+```rust,no_run
+# #[cfg(not(all(windows, feature = "native-auth", feature = "async")))] fn main() {}
+# #[cfg(all(windows, feature = "native-auth", feature = "async"))]
+# #[tokio::main]
+# async fn main() -> smb::Result<()> {
+# let client = smb::Client::default();
+# let share = smb::UncPath::new("server")?.with_share("share")?;
 let me = smb::WindowsCredentials::current()?;
 client.share_connect_with(&share, me).await?;
+# Ok(())}
 ```
 
 Use one client per identity: a client reuses its connections and shares, whatever the credentials are.

@@ -18,7 +18,7 @@ Use it as a library, through the [`smb`](https://crates.io/crates/smb) crate, or
 - Async (`tokio`), multi-threaded, or single-threaded.
 - Signing, encryption, and compression.
 - NTLM and Kerberos authentication, using Windows' own SSPI, or [`sspi`](https://crates.io/crates/sspi) anywhere.
-- On Windows, logging on as the current user or computer account, without a password.
+- On Windows, logging on as the current user, without a password.
 - Transport over TCP (port 445), NetBIOS (139), and QUIC (443).
 - Message parsing in safe Rust, using [`binrw`](https://crates.io/crates/binrw).
 - Runs on Windows, Linux, and macOS.
@@ -86,7 +86,7 @@ Most users only need `smb`, which re-exports the types they need from the others
 | [`smb-dtyp`](https://github.com/afiffon/smb-rs/tree/main/crates/smb-dtyp) | Common Windows data types (MS-DTYP) |
 | [`smb-rpc`](https://github.com/afiffon/smb-rs/tree/main/crates/smb-rpc) | RPC over SMB named pipes (MS-RPCE) |
 
-`smb-msg-derive`, `smb-dtyp-derive`, `smb-rpc-derive`, and `smb-tests` support these crates internally.
+`smb-msg-derive`, `smb-dtyp-derive`, `smb-rpc-derive`, `smb-sspi-native`, and `smb-tests` support these crates internally.
 
 ## Development
 

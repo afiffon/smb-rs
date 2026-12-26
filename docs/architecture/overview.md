@@ -14,7 +14,7 @@ For the message signing policy (`SigningMode`), see [signing.md](signing.md).
 
 | Crate | Path | Responsibility |
 | --- | --- | --- |
-| `smb` | `crates/smb` | The client: `Client`, `Connection`, `Session`, `Tree`, and resources (`File`, `Directory`, `Pipe`). Also negotiation, authentication (NTLM/Kerberos via `sspi`), signing and encryption (`crypto/`), compression, credits and message ids, and the connection worker. Re-exports `smb-msg`, `smb-dtyp`, `smb-fscc`, `smb_transport as transport`, and `smb_rpc as rpc`. |
+| `smb` | `crates/smb` | The client: `Client`, `Connection`, `Session`, `Tree`, and resources (`File`, `Directory`, `Pipe`). Also negotiation, authentication (NTLM/Kerberos via `sspi`, or Windows' own SSPI), signing and encryption (`crypto/`), compression, credits and message ids, and the connection worker. Re-exports `smb-msg`, `smb-dtyp`, `smb-fscc`, `smb_transport as transport`, and `smb_rpc as rpc`. |
 | `smb-transport` | `crates/smb-transport` | Byte transports: TCP (445), NetBIOS over TCP (139), QUIC (443, async only), and RDMA (async only; does not build, since `async-rdma` is commented out). Defines the `SmbTransport`, `SmbTransportRead`, and `SmbTransportWrite` traits, the 4-byte SMB TCP framing header, and `IoVec`. |
 | `smb-msg` | `crates/smb-msg` | SMB2 wire messages (header, negotiate, session setup, create, read/write, ioctl, notify, oplock, compressed and encrypted envelopes, and so on) as `binrw` structs. Features `client`, `server`, and `both` (default) select request/response directions. |
 | `smb-msg-derive` | `crates/smb-msg-derive` | Proc macros for `smb-msg`. |
@@ -96,8 +96,8 @@ User-facing background is in `crates/smb/docs/threading_models.md` and
 - **Unit tests**: `#[cfg(test)] mod tests` inside source files. Message
   crates rely heavily on `smb-tests` `binrw` macros against hex fixtures. No
   network is needed.
-- **Integration tests**: `crates/smb/tests/*.rs` (`basic`, `closes`,
-  `dialects`, `info_query`, `long_dir`, `multichannel`, `notify`, `posix`,
+- **Integration tests**: `crates/smb/tests/*.rs` (`basic`, `closes`, `current_user`,
+  `dialects`, `info_query`, `kerberos`, `long_dir`, `multichannel`, `notify`, `posix`,
   `rpc`, `share_access`; shared helpers in `common.rs`). These run against a
   Samba server. See `crates/smb/tests/README.md`.
   - Server image: `crates/smb/tests/Dockerfile`, built and run through the

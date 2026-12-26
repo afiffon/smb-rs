@@ -54,7 +54,8 @@ pub struct Cli {
     #[arg(long, conflicts_with_all = ["username", "password"])]
     pub current_user: bool,
 
-    /// Logs on with sspi-rs instead of Windows' own SSPI.
+    /// Logs on with sspi-rs instead of Windows' own SSPI. Kerberos then needs the `kerberos`
+    /// feature. Does nothing on other systems.
     #[cfg(feature = "native-auth")]
     #[arg(long, conflicts_with = "current_user")]
     pub sspi_rs: bool,

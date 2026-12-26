@@ -250,14 +250,17 @@ The `smb` crate builds in exactly one of three modes: `async`,
 - **New behavior is off by default.** A new protocol option is a config
   setting that defaults to disabled, checked in addition to the cargo feature.
   Prefer a mode enum (`Disabled`, `Enabled`, `Required`) over a boolean when
-  "required" is a meaningful choice (#197).
+  "required" is a meaningful choice (#197). `native-auth` is on by default as an
+  exception, by the maintainer's decision (#267).
+- **Unsafe code only in `smb-sspi-native`.** Each `unsafe` block there has a
+  `SAFETY` comment. `smb` and `smb-transport` forbid unsafe code (#267).
 - **Build without optional features.** Make sure the crate builds and tests
   pass with a relevant feature disabled, not only with defaults (#205). CI
   checks `smb` with only the threading mode enabled.
 - **CI enables `COMMON_FEATURES` in every job that takes a feature list.**
   Add a new stable optional feature to that list in
   `.github/workflows/build.yml` and to the default in
-  `scripts/semver-checks.sh` (#217).
+  `scripts/semver-checks.sh` (#217). `native-auth` isn't there yet (#267).
 
 ## Panics and shutdown
 

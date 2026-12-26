@@ -37,7 +37,7 @@ impl NativeAuthenticator {
         })
     }
 
-    /// Windows' credentials for a user name and a password.
+    /// Windows' credentials for a user name and a password. Quick: Windows contacts no server.
     pub fn password_credentials(identity: &AuthIdentity) -> crate::Result<WindowsCredentials> {
         let (user_name, domain) = match identity.username.parts() {
             // Windows takes a user principal name whole, without a domain.
@@ -63,24 +63,22 @@ impl NativeAuthenticator {
     }
 
     fn context(&self) -> crate::Result<&SecurityContext> {
-        self.context.as_ref().ok_or_else(|| {
-            Error::InvalidState("An authentication step was cancelled or panicked.".into())
-        })
+        self.context.as_ref().ok_or_else(Self::no_context)
+    }
+
+    fn no_context() -> Error {
+        Error::InvalidState("An authentication step was cancelled or panicked.".into())
     }
 }
 
 #[maybe_async(AFIT)]
 impl Authenticator for NativeAuthenticator {
     async fn next(&mut self, gss_token: &[u8]) -> crate::Result<Vec<u8>> {
-        self.context()?;
+        let mut context = self.context.take().ok_or_else(Self::no_context)?;
         let token = match self.negotiate_token.take() {
             Some(negotiate_token) if gss_token.is_empty() => negotiate_token,
             _ => gss_token.to_vec(),
         };
-        let mut context = self
-            .context
-            .take()
-            .expect("context() returned it above, and `&mut self` keeps it there");
 
         // Windows may contact a domain controller, and has no asynchronous API for user mode.
         #[cfg(feature = "async")]
@@ -173,6 +171,41 @@ mod tests {
                 .with_ntlm(ntlm);
             assert_eq!(NativeAuthenticator::packages(&config).ok(), expected);
         }
+    }
+
+    /// A down-level name is split, because Windows takes the domain apart. A user principal
+    /// name isn't.
+    #[test]
+    fn password_credentials_name_the_user() {
+        for (user, expected) in [
+            ("DOMAIN\\user", "user@DOMAIN"),
+            ("user@example.com", "user@example.com"),
+        ] {
+            let Credentials::Password(identity) = Credentials::password(user, "".into()).unwrap()
+            else {
+                unreachable!()
+            };
+            let credentials = NativeAuthenticator::password_credentials(&identity).unwrap();
+            assert_eq!(credentials.account_name(), Some(expected));
+        }
+    }
+
+    /// The first input is the server's NEGOTIATE token. Without it, Windows sends NTLM outside
+    /// SPNEGO for an IP address, and nothing verifies the server.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn ntlm_is_sent_inside_spnego() {
+        let credentials = WindowsCredentials::current().unwrap();
+        let mut info = conn_info(AuthMethodsConfig::default().with_kerberos(false));
+        info.server_name = "127.0.0.1".into();
+        // From a Windows server (see `smb_msg::negotiate`'s tests): it offers NTLM and NEGOEX.
+        info.negotiation.auth_buffer = vec![
+            0x60, 0x28, 0x6, 0x6, 0x2b, 0x6, 0x1, 0x5, 0x5, 0x2, 0xa0, 0x1e, 0x30, 0x1c, 0xa0,
+            0x1a, 0x30, 0x18, 0x6, 0xa, 0x2b, 0x6, 0x1, 0x4, 0x1, 0x82, 0x37, 0x2, 0x2, 0x1e, 0x6,
+            0xa, 0x2b, 0x6, 0x1, 0x4, 0x1, 0x82, 0x37, 0x2, 0x2, 0xa,
+        ];
+        let mut authenticator = NativeAuthenticator::build(&credentials, &info).unwrap();
+        let token = authenticator.next(&[]).await.unwrap();
+        assert!(!token.is_empty() && !token.starts_with(b"NTLMSSP\0"));
     }
 
     /// Nothing is sent to a server without Kerberos (here, one that is an IP address) if NTLM

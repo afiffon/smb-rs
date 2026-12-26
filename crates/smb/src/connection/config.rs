@@ -182,6 +182,7 @@ pub struct AuthMethodsConfig {
 
     /// Whether to log on with Windows' own SSPI, rather than with `sspi-rs`, when given a user
     /// name and a password. This is enabled by default, and does nothing on other systems.
+    /// Without it, Kerberos needs the `kerberos` feature.
     ///
     /// Windows takes its Kerberos settings from the system, and ignores
     /// [`ConnectionConfig::client_name`] and the environment variables of `sspi-rs`. A guest

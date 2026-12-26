@@ -618,12 +618,8 @@ impl Client {
         server: &str,
         credentials: impl Into<Credentials>,
     ) -> crate::Result<()> {
-        self._ipc_connect(server, &credentials.into()).await
-    }
-
-    pub async fn _ipc_connect(&self, server: &str, credentials: &Credentials) -> crate::Result<()> {
         let ipc_share = UncPath::ipc_share(server)?;
-        self._share_connect(&ipc_share, credentials).await
+        self._share_connect(&ipc_share, &credentials.into()).await
     }
 
     /// Opens a named pipe on the specified server.
@@ -698,7 +694,7 @@ impl Client {
 
         // Connect IPC and query network interfaces.
         let ipc_share = UncPath::ipc_share(unc.server())?;
-        self._ipc_connect(ipc_share.server(), credentials).await?;
+        self._share_connect(&ipc_share, credentials).await?;
         let ipc_tree = self.get_tree(&ipc_share).await?;
         // The server picks the share type of IPC$ (MS-SMB2 2.2.10), so it may
         // not be a pipe share; `as_ipc_tree` returns an error in that case.

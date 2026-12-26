@@ -4,12 +4,11 @@ mod common;
 use std::str::FromStr;
 use std::time::Duration;
 
-use common::{TestConstants, TestEnv, make_server_connection};
+use common::{TestConstants, TestEnv, make_server_connection, use_file};
 use serial_test::serial;
+use smb::ConnectionConfig;
 use smb::connection::{EncryptionMode, SigningMode};
-use smb::{Client, ClientConfig, ReadAt, SecurityPolicyError, UncPath, WriteAt};
-use smb::{ConnectionConfig, FileCreateArgs};
-use smb_fscc::FileDispositionInformation;
+use smb::{Client, ClientConfig, SecurityPolicyError, UncPath};
 use smb_msg::{Dialect, Status};
 use smb_transport::{TransportConfig, TransportError};
 
@@ -20,26 +19,7 @@ async fn _do_minimal_connection_test(
 ) -> smb::Result<()> {
     let (client, share_path) =
         make_server_connection(share.unwrap_or(TestConstants::DEFAULT_SHARE), conn_config).await?;
-
-    // Create a file
-    let file = client
-        .create_file(
-            &share_path.with_path("basic.txt"),
-            &FileCreateArgs::make_create_new(Default::default(), Default::default()),
-        )
-        .await?
-        .unwrap_file();
-
-    file.set_info(FileDispositionInformation::default()).await?;
-
-    const DATA: &[u8] = b"Hello, World!";
-    file.write_at(DATA, 0).await?;
-    let mut buf = [0u8; DATA.len()];
-    let read_length = file.read_at(&mut buf, 0).await?;
-    assert_eq!(&buf[..read_length], DATA);
-
-    file.close().await?;
-    Ok(())
+    use_file(&client, &share_path.with_path("basic.txt")).await
 }
 
 #[maybe_async::maybe_async]

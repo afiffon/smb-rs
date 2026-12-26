@@ -32,8 +32,7 @@ cargo test -p smb
 feature, and a Windows server where that user can access `MyShare`, such as the same computer:
 
 ```powershell
-$env:SMB_RUST_TESTS_SERVER_TYPE = "windows"
-cargo test -p smb --test current_user
+cargo test -p smb --test current_user -- --ignored
 ```
 
 It doesn't run in CI, whose feature list has no `native-auth`.
