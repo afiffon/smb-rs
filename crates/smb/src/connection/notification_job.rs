@@ -128,6 +128,27 @@ mod tests {
         }
     }
 
+    /// Starting the job where there is no Tokio runtime is an error, not a panic, and leaves
+    /// the worker's notification channel unset, so the job can still be started later.
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn start_without_a_runtime_is_an_error() {
+        let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
+        let handler = handler_for_test(worker.clone());
+        let info = conn_info(SigningMode::Enabled);
+
+        let outside =
+            std::thread::scope(|s| s.spawn(|| handler.handler.start_notify(&info)).join())
+                .expect("starting the job panicked");
+        assert!(
+            matches!(outside, Err(crate::Error::InvalidState(_))),
+            "{outside:?}"
+        );
+
+        let inside = handler.handler.start_notify(&info);
+        assert!(inside.is_ok(), "{inside:?}");
+    }
+
     /// A connection handler with a notification job is freed once the user drops it: the job
     /// holds no strong reference to it. It used to hold an `Arc`, and only the handler's
     /// `Drop` stopped it, so neither was ever freed. `single_threaded` has no job.

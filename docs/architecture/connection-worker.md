@@ -335,6 +335,9 @@ The `NotificationJob` trait has two items:
   the channel, gives its sender to `worker.start_notify_channel`, and spawns
   the loop. `label` is `ConnectionInfo::endpoint_label()` (server name and
   address), used in the job's log lines. The handler doesn't store the job.
+  The `async` job gets the runtime from `sync_helpers::with_current_runtime`
+  before it registers the channel, so without a runtime it returns
+  `InvalidState` and the channel stays unset.
 
 The loop blocks on the channel with no timeout. For each message it upgrades
 the `Weak`; if the handler is gone it ends, otherwise it calls `notify` and
@@ -771,6 +774,7 @@ maps `ConnectionStopped` to `ErrorKind::NotConnected`, and
 | `test_concurrent_connect_is_invalid_state` (#215): two concurrent `connect()` calls against a loopback server that answers the SMB1 negotiate only after both arrive; one gets `InvalidState`, neither panics | `connection.rs` | all three |
 | `closed_response_channel_is_a_typed_disconnect`, `response_timeout_is_distinct_from_disconnect` | `parallel/tests.rs` | async + multi_threaded |
 | `job_ends_when_the_connection_stops`: after a user stop and after a server close, the notification job ends and releases the handler (strong count 1, weak count 0) within 2 s | `connection/notification_job.rs` | async + multi_threaded |
+| `start_without_a_runtime_is_an_error`: starting the job on a plain thread is `InvalidState`, not a panic, and the job can still be started afterwards | `connection/notification_job.rs` | async |
 | `handler_with_a_job_is_freed_when_dropped`: a handler with a running job is freed once the user drops it (`Weak::upgrade` fails within 2 s) | `connection/notification_job.rs` | all three (`single_threaded` starts no job) |
 | `notifications_are_delivered_and_dont_stall_receive`: notifications reach the session, and more than the async channel holds don't stall the receive loop | `connection.rs` | async + multi_threaded |
 | `pauses_keep_message_framing`, `shutdown_wakes_a_blocked_read`, `io_error_kinds_map_to_explicit_errors`, `read_timeout_needs_a_configured_timeout` (sync), `shutdown_handle_wakes_a_blocked_read_and_write` | `crates/smb-transport/src/tcp/transport.rs` | transport sync / async |

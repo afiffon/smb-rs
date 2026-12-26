@@ -14,18 +14,21 @@ impl NotificationJob for AsyncNotificationJob {
         label: String,
     ) -> crate::Result<()> {
         const CHANNEL_BUFFER_SIZE: usize = 10;
-        let (tx, mut rx) = mpsc::channel(CHANNEL_BUFFER_SIZE);
-        worker.start_notify_channel(tx)?;
-        tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                let Some(handler) = handler.upgrade() else {
-                    log::debug!("[{label}] Connection is gone.");
-                    break;
-                };
-                Self::handle_notification(&handler, &label, msg).await;
-            }
-            log::info!("[{label}] Notification job stopped.");
-        });
-        Ok(())
+        // The channel is registered only once there is a runtime to run the job on.
+        with_current_runtime("starting the notification job", |runtime| {
+            let (tx, mut rx) = mpsc::channel(CHANNEL_BUFFER_SIZE);
+            worker.start_notify_channel(tx)?;
+            runtime.spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    let Some(handler) = handler.upgrade() else {
+                        log::debug!("[{label}] Connection is gone.");
+                        break;
+                    };
+                    Self::handle_notification(&handler, &label, msg).await;
+                }
+                log::info!("[{label}] Notification job stopped.");
+            });
+            Ok(())
+        })?
     }
 }
