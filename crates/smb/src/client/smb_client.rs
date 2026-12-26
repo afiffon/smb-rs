@@ -5,7 +5,7 @@ use smb_msg::{NetworkInterfaceInfo, ReferralEntry, ReferralEntryValue, Status};
 use smb_rpc::interface::{ShareInfo1, SrvSvc};
 use smb_transport::TransportConfig;
 use smb_transport::utils::TransportUtils;
-use sspi::{AuthIdentity, Secret};
+use sspi::AuthIdentity;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::{collections::HashMap, str::FromStr};
@@ -206,7 +206,7 @@ impl Client {
     ) -> crate::Result<()> {
         let identity = AuthIdentity {
             username: sspi::Username::parse(user_name).map_err(|e| Error::SspiError(e.into()))?,
-            password: Secret::from(password),
+            password: password.into(),
         };
 
         self._share_connect(target, &identity).await?;
@@ -596,7 +596,7 @@ impl Client {
         let ipc_share = UncPath::ipc_share(server)?;
         let identity = AuthIdentity {
             username: sspi::Username::parse(username).map_err(|e| Error::SspiError(e.into()))?,
-            password: Secret::from(password),
+            password: password.into(),
         };
         self._share_connect(&ipc_share, &identity).await
     }

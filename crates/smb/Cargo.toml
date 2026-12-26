@@ -43,7 +43,8 @@ url = { workspace = true }
 byteorder = { workspace = true, optional = true }
 
 # APIs
-sspi = { workspace = true, features = ["ring"] }
+sspi = { workspace = true }
+secrecy = { workspace = true }
 reqwest = { workspace = true, optional = true }
 
 # Crypto; RustCrypto provides support for RC versions only.
