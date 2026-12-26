@@ -8,6 +8,7 @@ use crate::connection::SigningMode;
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::{PreauthHashState, PreauthHashValue};
 use crate::connection::worker::Worker;
+use crate::error::BindRejection;
 use crate::{
     Error, SecurityPolicyError, SecurityViolation,
     connection::ConnectionMessageHandler,
@@ -95,14 +96,20 @@ impl Session {
         handler: &HandlerReference<ConnectionMessageHandler>,
         conn_info: &Arc<ConnectionInfo>,
     ) -> crate::Result<u32> {
-        if self.conn_info.negotiation.dialect_rev != conn_info.negotiation.dialect_rev {
-            return Err(Error::InvalidState(
-                "Cannot bind session to connection with different dialect.".to_string(),
-            ));
+        // The server fails a binding on these (MS-SMB2 3.3.5.5).
+        let session_dialect = self.conn_info.negotiation.dialect_rev;
+        if session_dialect != conn_info.negotiation.dialect_rev {
+            return Err(Error::SessionBindRejected(BindRejection::DialectMismatch {
+                session: session_dialect,
+                connection: conn_info.negotiation.dialect_rev,
+            }));
         }
         if self.conn_info.client_guid != conn_info.client_guid {
-            return Err(Error::InvalidState(
-                "Cannot bind session to connection with different client GUID.".to_string(),
+            return Err(Error::SessionBindRejected(
+                BindRejection::ClientGuidMismatch {
+                    session: self.conn_info.client_guid,
+                    connection: conn_info.client_guid,
+                },
             ));
         }
         // A binding request is always signed; `SigningMode::Disabled` never signs it.
@@ -118,9 +125,10 @@ impl Session {
                     "Cannot bind session that is not ready.".to_string(),
                 ));
             }
-            // MS-SMB2 3.3.5.5: the server rejects binding a guest or anonymous session.
             if session.is_guest_or_null()? {
-                return Err(SecurityPolicyError::GuestChannelBinding.into());
+                return Err(Error::SessionBindRejected(
+                    BindRejection::GuestOrAnonymousSession,
+                ));
             }
         }
 
@@ -310,11 +318,10 @@ impl SessionMessageHandler {
         channel_id: Option<u32>,
         t: T,
     ) -> crate::Result<T::Result> {
-        if channel_id.is_none() || channel_id.unwrap() == self.primary_channel_id {
-            return t.work(&self.primary_channel).await;
-        }
-
-        let channel_id = channel_id.unwrap();
+        let channel_id = match channel_id {
+            Some(id) if id != self.primary_channel_id => id,
+            _ => return t.work(&self.primary_channel).await,
+        };
 
         let handlers = self.channel_handlers.read().await?;
         if let Some(handler) = handlers.get(&channel_id) {
@@ -391,18 +398,24 @@ impl Drop for SessionMessageHandler {
         }
 
         let session_id = self.session_id;
-        let primary_channel_id = self.primary_channel_id;
-        let primary_channel = self.primary_channel.clone();
+        let spawned =
+            crate::sync_helpers::with_current_runtime("logging off a dropped session", |runtime| {
+                let primary_channel_id = self.primary_channel_id;
+                let primary_channel = self.primary_channel.clone();
 
-        tokio::task::spawn(async move {
-            let temp_handler = SessionMessageHandler {
-                session_id,
-                dropping: AtomicBool::new(false),
-                primary_channel_id,
-                primary_channel,
-                channel_handlers: Default::default(),
-            };
-            temp_handler.logoff_async().await;
-        });
+                runtime.spawn(async move {
+                    let temp_handler = SessionMessageHandler {
+                        session_id,
+                        dropping: AtomicBool::new(false),
+                        primary_channel_id,
+                        primary_channel,
+                        channel_handlers: Default::default(),
+                    };
+                    temp_handler.logoff_async().await;
+                });
+            });
+        if let Err(e) = spawned {
+            log::warn!("Session {session_id} was not logged off: {e}");
+        }
     }
 }

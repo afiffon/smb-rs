@@ -120,8 +120,12 @@ pub struct CompressedChainedItem {
     /// Compression flags (SMB2_COMPRESSION_FLAG_NONE or SMB2_COMPRESSION_FLAG_CHAINED)
     pub flags: u16,
     /// Length of compressed payload including OriginalPayloadSize if present
+    ///
+    /// MS-SMB2 2.2.42.2.1: the length includes the OriginalPayloadSize field when present,
+    /// so it can't be smaller than that field.
     #[bw(calc = PosMarker::default())]
     #[br(temp)]
+    #[br(assert(length.value as u64 >= add_original_size_to_total_length(&compression_algorithm), "chained compressed payload Length {} is smaller than its OriginalPayloadSize field ({} bytes) for algorithm {}", length.value, add_original_size_to_total_length(&compression_algorithm), compression_algorithm))]
     length: PosMarker<u32>,
     /// Size of uncompressed payload (present only for LZNT1, LZ77, LZ77+Huffman, or LZ4)
     #[brw(if(compression_algorithm.original_size_required()))]
@@ -290,5 +294,21 @@ mod tests {
                 },
             ],
         }) => "fc534d42700100000000010068000000fe534d4240000100000000001000010030000000000000001e03000000000000fffe0000050000000900002c00300000000000000000000000000000000000002900010f2a02000068000000080100000000000003000000110700000c000000690020000c000000000000001a0000000000000015244d7045615f443236324143363234343531323935040000000800000000000000ee000000"
+    }
+
+    /// A chained payload whose Length is smaller than its OriginalPayloadSize field
+    /// must fail to parse, not underflow while computing the payload size.
+    #[test]
+    fn chained_length_smaller_than_original_size_is_error() {
+        // The LZ4 item of `chained1`: algorithm 5, flags 0, Length 0x4f7.
+        const LZ4_ITEM_HEADER: &str = "05000000f7040000";
+        assert_eq!(CHAINED1_TEST_DATA.matches(LZ4_ITEM_HEADER).count(), 1);
+        for length in ["00000000", "02000000"] {
+            let patched = CHAINED1_TEST_DATA.replace(LZ4_ITEM_HEADER, &format!("05000000{length}"));
+            let bytes = smb_tests::hex_to_u8_array! {patched.as_str()};
+            let err = CompressedMessage::read(&mut std::io::Cursor::new(bytes)).unwrap_err();
+            let msg = format!("{err:?}");
+            assert!(msg.contains("Length") && msg.contains("LZ4"), "{msg}");
+        }
     }
 }

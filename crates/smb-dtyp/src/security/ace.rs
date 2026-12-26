@@ -93,6 +93,8 @@ pub struct ACE {
     pub ace_flags: AceFlags,
     #[bw(calc = PosMarker::default())]
     #[br(temp)]
+    // MS-DTYP 2.4.4.1: AceSize includes the ACE_HEADER.
+    #[br(assert(_ace_size.value as u64 >= Self::HEADER_SIZE, "AceSize {} is smaller than the ACE header ({} bytes)", _ace_size.value, Self::HEADER_SIZE))]
     _ace_size: PosMarker<u16>,
     #[br(args(ace_type))]
     #[br(map_stream = |s| s.take_seek(_ace_size.value as u64 - Self::HEADER_SIZE))]
@@ -138,6 +140,15 @@ impl AceValue {
     }
 
     $(
+        #[doc = concat!("Returns the inner [`", stringify!($val), "`] of an [`AceValue::", stringify!($type), "`].")]
+        ///
+        /// # Panics
+        ///
+        #[doc = concat!("Panics if this is not an [`AceValue::", stringify!($type), "`]. Use [`AceValue::as_", stringify!([<$type:snake>]), "`] to get an [`Option`] instead.")]
+        #[deprecated(
+            since = "0.15.0",
+            note = "panics on another variant; use the matching `as_*` method, which returns an `Option`"
+        )]
         pub fn [<unwrap_ $type:snake>](&self) -> &$val {
             match self {
                 AceValue::$type(v) => v,

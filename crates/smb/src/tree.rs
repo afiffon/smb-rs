@@ -362,8 +362,9 @@ impl MessageHandler for TreeMessageHandler {
     ) -> crate::Result<crate::msg_handler::IncomingMessage> {
         let msg = self.upstream.recvo(options).await?;
 
-        if !msg.message.header.flags.async_command()
-            && msg.message.header.tree_id.unwrap() != self.tree_id.load(Ordering::SeqCst)
+        // A sync header always carries a TreeId; an async one has an AsyncId instead.
+        if let Some(tree_id) = msg.message.header.tree_id
+            && tree_id != self.tree_id.load(Ordering::SeqCst)
         {
             return Err(Error::InvalidMessage(
                 "Received message for different tree, or tree disconnecting.".to_string(),
@@ -402,25 +403,48 @@ impl Drop for TreeMessageHandler {
             return;
         }
 
-        let upstream = self.upstream.clone();
-        let tree_name = self.tree_name.clone();
-        let encrypt = self.info.share_flags.encrypt_data();
-        tokio::task::spawn(async move {
-            Self::_disconnect(upstream, tree_id, encrypt)
-                .await
-                .map_err(|e| {
-                    log::error!("Failed to disconnect from tree {}: {e}", tree_name);
-                })
-                .ok();
-        });
+        let spawned =
+            crate::sync_helpers::with_current_runtime("disconnecting a dropped tree", |runtime| {
+                let upstream = self.upstream.clone();
+                let tree_name = self.tree_name.clone();
+                let encrypt = self.info.share_flags.encrypt_data();
+                runtime.spawn(async move {
+                    Self::_disconnect(upstream, tree_id, encrypt)
+                        .await
+                        .map_err(|e| {
+                            log::error!("Failed to disconnect from tree {}: {e}", tree_name);
+                        })
+                        .ok();
+                });
+            });
+        if let Err(e) = spawned {
+            log::warn!("Tree {} was not disconnected: {e}", self.tree_name);
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::Tree;
-    use crate::connection::{SigningMode, transformer::tests::conn_info};
-    use smb_msg::{Dialect, SessionFlags};
+pub(crate) mod tests {
+    // Not `super::*`: its `maybe_async::*` would make `#[test]` ambiguous in sync builds.
+    use super::{Tree, TreeConnectInfo, TreeMessageHandler, Upstream};
+    use crate::{
+        connection::{SigningMode, transformer::tests::conn_info},
+        msg_handler::HandlerReference,
+    };
+    use smb_msg::{Dialect, SessionFlags, ShareFlags, ShareType};
+
+    /// A disk tree handler that is already disconnected, so dropping it sends nothing.
+    pub(crate) fn handler_for_test(upstream: &Upstream) -> HandlerReference<TreeMessageHandler> {
+        TreeMessageHandler::new(
+            upstream,
+            TreeMessageHandler::INVALID_TREE_ID,
+            "test".into(),
+            TreeConnectInfo {
+                share_type: ShareType::Disk,
+                share_flags: ShareFlags::new(),
+            },
+        )
+    }
 
     /// MS-SMB2 3.2.4.2.4: only an authenticated, unencrypted session on 3.1.1 must sign,
     /// in every signing mode.

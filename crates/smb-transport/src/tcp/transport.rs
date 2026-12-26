@@ -258,11 +258,11 @@ impl SmbTransportRead for TcpTransport {
     }
 
     #[cfg(not(feature = "async"))]
-    fn set_read_timeout(&self, timeout: std::time::Duration) -> Result<()> {
+    fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> Result<()> {
         self.reader
             .as_ref()
             .ok_or(TransportError::NotConnected)?
-            .set_read_timeout(Some(timeout))
+            .set_read_timeout(timeout)
             .map_err(|e| e.into())
     }
 }
@@ -391,7 +391,7 @@ mod tests {
             TransportError::NotConnected
         ));
         transport
-            .set_read_timeout(Duration::from_millis(500))
+            .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
         assert!(matches!(
             transport.map_read_error(timeout_kind.into()),
@@ -402,6 +402,50 @@ mod tests {
             TransportError::NotConnected
         ));
         drop(server);
+    }
+
+    /// `None` clears a read timeout, and a zero timeout is an error, as for a `TcpStream`.
+    #[cfg(not(feature = "async"))]
+    #[test]
+    fn none_clears_the_read_timeout() {
+        let (addr, server) = serve(vec![], Duration::ZERO, Duration::from_secs(5));
+        let mut transport = TcpTransport::new(Duration::from_secs(5));
+        transport.connect("localhost", addr).unwrap();
+
+        transport
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        transport.set_read_timeout(None).unwrap();
+        assert_eq!(transport.read_timeout().unwrap(), None);
+        let result = transport.set_read_timeout(Some(Duration::ZERO));
+        assert!(
+            matches!(result, Err(TransportError::IoError(_))),
+            "{result:?}"
+        );
+        drop(server);
+    }
+
+    /// The socket accepts the largest timeout, and a read with it still waits for data.
+    /// Some BSDs reject large `SO_RCVTIMEO` values; this checks the platform it runs on.
+    /// On Linux, `sock_set_timeout` turns values past `MAX_SCHEDULE_TIMEOUT` into an
+    /// infinite timeout, which `getsockopt` reports back as zero (`read_timeout()` returns
+    /// `None`), so we don't assert `read_timeout().is_some()` here.
+    #[cfg(not(feature = "async"))]
+    #[test]
+    fn max_read_timeout_is_accepted() {
+        let body = b"late".to_vec();
+        let (addr, server) = serve(
+            vec![frame(&body)],
+            Duration::from_millis(300),
+            Duration::ZERO,
+        );
+        let mut transport = TcpTransport::new(Duration::from_secs(5));
+        transport.connect("localhost", addr).unwrap();
+
+        transport.set_read_timeout(Some(Duration::MAX)).unwrap();
+        let received = SmbTransportRead::receive(&mut transport).unwrap();
+        assert_eq!(received, body);
+        server.join().unwrap();
     }
 
     /// Shutting down the write half must end a read blocked on the read half at once.

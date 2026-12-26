@@ -11,7 +11,8 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-smb-dtyp = { workspace = true, optional = true }
+# `PREALLOC_LIMIT`, the workspace's one bound on preallocating a length from the wire.
+smb-dtyp = { workspace = true }
 smb-msg = { workspace = true, optional = true }
 
 log = { workspace = true }
@@ -56,4 +57,4 @@ is_sync = ["maybe-async/is_sync"]
 
 netbios-transport = []
 quic = ["dep:quinn", "dep:rustls", "dep:rustls-platform-verifier", "dep:sha2"]
-rdma = ["dep:smb-msg", "dep:smb-dtyp", "dep:tokio-util", "dep:modular-bitfield"] # , "dep:async-rdma"]
+rdma = ["dep:smb-msg", "dep:tokio-util", "dep:modular-bitfield"] # , "dep:async-rdma"]

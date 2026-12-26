@@ -3,7 +3,7 @@ use smb_msg::{Command, PlainRequest, PlainResponse, RequestContent, ResponseCont
 use smb_transport::IoVec;
 #[cfg(not(feature = "async"))]
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, atomic::AtomicU64};
+use std::sync::{Arc, PoisonError};
 #[cfg(feature = "async")]
 use tokio_util::sync::CancellationToken;
 
@@ -142,29 +142,51 @@ impl MessageForm {
     }
 }
 
+/// The ids of a pending async request: its `MessageId` and the `AsyncId` the
+/// server assigned in its interim response (MS-SMB2 3.2.5.1.5). An SMB2 CANCEL
+/// for that request carries both (MS-SMB2 3.2.4.24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsyncIds {
+    pub msg_id: u64,
+    pub async_id: u64,
+}
+
+impl AsyncIds {
+    /// The value before an interim response has arrived.
+    const NONE: AsyncIds = AsyncIds {
+        msg_id: u64::MAX,
+        async_id: u64::MAX,
+    };
+}
+
+/// The [`AsyncIds`] of a pending async request, shared between the receive path,
+/// which stores them when the interim response arrives, and a canceller.
+///
+/// The pair is stored and read as one value, so a reader never sees the
+/// `msg_id` of one request with the `async_id` of another.
 #[derive(Debug)]
 pub struct AsyncMessageIds {
-    pub msg_id: AtomicU64,
-    pub async_id: AtomicU64,
+    ids: std::sync::Mutex<AsyncIds>,
 }
 
 impl AsyncMessageIds {
     pub fn reset(&self) {
-        self.set(u64::MAX, u64::MAX);
+        self.set(AsyncIds::NONE);
     }
-    pub fn set(&self, msg_id: u64, async_id: u64) {
-        self.msg_id
-            .store(msg_id, std::sync::atomic::Ordering::SeqCst);
-        self.async_id
-            .store(async_id, std::sync::atomic::Ordering::SeqCst);
+    pub fn set(&self, ids: AsyncIds) {
+        // The lock only guards a `Copy` value, so a poisoned lock holds a whole value too.
+        *self.ids.lock().unwrap_or_else(PoisonError::into_inner) = ids;
+    }
+    /// Returns the current ids.
+    pub fn get(&self) -> AsyncIds {
+        *self.ids.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Default for AsyncMessageIds {
     fn default() -> Self {
         Self {
-            msg_id: AtomicU64::new(u64::MAX),
-            async_id: AtomicU64::new(u64::MAX),
+            ids: std::sync::Mutex::new(AsyncIds::NONE),
         }
     }
 }

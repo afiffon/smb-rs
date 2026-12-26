@@ -23,7 +23,7 @@ pub struct SessionSetupRequest {
     #[bw(calc = PosMarker::default())]
     #[br(temp)]
     __security_buffer_offset: PosMarker<u16>,
-    #[bw(calc = u16::try_from(buffer.len()).unwrap())]
+    #[bw(try_calc(u16::try_from(buffer.len())))]
     #[br(temp)]
     security_buffer_length: u16,
     /// Previously established session identifier for reconnection after network error
@@ -96,7 +96,7 @@ pub struct SessionSetupResponse {
     #[bw(calc = PosMarker::default())]
     #[br(temp)]
     _security_buffer_offset: PosMarker<u16>,
-    #[bw(calc = u16::try_from(buffer.len()).unwrap())]
+    #[bw(try_calc(u16::try_from(buffer.len())))]
     #[br(temp)]
     security_buffer_length: u16,
     #[br(count = security_buffer_length)]

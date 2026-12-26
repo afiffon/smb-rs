@@ -104,7 +104,7 @@ pub struct ReadResponse {
 
     /// Data read from the file.
     #[br(seek_before = SeekFrom::Start(_data_offset.value as u64))]
-    #[br(count = _data_length)]
+    #[br(parse_with = read_bytes_exact, args(u64::from(_data_length)))]
     #[bw(assert(!buffer.is_empty()))]
     #[bw(write_with = PosMarker::write_aoff, args(&_data_offset))]
     pub buffer: Vec<u8>,

@@ -361,7 +361,9 @@ impl SessionInfo {
                 flags,
                 protection,
             }),
-            _ => unreachable!(),
+            _ => unreachable!(
+                "the state was checked to be SettingUp above, under the same &mut self"
+            ),
         };
         log::debug!(
             "Session {} flags set: {:?}, protection: {:?}",

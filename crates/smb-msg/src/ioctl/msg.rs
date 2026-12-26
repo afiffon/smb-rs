@@ -214,13 +214,13 @@ pub struct IoctlResponse {
 
     /// Input data buffer (typically empty for responses except pass-through operations)
     #[br(seek_before = SeekFrom::Start(input_offset.value.into()))]
-    #[br(count = input_count)]
+    #[br(parse_with = read_bytes_exact, args(u64::from(input_count)))]
     #[bw(write_with = PosMarker::write_aoff, args(&input_offset))]
     pub in_buffer: Vec<u8>,
 
     /// Output data buffer containing results of the FSCTL/IOCTL operation
     #[br(seek_before = SeekFrom::Start(output_offset.value.into()))]
-    #[br(count = output_count)]
+    #[br(parse_with = read_bytes_exact, args(u64::from(output_count)))]
     #[bw(write_with = PosMarker::write_aoff, args(&output_offset))]
     pub out_buffer: Vec<u8>,
 }
@@ -235,7 +235,8 @@ impl IoctlResponse {
     /// # Errors
     ///
     /// Returns `MissingFsctlDefinition` if the control code doesn't match
-    /// any of the expected FSCTL codes for the response type.
+    /// any of the expected FSCTL codes for the response type, or
+    /// `BinRWError` if the output buffer does not parse as that type.
     pub fn parse_fsctl<T>(&self) -> crate::Result<T>
     where
         T: FsctlResponseContent,
@@ -244,7 +245,7 @@ impl IoctlResponse {
             return Err(crate::SmbMsgError::MissingFsctlDefinition(self.ctl_code));
         }
         let mut cursor = std::io::Cursor::new(&self.out_buffer);
-        Ok(T::read_le(&mut cursor).unwrap())
+        Ok(T::read_le(&mut cursor)?)
     }
 }
 
@@ -291,5 +292,27 @@ mod tests {
                 in_buffer: vec![],
                 out_buffer: smb_tests::hex_to_u8_array! {IOCTL_TEST_BUFFER_CONTENT},
         } => const_format::concatcp!("3100000017c01100280500000c000000850000000c000000700000000000000070000000040100000000000000000000",IOCTL_TEST_BUFFER_CONTENT)
+    }
+
+    /// A server's output buffer that is too short for the FSCTL's response
+    /// type must be a parse error, not a panic.
+    #[cfg(feature = "client")]
+    #[test]
+    fn parse_fsctl_truncated_output_is_error() {
+        // Captured FSCTL_SRV_REQUEST_RESUME_KEY output (see fsctl.rs tests),
+        // cut in the middle of the 24-byte resume key.
+        let mut out_buffer = smb_tests::hex_to_u8_array! {"2d0300001c00000027116a2630d2db01fffe00000000000000000000"};
+        out_buffer.truncate(10);
+        let response = IoctlResponse {
+            ctl_code: FsctlCodes::SrvRequestResumeKey as u32,
+            file_id: FileId::FULL,
+            in_buffer: vec![],
+            out_buffer,
+        };
+        let result = response.parse_fsctl::<SrvRequestResumeKey>();
+        assert!(
+            matches!(result, Err(SmbMsgError::BinRWError(_))),
+            "{result:?}"
+        );
     }
 }

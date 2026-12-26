@@ -212,35 +212,38 @@ impl Client {
         self._share_connect(target, &identity).await?;
 
         // Establish an additional channel if multi-channel is enabled.
-        let mchannel_map = self._setup_multi_channel(target, &identity).await;
-        if let Ok(mchannel_map) = mchannel_map {
-            let session = self.get_session(target).await?;
-            log::debug!(
-                "Established {} multi-channel connections",
-                mchannel_map.as_ref().map(|m| m.len()).unwrap_or(0)
-            );
+        let mchannel_map = match self._setup_multi_channel(target, &identity).await {
+            Ok(mchannel_map) => mchannel_map,
+            Err(e) => {
+                log::warn!("Failed to establish multi-channel connections: {e}");
+                return Ok(());
+            }
+        };
 
-            let address = TransportUtils::parse_socket_address(target.server())?;
-            self._with_connection(address.ip(), |f| {
-                let session_info = f
-                    .sessions
-                    .get(&session.session_id())
-                    .expect("session info not found, but tree has just been created");
-                if session_info.session_alt_channels.is_none() {
-                    f.sessions
-                        .get_mut(&session.session_id())
-                        .unwrap()
-                        .session_alt_channels = mchannel_map;
-                }
-                Ok(())
-            })
-            .await?;
-        } else {
-            log::warn!(
-                "Failed to establish multi-channel connections: {}",
-                mchannel_map.err().unwrap()
-            );
-        }
+        let session = self.get_session(target).await?;
+        log::debug!(
+            "Established {} multi-channel connections",
+            mchannel_map.as_ref().map(|m| m.len()).unwrap_or(0)
+        );
+
+        // The server name is resolved again here, and the session may also
+        // have been removed meanwhile (e.g. by `close`), so a missing entry
+        // is an error, not a broken invariant.
+        let address = TransportUtils::parse_socket_address(target.server())?;
+        self._with_connection(address.ip(), |f| {
+            let session_info = f.sessions.get_mut(&session.session_id()).ok_or_else(|| {
+                Error::NotFound(format!(
+                    "No session found for session ID: {} on connection to {}",
+                    session.session_id(),
+                    address.ip()
+                ))
+            })?;
+            if session_info.session_alt_channels.is_none() {
+                session_info.session_alt_channels = mchannel_map;
+            }
+            Ok(())
+        })
+        .await?;
 
         Ok(())
     }
@@ -313,10 +316,7 @@ impl Client {
             .await?
             .insert(target.clone(), connect_share_info);
 
-        log::debug!(
-            "Successfully connected to share: {}",
-            target.share().unwrap()
-        );
+        log::debug!("Successfully connected to share: {target}");
 
         Ok(())
     }
@@ -484,15 +484,12 @@ impl Client {
         let address = TransportUtils::parse_socket_address(path.server())?;
         let channels = self
             ._with_connection(address.ip(), |c| {
-                let session_info = c.sessions.get(&session.session_id());
-                session_info.ok_or_else(|| {
+                let session_info = c.sessions.get(&session.session_id()).ok_or_else(|| {
                     Error::NotFound(format!(
                         "No session found for session ID: {}",
                         session.session_id()
                     ))
                 })?;
-
-                let session_info = session_info.unwrap();
 
                 let mut alt_channels = session_info
                     .session_alt_channels
@@ -662,10 +659,12 @@ impl Client {
 
         let primary_conn_info = {
             let opened_conn_info = self.get_connection(unc.server()).await?;
-            opened_conn_info
-                .conn_info()
-                .expect("Primary connection must be negotiated.")
-                .clone()
+            opened_conn_info.conn_info().cloned().ok_or_else(|| {
+                Error::InvalidState(format!(
+                    "Primary connection to {} is not negotiated yet.",
+                    unc.server()
+                ))
+            })?
         };
 
         if !primary_conn_info.negotiation.caps.multi_channel() {
@@ -681,11 +680,9 @@ impl Client {
         let ipc_share = UncPath::ipc_share(unc.server())?;
         self._ipc_connect(ipc_share.server(), identity).await?;
         let ipc_tree = self.get_tree(&ipc_share).await?;
-        let network_interfaces = ipc_tree
-            .as_ipc_tree()
-            .unwrap()
-            .query_network_interfaces()
-            .await?;
+        // The server picks the share type of IPC$ (MS-SMB2 2.2.10), so it may
+        // not be a pipe share; `as_ipc_tree` returns an error in that case.
+        let network_interfaces = ipc_tree.as_ipc_tree()?.query_network_interfaces().await?;
 
         let mut result = HashMap::new();
 
@@ -893,11 +890,9 @@ impl MultiChannelUtils {
             .iter()
             .find(|iface| iface.sockaddr.socket_addr().ip() == current_server_address);
 
-        if current_primary_interface.is_none() {
+        let Some(current_primary_interface) = current_primary_interface else {
             return Ok(HashMap::new());
-        }
-
-        let current_primary_interface = current_primary_interface.unwrap();
+        };
 
         let index_to_address = network_interfaces
             .iter()

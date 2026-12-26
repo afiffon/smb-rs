@@ -18,18 +18,13 @@ where
 
     handler: Option<ChannelMessageHandler>,
 
-    /// should always be set; this is Option to allow moving it out during setup,
-    /// when it is being updated.
-    preauth_hash: Option<PreauthHashState>,
+    preauth_hash: PreauthHashState,
 
     session_state: Option<Arc<RwLock<SessionAndChannel>>>,
 
     authenticator: Authenticator,
     upstream: ChannelUpstream,
     conn_info: Arc<ConnectionInfo>,
-
-    // A place to store the current setup channel, until it is set into the info.
-    channel: Option<ChannelInfo>,
     new_channel_id: u32,
 
     _phantom: std::marker::PhantomData<T>,
@@ -55,11 +50,10 @@ where
             flags: None,
             session_state: None,
             handler: None,
-            preauth_hash: Some(conn_info.preauth_hash.clone()),
+            preauth_hash: conn_info.preauth_hash.clone(),
             authenticator,
             upstream: upstream.clone(),
             conn_info: conn_info.clone(),
-            channel: None,
             new_channel_id,
             _phantom: std::marker::PhantomData,
         };
@@ -72,7 +66,7 @@ where
             let channel = primary_session
                 .channel
                 .as_ref()
-                .expect("A properly initialized session is expected in session setup.")
+                .expect("a Session exists only after setup installed its channel, and nothing clears it")
                 .clone();
             #[cfg(feature = "ksmbd-multichannel-compat")]
             let channel = channel.with_binding(true);
@@ -81,7 +75,7 @@ where
             setup
                 .session_state
                 .as_ref()
-                .expect("Should have been set up by set_session()")
+                .expect("set_session sets session_state when it succeeds")
                 .write()
                 .await?
                 .channel = Some(channel);
@@ -123,7 +117,9 @@ where
 
         let result = self._setup_loop().await;
         match result {
-            Ok(()) => Ok(self.session_state.take().unwrap()),
+            Ok(()) => Ok(self.session_state.take().expect(
+                "_setup_loop only succeeds after the final exchange, which requires session_state",
+            )),
             Err(e) => {
                 log::error!("Failed to setup session: {}", e);
                 if let Err(ce) = T::error_cleanup(self).await {
@@ -169,7 +165,7 @@ where
 
             let request = self.send_setup_request(token).await?;
             if expecting_final_exchange {
-                self.preauth_hash = self.preauth_hash.take().unwrap().finish().into();
+                self.preauth_hash = self.preauth_hash.clone().finish();
                 self.make_channel().await?;
             }
 
@@ -301,8 +297,7 @@ where
 
         self.upstream
             .worker()
-            .ok_or_else(|| Error::InvalidState("Worker not available!".to_string()))
-            .unwrap()
+            .ok_or_else(|| Error::InvalidState("Worker not available!".to_string()))?
             .session_started(&session)
             .await?;
 
@@ -319,15 +314,10 @@ where
             .with_cmd(Some(smb_msg::Command::SessionSetup))
             .with_msg_id(for_msg_id);
 
-        let channel_set_up = self.session_state.is_some()
-            && self
-                .session_state
-                .as_ref()
-                .unwrap()
-                .read()
-                .await?
-                .channel
-                .is_some();
+        let channel_set_up = match &self.session_state {
+            Some(session_state) => session_state.read().await?.channel.is_some(),
+            None => false,
+        };
         let skip_security_validation =
             expected_status == Status::MoreProcessingRequired && !channel_set_up;
         if let Some(handler) = &self.handler {
@@ -360,13 +350,16 @@ where
             self.upstream.sendo(request).await?
         };
 
-        self.next_preauth_hash(send_result.raw.as_ref().unwrap());
+        let raw = send_result.raw.as_ref().expect(
+            "setup requests are built with return_raw_data, so the sent bytes are returned",
+        );
+        self.next_preauth_hash(raw);
         Ok(send_result)
     }
 
     /// Initializes the channel that is resulted from the current session setup.
     /// - Calls `T::on_session_key_exchanged` before setting up the channel.
-    /// - Sets `self.channel` to the instantiated channel.
+    /// - Sets the instantiated channel into the session state.
     /// - Calls `T::on_channel_set_up` after setting up the channel.
     async fn make_channel(&mut self) -> crate::Result<()> {
         T::on_session_key_exchanged(self).await?;
@@ -379,10 +372,12 @@ where
             &self.conn_info,
         )?;
 
-        self.channel = Some(channel_info);
-
-        let mut session_lock = self.session_state.as_ref().unwrap().write().await?;
-        session_lock.set_channel(self.channel.take().unwrap());
+        self.session_state
+            .as_ref()
+            .expect("the final exchange only starts once session_state is set")
+            .write()
+            .await?
+            .set_channel(channel_info);
 
         log::trace!("Channel for current setup has been initialized");
         Ok(())
@@ -393,18 +388,12 @@ where
     }
 
     fn preauth_hash_value(&self) -> Option<PreauthHashValue> {
-        self.preauth_hash
-            .as_ref()
-            .unwrap()
-            .unwrap_final_hash()
-            .copied()
+        self.preauth_hash.unwrap_final_hash().copied()
     }
 
     fn next_preauth_hash(&mut self, data: &IoVec) -> &PreauthHashState {
-        if let Some(ref mut hash) = self.preauth_hash {
-            *hash = hash.clone().next(data);
-        }
-        self.preauth_hash.as_ref().unwrap()
+        self.preauth_hash = self.preauth_hash.clone().next(data);
+        &self.preauth_hash
     }
 
     pub fn upstream(&self) -> &ChannelUpstream {
@@ -483,7 +472,7 @@ impl SmbSessionBind {
             .message
             .content
             .as_mut_sessionsetup()
-            .unwrap()
+            .expect("_make_default_request builds a session setup request")
             .flags
             .set_binding(true);
         // MS-SMB2 3.3.5.5: the server fails an unsigned binding request.
@@ -509,15 +498,15 @@ impl SessionSetupProperties for SmbSessionBind {
     where
         T: SessionSetupProperties,
     {
-        if setup.session_state.is_none() {
+        let Some(session) = setup.session_state.as_ref() else {
             log::warn!("No session to cleanup in binding.");
             return Ok(());
-        }
+        };
         setup
             .upstream
             .worker()
             .ok_or_else(|| Error::InvalidState("Worker not available!".to_string()))?
-            .session_ended(setup.session_state.as_ref().unwrap())
+            .session_ended(session)
             .await
     }
 
@@ -528,7 +517,9 @@ impl SessionSetupProperties for SmbSessionBind {
     where
         T: SessionSetupProperties,
     {
-        panic!("(Primary) Session should be provided in construction, rather than during setup!");
+        unreachable!(
+            "a bind gets its session in SessionSetup::new, and init_session is only called without one"
+        );
     }
 
     async fn on_setup_success<T>(_setup: &mut SessionSetup<T>) -> crate::Result<()>
@@ -547,13 +538,12 @@ impl SessionSetupProperties for SmbSessionNew {
     where
         T: SessionSetupProperties,
     {
-        if setup.session_state.is_none() {
+        let Some(session) = setup.session_state.as_ref() else {
             log::trace!("No session to cleanup in setup.");
             return Ok(());
-        }
+        };
 
         log::trace!("Invalidating session before cleanup.");
-        let session = setup.session_state.as_ref().unwrap();
         {
             let session_lock = session.read().await?;
             session_lock.session.write().await?.invalidate();
@@ -563,7 +553,7 @@ impl SessionSetupProperties for SmbSessionNew {
             .upstream
             .worker()
             .ok_or_else(|| Error::InvalidState("Worker not available!".to_string()))?
-            .session_ended(setup.session_state.as_ref().unwrap())
+            .session_ended(session)
             .await
     }
 
@@ -576,7 +566,7 @@ impl SessionSetupProperties for SmbSessionNew {
         setup
             .session_state
             .as_ref()
-            .unwrap()
+            .expect("the final exchange only starts once session_state is set")
             .read()
             .await?
             .session
@@ -594,9 +584,17 @@ impl SessionSetupProperties for SmbSessionNew {
         T: SessionSetupProperties,
     {
         log::trace!("Session setup successful");
-        let result = setup.session_state.as_ref().unwrap().read().await?;
+        let result = setup
+            .session_state
+            .as_ref()
+            .expect("the final exchange only starts once session_state is set")
+            .read()
+            .await?;
         let mut session = result.session.write().await?;
-        session.ready(setup.flags.unwrap(), &setup.conn_info)
+        let flags = setup
+            .flags
+            .expect("complete_authentication sets flags before setup succeeds");
+        session.ready(flags, &setup.conn_info)
     }
 
     async fn init_session<T>(

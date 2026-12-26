@@ -107,6 +107,11 @@ The `smb` crate builds in exactly one of three modes: `async`,
   errors, not a default fallback (#197, #205).
 - **Say what was wrong.** Include the bad value in the error (a version,
   an offset) and state what was expected (#197).
+- **Return errors where they happen.** Build the error at its
+  `return Err(...)`. Don't write a small function or closure whose only job
+  is to construct an error. If the same error repeats, give it a typed
+  variant, so each site is a one-line struct literal (for example
+  `Error::InvalidReadCount { read, requested }`) (#251).
 - **Adding a variant to a public error enum is a breaking change.** Note it
   in the PR description. `TransportError` is `#[non_exhaustive]`, so adding
   a variant to it no longer breaks callers; renaming or removing one still
@@ -145,7 +150,14 @@ The `smb` crate builds in exactly one of three modes: `async`,
 - **Factor out repeated code and repeated checks.** Use a small helper for
   duplicated flows and a named method for a repeated condition, such as an
   `is_posix()` check, and use it everywhere the condition appears (#197,
-  #199).
+  #199). The helper is a method of the type it serves (see *No floating
+  functions*), and it does not exist only to build an error (see *Return
+  errors where they happen*).
+- **No floating functions.** A helper that serves one type is a private
+  method or associated function of that type. If it has a single caller,
+  inline it instead. Module-level free functions are only for what must be
+  free, such as a binrw `parse_with`/`write_with` function or a
+  `sync_helpers` utility (#251).
 - **Name a function for when it is used.** If a function only applies in one
   flow, say so in its name and assert that precondition (#199).
 - **Prefer one entry point with a richer argument** over several
@@ -245,6 +257,33 @@ The `smb` crate builds in exactly one of three modes: `async`,
 
 ## Panics and shutdown
 
+- **Library code doesn't panic on input it doesn't control.** A panic
+  takes down the caller's thread, or the whole process if it happens during
+  unwinding, so a server that can trigger one can take down every client
+  that talks to it (#215). This covers `panic!`, `unwrap()`, `expect()`,
+  `assert!`, `todo!`, `unimplemented!`, and the implicit panics: slice
+  indexing or ranges, `copy_from_slice`, integer overflow, and allocations
+  sized by received data.
+  - **Bytes from the server** (and from the transport) are untrusted. A bad
+    length, offset, count, status, dialect or algorithm is an error that
+    names the bad value (see [Errors](#errors)), never a panic. Check that an
+    offset or length fits the buffer before slicing, use `checked_*`
+    arithmetic on received values, and bound allocations by a negotiated
+    maximum.
+  - **Public API misuse** (a wrong variant, a call in the wrong state, an
+    unsupported option) returns an error. The exception is an accessor
+    named and documented as panicking, like `Option::unwrap`, for which a
+    non-panicking alternative exists.
+  - **A real internal invariant** may panic, but say why at the site:
+    `unreachable!("…")` or `.expect("…")` with the reason it can't happen,
+    not a bare `unwrap()`. Before writing one, check the invariant holds on
+    every path, including a server that answers out of order and a caller
+    that calls twice. Writing to an in-memory `Cursor<Vec<u8>>` is a fair
+    example; a value set "earlier in setup" usually isn't.
+  - **`debug_assert!` is for checks of our own logic**, never of received
+    data: a debug build must not be easier to crash than a release one.
+  - Tests, `#[cfg(test)]` helpers and proc macros (which panic at compile
+    time) may panic freely.
 - **Stop must not depend on a loop making progress.** A loop can be blocked
   in a read, or in a write to a peer that stopped reading. `stop()` ends it
   from outside: async races each whole loop step against the cancellation
@@ -255,6 +294,14 @@ The `smb` crate builds in exactly one of three modes: `async`,
   `stop()` runs from `Drop`, and a panic during unwinding aborts the process
   (#208). Expect the other side to be gone already: a closed channel, a
   finished thread, a dead socket.
+- **Spawn from non-async code through `sync_helpers::with_current_runtime`.**
+  A `Drop` or a plain `fn` may run where there is no Tokio runtime, and
+  `tokio::spawn` panics there. The helper runs its closure with the current
+  runtime, or returns `Error::InvalidState`; a `Drop` logs that error. If the
+  no-runtime fallback needs a value the spawned future owns, move a clone
+  (for example of an `Arc`) into the future and keep the original for the
+  fallback, as `ConnectionMessageHandler`'s drop does. Don't match on
+  `Handle::try_current()` yourself (#251).
 - **Log every ignored error.** If an error is deliberately ignored, log it at
   `debug` level at least, with a short reason. Don't write a bare
   `let _ = ...` (#212).
@@ -277,6 +324,12 @@ The `smb` crate builds in exactly one of three modes: `async`,
   nothing the code doesn't already guarantee. Reuse an existing test (for
   example the regular directory iteration) instead of adding a near-copy
   (#197, #199, #206).
+- **Test a shared helper where it is defined.** Edge cases of a binrw
+  parser or writer (for example `read_bytes_exact`, `PosMarker::write_size`),
+  a derive macro or another shared helper get their tests next to the
+  helper. Don't add the same edge-case test to every message that adopts
+  it. Add a per-message test only for logic specific to that message, such
+  as an offset check that only it does (#251).
 - **Keep tests readable.** Use helpers and table-style cases so a test reads
   as data, and add cases where they cover real variation, such as other
   configurations or both POSIX and non-POSIX opens (#197, #205, #206).

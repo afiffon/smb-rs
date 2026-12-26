@@ -76,7 +76,7 @@ impl DfsRequestData {
     }
 }
 
-/// NOTE: This struct currently implements [`BinWrite`] only as a placeholder (calling it will panic).
+/// NOTE: This struct currently implements [`BinWrite`] only as a placeholder (writing returns an error).
 /// [`BinRead`] is implemented and can be used to read DFS referral responses.
 #[binrw::binread]
 #[derive(Debug, PartialEq, Eq)]
@@ -96,13 +96,14 @@ impl BinWrite for RespGetDfsReferral {
 
     fn write_options<W: binrw::io::Write + binrw::io::Seek>(
         &self,
-        _writer: &mut W,
+        writer: &mut W,
         _endian: binrw::Endian,
         _args: Self::Args<'_>,
     ) -> binrw::BinResult<()> {
-        unimplemented!(
-            "Placeholder trait implementation for RespGetDfsReferral - writing is currently not supported"
-        );
+        Err(binrw::Error::AssertFail {
+            pos: writer.stream_position()?,
+            message: "Writing RespGetDfsReferral is not supported".to_string(),
+        })
     }
 }
 
@@ -227,15 +228,15 @@ pub struct ReferralEntryValueV2 {
     _restore_position: PosMarker<()>,
 
     /// The DFS path that corresponds to the DFS root or the DFS link for which target information is returned.
-    #[br(seek_before = _start.seek_from((dfs_path_offset.value as usize - ReferralEntry::COMMON_PART_SIZE).try_into().unwrap()))]
+    #[br(seek_before = _start.seek_from((dfs_path_offset.value - ReferralEntry::COMMON_PART_SIZE as u16).into()))]
     #[bw(write_with = PosMarker::write_roff_b_plus, args(&dfs_path_offset, &_start, ReferralEntry::COMMON_PART_SIZE as u64))]
     pub dfs_path: NullWideString,
     /// The DFS path that corresponds to the DFS root or the DFS link for which target information is returned.
-    #[br(seek_before = _start.seek_from((dfs_alternate_path_offset.value as usize - ReferralEntry::COMMON_PART_SIZE).try_into().unwrap()))]
+    #[br(seek_before = _start.seek_from((dfs_alternate_path_offset.value - ReferralEntry::COMMON_PART_SIZE as u16).into()))]
     #[bw(write_with = PosMarker::write_roff_b_plus, args(&dfs_alternate_path_offset, &_start, ReferralEntry::COMMON_PART_SIZE as u64))]
     pub dfs_alternate_path: NullWideString,
     /// The DFS target that corresponds to this entry.
-    #[br(seek_before = _start.seek_from((network_address_offset.value as usize - ReferralEntry::COMMON_PART_SIZE).try_into().unwrap()))]
+    #[br(seek_before = _start.seek_from((network_address_offset.value - ReferralEntry::COMMON_PART_SIZE as u16).into()))]
     #[bw(write_with = PosMarker::write_roff_b_plus, args(&network_address_offset, &_start, ReferralEntry::COMMON_PART_SIZE as u64))]
     pub network_address: NullWideString,
 
@@ -396,6 +397,20 @@ struct ReferralEntryFlagsV4 {
 mod tests {
     use super::*;
     use crate::*;
+
+    #[test]
+    fn resp_get_dfs_referral_write_is_error() {
+        let resp = RespGetDfsReferral {
+            path_consumed: 0,
+            referral_header_flags: ReferralHeaderFlags::new(),
+            referral_entries: vec![],
+        };
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        assert!(matches!(
+            resp.write_le(&mut cursor),
+            Err(binrw::Error::AssertFail { .. })
+        ));
+    }
 
     test_binrw_request! {
         struct ReqGetDfsReferral {

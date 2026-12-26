@@ -259,7 +259,7 @@ pub enum NegotiateContextValue {
     Unknown {
         #[br(calc = match context_type {
             NegotiateContextType::Unknown(id) => *id,
-            _ => unreachable!(),
+            _ => unreachable!("the pre_assert above only selects this variant for an Unknown type"),
         })]
         #[bw(ignore)]
         context_type: u16,

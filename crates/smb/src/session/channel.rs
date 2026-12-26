@@ -224,11 +224,11 @@ impl ChannelMessageHandler {
         options: ReceiveOptions<'_>,
         skip_security_validation: bool,
     ) -> crate::Result<IncomingMessage> {
-        assert_eq!(
-            options.cmd,
-            Some(smb_msg::Command::SessionSetup),
-            "Session setup receive requires a SESSION_SETUP command filter"
-        );
+        if options.cmd != Some(smb_msg::Command::SessionSetup) {
+            return Err(Error::InvalidState(
+                "Session setup receive requires a SESSION_SETUP command filter".into(),
+            ));
+        }
         let incoming = self._recv_upstream(&options).await?;
 
         if !skip_security_validation {
@@ -239,10 +239,12 @@ impl ChannelMessageHandler {
             // the caller to explicitly state that it is okay to skip security validation.
             let session = self.session_state.read().await?;
             let session = session.session.read().await?;
-            assert!(
-                session.is_initial(),
-                "Incorrect internal state: security checks are never skipped, unless the session is still being set up!"
-            );
+            if !session.is_initial() {
+                return Err(Error::InvalidState(
+                    "Security checks are only skipped while the session is still being set up"
+                        .into(),
+                ));
+            }
         }
 
         incoming.check_status(&options)
@@ -487,7 +489,7 @@ mod tests {
     async fn unsigned_notification_on_a_signing_required_session() {
         let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
         let info = conn_info(SigningMode::Required);
-        worker.negotaite_complete(&info).await;
+        worker.negotaite_complete(&info).await.unwrap();
         let upstream = handler_for_test(worker.clone());
         let signed = SessionFlags::new();
         let echo = |session_id| plain_response(Command::Echo, 1, session_id, &ECHO_BODY);
@@ -551,7 +553,7 @@ mod tests {
         const SESSION: u64 = 0x30;
         let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
         let info = conn_info(SigningMode::Required);
-        worker.negotaite_complete(&info).await;
+        worker.negotaite_complete(&info).await.unwrap();
         let session =
             session_with_channel(SESSION, SessionFlags::new().with_encrypt_data(true), &info);
         worker.session_started(&session).await.unwrap();
@@ -606,7 +608,7 @@ mod tests {
             // A connection per request: the handler starts with one credit, and the test
             // server grants none.
             let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
-            worker.negotaite_complete(&info).await;
+            worker.negotaite_complete(&info).await.unwrap();
             let session =
                 session_with_channel(SESSION, SessionFlags::new().with_encrypt_data(true), &info);
             worker.session_started(&session).await.unwrap();
@@ -650,7 +652,7 @@ mod tests {
         const SETUP_BODY: [u8; 9] = [9, 0, 0, 0, 72, 0, 1, 0, 0xaa];
         let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
         let info = conn_info(SigningMode::Required);
-        worker.negotaite_complete(&info).await;
+        worker.negotaite_complete(&info).await.unwrap();
         let session =
             session_with_channel(SESSION, SessionFlags::new().with_encrypt_data(true), &info);
         worker.session_started(&session).await.unwrap();
@@ -718,7 +720,7 @@ mod tests {
         const SETUP_BODY: [u8; 9] = [9, 0, 0, 0, 72, 0, 1, 0, 0xaa];
         let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
         let info = conn_info(SigningMode::Required);
-        worker.negotaite_complete(&info).await;
+        worker.negotaite_complete(&info).await.unwrap();
         let upstream = handler_for_test(worker.clone());
         let unexpected = SecurityViolation::UnexpectedSessionSetupResponse;
 
@@ -776,7 +778,7 @@ mod tests {
             // A connection per request: the handler starts with one credit, and the test
             // server grants none.
             let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
-            worker.negotaite_complete(&info).await;
+            worker.negotaite_complete(&info).await.unwrap();
             let session =
                 ready_session(SESSION, SessionFlags::new().with_encrypt_data(true), &info);
             worker.session_started(&session).await.unwrap();
@@ -814,7 +816,8 @@ mod tests {
         let worker = start_worker(serve(vec![Step::Pause(Duration::from_secs(10))])).await;
         worker
             .negotaite_complete(&conn_info(SigningMode::Required))
-            .await;
+            .await
+            .unwrap();
         let upstream = handler_for_test(worker.clone());
         // An SMB2 ERROR response body (MS-SMB2 2.2.2): StructureSize 9, no error data.
         const ERROR_BODY: [u8; 9] = [9, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -863,7 +866,8 @@ mod tests {
         // The transformer doesn't depend on the policy, which each session takes from its info.
         worker
             .negotaite_complete(&conn_info(SigningMode::Required))
-            .await;
+            .await
+            .unwrap();
         let upstream = handler_for_test(worker.clone());
         let named = SessionFlags::new();
         let echo = |session_id| plain_response(Command::Echo, 1, session_id, &ECHO_BODY);

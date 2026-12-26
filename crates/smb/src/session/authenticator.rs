@@ -79,10 +79,12 @@ impl Authenticator {
     pub fn session_key(&self) -> crate::Result<[u8; 16]> {
         // Use the first 16 bytes of the session key.
         let key_info = self.ssp.query_context_session_key()?;
-        let k = key_info.session_key.as_ref().get(..16).ok_or_else(|| {
-            Error::InvalidState("SSPI session key is shorter than 16 bytes.".into())
-        })?;
-        Ok(k.try_into().unwrap())
+        key_info
+            .session_key
+            .as_ref()
+            .first_chunk::<16>()
+            .copied()
+            .ok_or_else(|| Error::InvalidState("SSPI session key is shorter than 16 bytes.".into()))
     }
 
     fn make_sspi_target_name(server_fqdn: &str) -> String {

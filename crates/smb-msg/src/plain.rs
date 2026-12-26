@@ -140,25 +140,6 @@ impl RequestContent {
     }
 }
 
-impl ResponseContent {
-    /// Get the command associated with this content.
-    pub fn associated_cmd(&self) -> Command {
-        use ResponseContent::*;
-        match self {
-            $(
-                $cmd(_) => Command::$cmd,
-            )*
-
-            | OplockBreakNotify(_)
-            | OplockBreak(_)
-            | LeaseBreakNotify(_)
-            | LeaseBreak(_) => Command::OplockBreak,
-            ServerToClientNotification(_) => Command::ServerToClientNotification,
-            Error(_) => panic!("Error has no matching command!"),
-        }
-    }
-}
-
 // Into<RequestContent> and Into<ResponseContent> implementations
 // for all the common requests/responses pairs.
 // the other type are a bit problematic, so they are currently
@@ -247,13 +228,17 @@ impl RequestContent {
     /// Otherwise, it returns 0.
     ///
     /// This method shall be used for calculating credits request & charge.
+    /// A sum of two sizes saturates at `u32::MAX` instead of overflowing.
     pub fn req_payload_size(&self) -> u32 {
         use RequestContent::*;
         match self {
             // 3.3.5.13
             Write(req) => req.length,
             // 3.3.5.15: InputCount + OutputCount
-            Ioctl(req) => req.buffer.get_size() + req.max_output_response,
+            Ioctl(req) => req
+                .buffer
+                .get_size()
+                .saturating_add(req.max_output_response),
             _ => 0,
         }
     }
@@ -261,6 +246,7 @@ impl RequestContent {
     /// it returns that expected size.
     ///
     /// This method shall be used for calculating credits request & charge.
+    /// A sum of two sizes saturates at `u32::MAX` instead of overflowing.
     pub fn expected_resp_size(&self) -> u32 {
         use RequestContent::*;
         match self {
@@ -269,7 +255,9 @@ impl RequestContent {
             // 3.3.5.18
             QueryDirectory(req) => req.output_buffer_length,
             // 3.3.5.15: MaxInputCount + MaxOutputCount
-            Ioctl(req) => req.max_input_response + req.max_output_response,
+            Ioctl(req) => req
+                .max_input_response
+                .saturating_add(req.max_output_response),
             _ => 0,
         }
     }
@@ -290,11 +278,6 @@ macro_rules! make_plain {
         }
 
         impl [<Plain $suffix>] {
-            pub fn new(content: [<$suffix Content>]) -> [<Plain $suffix>] {
-                let cmd = content.associated_cmd();
-                Self::new_with_command(content, cmd)
-            }
-
             pub fn new_with_command(content: [<$suffix Content>], command: Command) -> [<Plain $suffix>] {
                 [<Plain $suffix>] {
                     // default is a sync command, so `tree_id` must be set, and `HeaderFlags::async_command` is false
@@ -321,3 +304,10 @@ macro_rules! make_plain {
 
 make_plain!(Request, false, smb_request_binrw);
 make_plain!(Response, true, smb_response_binrw);
+
+impl PlainRequest {
+    pub fn new(content: RequestContent) -> PlainRequest {
+        let cmd = content.associated_cmd();
+        Self::new_with_command(content, cmd)
+    }
+}

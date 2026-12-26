@@ -18,6 +18,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         Error, SecurityViolation,
+        error::TimedOutTask,
         msg_handler::{OutgoingMessage, ReceiveOptions, UNSOLICITED_MESSAGE_ID},
     };
     use binrw::BinWrite;
@@ -255,6 +256,69 @@ pub(crate) mod tests {
         worker.stop().await.unwrap();
     }
 
+    /// A receive with its own timeout waits for that long, not the connection's timeout, and
+    /// later receives use the connection's timeout again. A timeout that fires before the
+    /// response starts leaves the framing intact. `Directory::watch` relies on this.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn receive_with_timeout_overrides_the_connection_timeout() {
+        let connection_timeout = Duration::from_millis(300);
+        let addr = serve(vec![
+            Step::Pause(Duration::from_millis(800)),
+            Step::Write(echo_response(1)),
+            Step::Pause(Duration::from_millis(800)),
+            Step::Write(echo_response(2)),
+            Step::Pause(Duration::from_millis(800)),
+            Step::Write(echo_response(3)),
+            Step::Pause(Duration::from_secs(10)),
+        ]);
+        let mut transport = TcpTransport::new(TIMEOUT);
+        transport.connect("localhost", addr).await.unwrap();
+        let worker = WorkerImpl::start(Box::new(transport), connection_timeout)
+            .await
+            .unwrap();
+        let with_timeout = |msg_id, timeout| ReceiveOptions {
+            timeout: Some(timeout),
+            ..receive_options(msg_id)
+        };
+
+        // Shorter than the connection's timeout: times out with the duration asked for.
+        let short = Duration::from_millis(100);
+        let result = worker.receive_next(&with_timeout(1, short)).await;
+        assert!(
+            matches!(result, Err(Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, d)) if d == short),
+            "{result:?}"
+        );
+
+        // Longer than the connection's timeout: waits for the response.
+        let response = worker
+            .receive_next(&with_timeout(1, Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert_eq!(response.message.header.message_id, 1);
+
+        // Zero is no timeout, in every mode.
+        let response = worker
+            .receive_next(&with_timeout(2, Duration::ZERO))
+            .await
+            .unwrap();
+        assert_eq!(response.message.header.message_id, 2);
+
+        // So is `Duration::MAX`, which `Directory::watch` uses.
+        let response = worker
+            .receive_next(&with_timeout(3, Duration::MAX))
+            .await
+            .unwrap();
+        assert_eq!(response.message.header.message_id, 3);
+
+        // Without one, the connection's timeout applies again.
+        let result = worker.receive_next(&receive_options(4)).await;
+        assert!(
+            matches!(result, Err(Error::OperationTimeout(TimedOutTask::ReceiveNextMessage, d)) if d == connection_timeout),
+            "{result:?}"
+        );
+        worker.stop().await.unwrap();
+    }
+
     /// Stopping a worker whose connection is open and idle returns promptly.
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn stop_on_an_idle_connection_returns_promptly() {
@@ -369,7 +433,7 @@ pub(crate) mod tests {
         ]);
         let worker = start_worker(addr).await;
         let info = conn_info(SigningMode::Required);
-        worker.negotaite_complete(&info).await;
+        worker.negotaite_complete(&info).await.unwrap();
         worker
             .session_started(&signing_session(SESSION, &info))
             .await

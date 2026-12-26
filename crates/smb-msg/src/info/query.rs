@@ -262,6 +262,24 @@ query_info_data! {
     Quota: ChainedItemList<FileQuotaInformation>,
 }
 
+/// Serializes the value. Fails if it does not fit its wire format.
+impl TryFrom<QueryFileInfo> for RawQueryInfoData<QueryFileInfo> {
+    type Error = crate::SmbMsgError;
+
+    fn try_from(value: QueryFileInfo) -> Result<Self, Self::Error> {
+        Self::serialize(value)
+    }
+}
+
+/// Serializes the value. Fails if it does not fit its wire format.
+impl TryFrom<QueryFileSystemInfo> for RawQueryInfoData<QueryFileSystemInfo> {
+    type Error = crate::SmbMsgError;
+
+    fn try_from(value: QueryFileSystemInfo) -> Result<Self, Self::Error> {
+        Self::serialize(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
 

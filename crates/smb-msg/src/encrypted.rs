@@ -49,10 +49,11 @@ impl EncryptedHeader {
     /// Returns (according to MS-SMB2) the bytes of the header, excluding the magic and the signature.
     pub fn aead_bytes(&self) -> [u8; Self::AEAD_BYTES_SIZE] {
         let mut cursor = Cursor::new([0u8; Self::STRUCTURE_SIZE]);
-        self.write(&mut cursor).unwrap();
+        self.write(&mut cursor)
+            .expect("the header is STRUCTURE_SIZE bytes, so it fits the buffer");
         cursor.into_inner()[Self::MAGIC_SIZE + SIGNATURE_SIZE..Self::STRUCTURE_SIZE]
             .try_into()
-            .unwrap()
+            .expect("the range is AEAD_BYTES_SIZE bytes long")
     }
 }
 

@@ -14,7 +14,9 @@ use smb_msg::Status;
 
 use crate::{
     connection::transformer::Transformer,
-    msg_handler::{IncomingMessage, OutgoingMessage, SendMessageResult, UNSOLICITED_MESSAGE_ID},
+    msg_handler::{
+        AsyncIds, IncomingMessage, OutgoingMessage, SendMessageResult, UNSOLICITED_MESSAGE_ID,
+    },
 };
 
 /// SMB2 connection worker.
@@ -82,13 +84,13 @@ pub trait Worker: Sized + std::fmt::Debug {
         &self,
         options: &'a ReceiveOptions<'a>,
     ) -> crate::Result<IncomingMessage> {
-        if options.async_cancel.is_none() {
+        let Some(async_cancel) = options.async_cancel.as_ref() else {
             return self.receive_next(options).await;
-        }
+        };
         let recv_fut = self.receive_next(options);
         tokio::select! {
             biased;
-            _ = options.async_cancel.as_ref().unwrap().cancelled() => {
+            _ = async_cancel.cancelled() => {
                 Err(Error::Cancelled("receive_next"))
             }
             res = recv_fut => {
@@ -150,9 +152,10 @@ pub trait Worker: Sized + std::fmt::Debug {
             curr.message.header.status
         );
 
-        let async_id = match curr.message.header.async_id {
-            Some(async_id) => async_id,
-            None => panic!("Async ID is None, but async command is set. This should not happen."),
+        let Some(async_id) = curr.message.header.async_id else {
+            return Err(Error::InvalidMessage(
+                "Async command flag is set, but the header has no AsyncId".to_string(),
+            ));
         };
 
         if async_id == 0 {
@@ -160,7 +163,10 @@ pub trait Worker: Sized + std::fmt::Debug {
         }
 
         if let Some(async_msg_ids) = &options.async_msg_ids {
-            async_msg_ids.set(options.msg_id, async_id);
+            async_msg_ids.set(AsyncIds {
+                msg_id: options.msg_id,
+                async_id,
+            });
         }
 
         // The server grants credits on the interim (STATUS_PENDING) response
@@ -213,8 +219,8 @@ pub trait Worker: Sized + std::fmt::Debug {
     fn transformer(&self) -> &Transformer;
 
     #[maybe_async]
-    async fn negotaite_complete(&self, neg: &ConnectionInfo) {
-        self.transformer().negotiated(neg).await.unwrap();
+    async fn negotaite_complete(&self, neg: &ConnectionInfo) -> crate::Result<()> {
+        self.transformer().negotiated(neg).await
     }
 
     #[maybe_async]

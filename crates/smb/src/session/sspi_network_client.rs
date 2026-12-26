@@ -34,6 +34,40 @@ use sspi::NetworkRequest;
 use sspi::network_client::*;
 use sspi::{Error, ErrorKind, Result};
 
+// The checks shared by the async and the sync client. Exactly one `ReqwestNetworkClient`
+// is built, so they live on it once instead of being copied into each backend.
+impl client_impl::ReqwestNetworkClient {
+    /// Checks the 4-byte length prefix of a KDC reply over TCP, before any of the
+    /// reply is read.
+    ///
+    /// [RFC 4120 section 7.2.2](https://www.rfc-editor.org/rfc/rfc4120#section-7.2.2):
+    /// the high bit of the length is reserved and MUST be zero. The length comes
+    /// from the network, so the reply is never preallocated from it: the caller
+    /// reads at most `len` bytes and then calls [`Self::_check_kdc_tcp_reply`].
+    fn _check_kdc_tcp_reply_len(len: u32) -> Result<()> {
+        const RESERVED_HIGH_BIT: u32 = 0x8000_0000;
+        if len & RESERVED_HIGH_BIT != 0 {
+            return Err(Error::new(
+                ErrorKind::IllegalMessage,
+                format!("KDC TCP reply length {len:#010x} has the reserved high bit set"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks that `got`, the number of bytes read after the length prefix, is the
+    /// whole `len`-byte reply, not a reply cut short by EOF.
+    fn _check_kdc_tcp_reply(len: u32, got: usize) -> Result<()> {
+        if got as u64 != u64::from(len) {
+            return Err(Error::new(
+                ErrorKind::IncompleteMessage,
+                format!("KDC TCP reply is {got} bytes, but its length prefix says {len}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(feature = "async")]
 mod client_impl {
     use core::future::Future;
@@ -100,13 +134,15 @@ mod client_impl {
                 Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{:?}", e))
             })?;
 
-            let mut buf = vec![0; len as usize + 4];
-            buf[0..4].copy_from_slice(&(len.to_be_bytes()));
+            Self::_check_kdc_tcp_reply_len(len)?;
 
-            stream
-                .read_exact(&mut buf[4..])
+            let mut buf = len.to_be_bytes().to_vec();
+            let got = (&mut stream)
+                .take(u64::from(len))
+                .read_to_end(&mut buf)
                 .map_err(|e| Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{:?}", e)))
                 .await?;
+            Self::_check_kdc_tcp_reply(len, got)?;
 
             Ok(buf)
         }
@@ -212,12 +248,16 @@ mod client_impl {
                 Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{:?}", e))
             })?;
 
-            let mut buf = vec![0; len as usize + 4];
-            buf[0..4].copy_from_slice(&(len.to_be_bytes()));
+            Self::_check_kdc_tcp_reply_len(len)?;
 
-            stream.read_exact(&mut buf[4..]).map_err(|e| {
-                Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{:?}", e))
-            })?;
+            let mut buf = len.to_be_bytes().to_vec();
+            let got = (&mut stream)
+                .take(u64::from(len))
+                .read_to_end(&mut buf)
+                .map_err(|e| {
+                    Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{:?}", e))
+                })?;
+            Self::_check_kdc_tcp_reply(len, got)?;
 
             Ok(buf)
         }
@@ -300,3 +340,67 @@ mod client_impl {
 }
 
 pub use client_impl::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread::JoinHandle;
+
+    /// A one-shot KDC on loopback: reads the request, sends `reply`, closes.
+    fn fake_kdc(reply: Vec<u8>) -> (Url, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4];
+            stream.read_exact(&mut request).unwrap();
+            stream.write_all(&reply).unwrap();
+        });
+        let url = Url::parse(&format!("tcp://127.0.0.1:{port}")).unwrap();
+        (url, handle)
+    }
+
+    #[maybe_async::maybe_async]
+    async fn send_to_fake_kdc(reply: Vec<u8>) -> Result<Vec<u8>> {
+        let (url, kdc) = fake_kdc(reply);
+        let request = NetworkRequest {
+            protocol: NetworkProtocol::Tcp,
+            url,
+            data: vec![0, 0, 0, 0],
+        };
+        #[cfg(feature = "async")]
+        let result = ReqwestNetworkClient::new().send(&request).await;
+        #[cfg(not(feature = "async"))]
+        let result = NetworkClient::send(&ReqwestNetworkClient, &request);
+        kdc.join().unwrap();
+        result
+    }
+
+    /// RFC 4120 7.2.2: a length with the reserved high bit set is rejected
+    /// before anything is allocated for the reply.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_kdc_tcp_reply_reserved_bit_rejected() {
+        let err = send_to_fake_kdc(vec![0xff, 0xff, 0xff, 0xff])
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_type, ErrorKind::IllegalMessage, "{err}");
+    }
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_kdc_tcp_reply_shorter_than_length() {
+        // Says 0x10000 bytes, sends 3, then closes.
+        let err = send_to_fake_kdc(vec![0x00, 0x01, 0x00, 0x00, 1, 2, 3])
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_type, ErrorKind::IncompleteMessage, "{err}");
+    }
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_kdc_tcp_reply_ok() {
+        let reply = vec![0x00, 0x00, 0x00, 0x03, 1, 2, 3];
+        let result = send_to_fake_kdc(reply.clone()).await;
+        assert_eq!(result.unwrap(), reply);
+    }
+}

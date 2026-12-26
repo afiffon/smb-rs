@@ -25,17 +25,20 @@ pub struct SingleWorker {
     transformer: Transformer,
     /// Whether the connection stopped, and why. The transport is dropped when it does.
     stop_state: StopState,
+    /// The connection's read timeout. A receive with its own timeout restores it afterwards.
+    timeout: Duration,
 }
 
 impl Worker for SingleWorker {
     fn start(transport: Box<dyn SmbTransport>, timeout: Duration) -> crate::Result<Arc<Self>> {
-        transport.set_read_timeout(timeout)?;
+        transport.set_read_timeout(Self::socket_read_timeout(timeout))?;
         let connection = transport.shutdown_handle()?;
         Ok(Arc::new(Self {
             transport: Mutex::new(OnceLock::from(transport)),
             connection,
             transformer: Transformer::default(),
             stop_state: StopState::default(),
+            timeout,
         }))
     }
 
@@ -80,16 +83,13 @@ impl Worker for SingleWorker {
         let mut t = self.transport.lock()?;
         let transport = t.get_mut().ok_or_else(|| self.stop_state.error())?;
 
-        if options.timeout.is_some() {
-            // TODO: implement receive with timeout in options.
-            unimplemented!("Receive with timeout is not supported in SingleWorker");
-        }
-
-        let im = match transport.receive() {
-            Ok(msg) => self.transformer.transform_incoming(msg),
-            Err(e) => Err(e.into()),
+        let msg = match options.timeout {
+            Some(timeout) => Self::receive_with_timeout(transport.as_mut(), timeout, self.timeout),
+            None => transport.receive().map_err(Error::from),
         };
-        let im = im.map_err(|e| self._on_error(&mut t, e))?;
+        let im = msg
+            .and_then(|msg| self.transformer.transform_incoming(msg))
+            .map_err(|e| self._on_error(&mut t, e))?;
         // Make sure this is our message.
         // In async clients, this is no issue, but here, we can't deal with unordered/unexpected message IDs.
         if im.message.header.message_id != options.msg_id {
@@ -107,6 +107,40 @@ impl Worker for SingleWorker {
 }
 
 impl SingleWorker {
+    /// Receives the next message with the read timeout set to `timeout`, then sets it back to
+    /// the connection's `restore_timeout`, whether the receive succeeded or not.
+    ///
+    /// The receive's error comes first: a timeout that can't be restored on a failed
+    /// receive is only logged. After a successful receive it is returned, since later
+    /// receives would otherwise wait with the wrong timeout.
+    fn receive_with_timeout(
+        transport: &mut dyn SmbTransport,
+        timeout: Duration,
+        restore_timeout: Duration,
+    ) -> crate::Result<Vec<u8>> {
+        transport.set_read_timeout(Self::socket_read_timeout(timeout))?;
+        let msg = transport.receive().map_err(Error::from);
+        let restored = transport.set_read_timeout(Self::socket_read_timeout(restore_timeout));
+        match msg {
+            Ok(msg) => restored.map(|()| msg).map_err(Error::from),
+            Err(e) => {
+                if let Err(restore_error) = restored {
+                    log::debug!(
+                        "Ignoring failure to restore the read timeout after {e}: {restore_error}"
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The socket read timeout for a connection or receive timeout. Zero is no timeout, as in
+    /// [`ConnectionConfig::timeout`](crate::ConnectionConfig), and so is [`Duration::MAX`],
+    /// which [`Directory::watch`](crate::Directory::watch) uses to wait without a deadline.
+    fn socket_read_timeout(timeout: Duration) -> Option<Duration> {
+        (!timeout.is_zero() && timeout != Duration::MAX).then_some(timeout)
+    }
+
     /// Ends the connection for `reason`: records it, and closes the connection, which
     /// wakes a call blocked reading it. Returns whether this call stopped the connection.
     ///

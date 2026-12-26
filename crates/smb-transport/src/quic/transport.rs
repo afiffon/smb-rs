@@ -24,7 +24,7 @@ use crate::{
 use quinn::{Endpoint, crypto::rustls::QuicClientConfig};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
-use rustls_platform_verifier::ConfigVerifierExt;
+use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::select;
 
 pub struct QuicTransport {
@@ -58,19 +58,35 @@ impl QuicTransport {
         })
     }
 
+    /// Installs ring as the process-wide rustls provider, unless one is already installed.
+    ///
+    /// The application, or another library, may have installed its own provider first; rustls
+    /// allows only one per process, so that one is used instead.
     fn _init_crypto_provider() {
         if CRYPTO_PROVIDER_INSTALLED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        rustls::crypto::ring::default_provider()
+        if rustls::crypto::ring::default_provider()
             .install_default()
-            .expect("Failed to install rustls crypto provider");
+            .is_err()
+        {
+            log::debug!("A process-wide rustls crypto provider is already installed; using it");
+        }
     }
 
     fn make_client_config(quic_config: &QuicConfig) -> Result<quinn::ClientConfig> {
+        // Build every config on an explicit provider, so that a provider installed by someone
+        // else that does not fit the default protocol versions is an error, not a panic in
+        // `ClientConfig::builder`.
+        let provider = CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
         let mut quic_client_config = match &quic_config.cert_validation {
             super::config::QuicCertValidationOptions::PlatformVerifier => {
-                rustls::ClientConfig::with_platform_verifier()?
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()?
+                    .with_platform_verifier()?
+                    .with_no_client_auth()
             }
             super::config::QuicCertValidationOptions::PinnedFingerprints(fingerprints) => {
                 if fingerprints.is_empty() {
@@ -78,9 +94,6 @@ impl QuicTransport {
                         "no fingerprints were given to pin".to_string(),
                     ));
                 }
-                let provider = CryptoProvider::get_default()
-                    .cloned()
-                    .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
                 let verifier = super::fingerprint::PinnedFingerprintVerifier::new(
                     fingerprints.clone(),
                     provider.clone(),
@@ -106,7 +119,8 @@ impl QuicTransport {
                         }
                     }
                 }
-                rustls::ClientConfig::builder()
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()?
                     .with_root_certificates(roots)
                     .with_no_client_auth()
             }
@@ -180,13 +194,11 @@ impl SmbTransport for QuicTransport {
     fn split(
         mut self: Box<Self>,
     ) -> crate::error::Result<(Box<dyn SmbTransportRead>, Box<dyn SmbTransportWrite>)> {
-        if !self.can_read() || !self.can_write() {
+        let (Some(recv_stream), Some(send_stream)) =
+            (self.recv_stream.take(), self.send_stream.take())
+        else {
             return Err(crate::TransportError::NotConnected);
-        }
-        let (recv_stream, send_stream) = (
-            self.recv_stream.take().unwrap(),
-            self.send_stream.take().unwrap(),
-        );
+        };
 
         // TODO: Is this actually needed?
         let endpoint_clone = self.endpoint.clone();

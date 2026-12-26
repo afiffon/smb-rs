@@ -41,20 +41,43 @@ impl NetBiosTransport {
 
         log::debug!("Waiting for NetBIOS session response");
         let header = self.netbios_receive_header().await?;
-        let mut result_packet = Vec::with_capacity(header.length as usize);
-        self.tcp.receive_exact(&mut result_packet).await?;
+        // The server answers a session request with a positive, negative or
+        // retarget response (RFC 1002 4.3.3-4.3.5), whose trailers have fixed sizes:
+        // none for a positive response, the error code for a negative one.
+        // Retargeting is not supported.
+        let trailer_size = match header.ptype {
+            NBSSPacketType::PositiveSessionResponse => 0,
+            NBSSPacketType::NegativeSessionResponse => 1,
+            ptype => {
+                log::debug!("Expected a NetBIOS session response, got packet type {ptype:?}");
+                return Err(TransportError::InvalidMessage);
+            }
+        };
+        if usize::from(header.length) != trailer_size {
+            log::debug!(
+                "NetBIOS {:?} has a {}-byte trailer, expected {trailer_size}",
+                header.ptype,
+                header.length
+            );
+            return Err(TransportError::InvalidMessage);
+        }
+        // Read the whole trailer, so the next read starts at the next packet.
+        let mut trailer = [0u8; 1];
+        let trailer = &mut trailer[..trailer_size];
+        self.tcp.receive_exact(trailer).await?;
 
-        let nbss_packet =
-            NBSSTrailer::read_args(&mut Cursor::new(&result_packet), (header.ptype,))?;
+        let nbss_packet = NBSSTrailer::read_args(&mut Cursor::new(trailer), (header.ptype,))?;
 
         match nbss_packet {
             NBSSTrailer::PositiveSessionResponse(_) => {
                 log::debug!("NetBIOS session request succeeded.");
             }
-            x => {
-                log::debug!("NetBIOS session request invalid with packet: {:?}", x);
-                return Err(TransportError::InvalidMessage);
+            NBSSTrailer::NegativeSessionResponse(response) => {
+                return Err(TransportError::NetBiosSessionRejected(
+                    response.error_code as u8,
+                ));
             }
+            x => unreachable!("packet type is checked above, got {x:?}"),
         }
 
         Ok(())
@@ -112,7 +135,7 @@ impl SmbTransportRead for NetBiosTransport {
     }
 
     #[cfg(not(feature = "async"))]
-    fn set_read_timeout(&self, timeout: std::time::Duration) -> Result<()> {
+    fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> Result<()> {
         self.tcp.set_read_timeout(timeout)
     }
 }
@@ -125,5 +148,165 @@ impl SmbTransportWrite for NetBiosTransport {
 
     async fn shutdown(&mut self) -> Result<()> {
         self.tcp.shutdown().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `use super::*`: it would bring `maybe_async::test` into scope next to `#[test]`.
+    use super::NetBiosTransport;
+    use crate::{SmbTcpMessageHeader, SmbTransport, SmbTransportRead, TransportError};
+    use binrw::BinWrite;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener};
+    use std::time::Duration;
+
+    /// Starts a server that reads the session request and answers with `reply`. Then it
+    /// closes the connection if `close` is set, and otherwise keeps it open until the
+    /// client closes it.
+    fn serve(reply: Vec<u8>, close: bool) -> (SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            // Header and two encoded names (34 bytes each).
+            let mut request = [0u8; 4 + 2 * 34];
+            socket.read_exact(&mut request).unwrap();
+            assert_eq!(request[..4], [0x81, 0x00, 0x00, 0x44]);
+            socket.write_all(&reply).unwrap();
+            if close {
+                return;
+            }
+            // Ends on EOF, or on a reset if the client left bytes unread.
+            let closed = socket.read_to_end(&mut Vec::new());
+            log::debug!("Client closed the connection: {closed:?}");
+        });
+        (addr, handle)
+    }
+
+    /// Connects to a server that answers the session request with `reply`, and returns the
+    /// result of `connect`.
+    #[maybe_async::maybe_async]
+    async fn connect_with(reply: &[u8], close: bool) -> crate::error::Result<()> {
+        let (addr, server) = serve(reply.to_vec(), close);
+        let mut transport = NetBiosTransport::new(Duration::from_secs(5));
+        let result = transport.connect("localhost", addr).await;
+        drop(transport);
+        server.join().unwrap();
+        result
+    }
+
+    /// After a positive session response (RFC 1002 4.3.3), SMB messages are framed as
+    /// over TCP.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn positive_session_response_then_message() {
+        let body = b"smb message".to_vec();
+        let mut framed = Vec::new();
+        SmbTcpMessageHeader {
+            stream_protocol_length: body.len() as u32,
+        }
+        .write(&mut std::io::Cursor::new(&mut framed))
+        .unwrap();
+        framed.extend_from_slice(&body);
+        let mut reply = vec![0x82, 0x00, 0x00, 0x00];
+        reply.extend_from_slice(&framed);
+        let (addr, server) = serve(reply, false);
+
+        let mut transport = NetBiosTransport::new(Duration::from_secs(5));
+        transport.connect("localhost", addr).await.unwrap();
+        let received = SmbTransportRead::receive(&mut transport).await.unwrap();
+        assert_eq!(received, body);
+        drop(transport);
+        server.join().unwrap();
+    }
+
+    /// A negative session response (RFC 1002 4.3.4) is reported as such, with each error
+    /// code RFC 1002 defines read from the trailer.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn negative_session_response_is_rejected() {
+        for code in [0x80, 0x81, 0x82, 0x83, 0x8F] {
+            let result = connect_with(&[0x83, 0x00, 0x00, 0x01, code], false).await;
+            assert!(
+                matches!(result, Err(TransportError::NetBiosSessionRejected(c)) if c == code),
+                "{code:#04x}: {result:?}"
+            );
+        }
+    }
+
+    /// An error code RFC 1002 doesn't define is a parse error.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn negative_session_response_with_unknown_code_is_a_parse_error() {
+        let result = connect_with(&[0x83, 0x00, 0x00, 0x01, 0x84], false).await;
+        assert!(
+            matches!(result, Err(TransportError::ParseError(_))),
+            "{result:?}"
+        );
+    }
+
+    /// Session response trailers have fixed sizes: none for a positive response, one byte
+    /// for a negative one. Any other length is an invalid message, and its bytes are not
+    /// read.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn session_response_with_wrong_length_is_rejected() {
+        let replies: [&[u8]; 4] = [
+            &[0x82, 0x00, 0x00, 0x01, 0x00],
+            &[0x82, 0x00, 0xFF, 0xFF],
+            &[0x83, 0x00, 0x00, 0x00],
+            &[0x83, 0x00, 0x00, 0x02, 0x8F, 0x00],
+        ];
+        for reply in replies {
+            let result = connect_with(reply, false).await;
+            assert!(
+                matches!(result, Err(TransportError::InvalidMessage)),
+                "{reply:02x?}: {result:?}"
+            );
+        }
+    }
+
+    /// A packet other than a positive or negative session response is an invalid message,
+    /// whatever its trailer holds: a session request (here with name bytes below `'A'`),
+    /// a retarget response (RFC 1002 4.3.5, not supported), and a keep-alive (4.3.7) sent
+    /// before the session response, which RFC 1002 only allows once the session is up.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn non_response_packet_is_rejected() {
+        let mut request = vec![0x81, 0x00, 0x00, 0x44, 0x20];
+        request.extend_from_slice(&[0x00; 0x43]);
+        let retarget = [0x84, 0x00, 0x00, 0x06, 127, 0, 0, 1, 0x00, 0x8B];
+        let keep_alive = [0x85, 0x00, 0x00, 0x00, 0x82, 0x00, 0x00, 0x00];
+        for reply in [&request[..], &retarget, &keep_alive] {
+            let result = connect_with(reply, false).await;
+            assert!(
+                matches!(result, Err(TransportError::InvalidMessage)),
+                "{:02x?}: {result:?}",
+                &reply[..4]
+            );
+        }
+    }
+
+    /// A header with flags set (RFC 1002 4.3.1; only the length extension bit is defined,
+    /// and a session response never needs it) is a parse error.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn header_with_flags_is_a_parse_error() {
+        for flags in [0x01, 0x80] {
+            let result = connect_with(&[0x82, flags, 0x00, 0x00], false).await;
+            assert!(
+                matches!(result, Err(TransportError::ParseError(_))),
+                "{flags:#04x}: {result:?}"
+            );
+        }
+    }
+
+    /// A server that closes the connection before its response is complete, in the header
+    /// or in the trailer, leaves the client not connected.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn connection_closed_during_response_is_not_connected() {
+        let replies: [&[u8]; 3] = [&[], &[0x83, 0x00], &[0x83, 0x00, 0x00, 0x01]];
+        for reply in replies {
+            let result = connect_with(reply, true).await;
+            assert!(
+                matches!(result, Err(TransportError::NotConnected)),
+                "{reply:02x?}: {result:?}"
+            );
+        }
     }
 }

@@ -93,7 +93,8 @@ Accessors on `SessionInfo`:
   every response must be signed (an encrypted session's responses must be
   encrypted instead).
 - `is_guest_or_null()`: ready sessions only. Used by `Session` to refuse
-  binding a guest session (`GuestChannelBinding`, MS-SMB2 3.3.5.5).
+  binding a guest session (`BindRejection::GuestOrAnonymousSession`,
+  MS-SMB2 3.3.5.5).
 
 ## 3. Who reads it
 
