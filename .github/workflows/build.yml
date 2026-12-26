@@ -87,6 +87,88 @@ jobs:
         run: |
           cargo doc --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" --no-deps
 
+  # Kerberos against a Samba AD DC, which is both the KDC and the SMB server.
+  # The image is built here, so nothing has to be published first. The tests
+  # are the ones ignored in the test job's run.
+  test-kerberos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        compile_features: [async, multi_threaded, single_threaded]
+    env:
+      COMPOSE_FILE: crates/smb/tests/kerberos/docker-compose.yml
+      RUST_LOG: debug
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      # Waits for the health check: a Kerberos logon to the share.
+      - name: Start the domain controller
+        run: docker compose up -d --build --wait
+      - name: Kerberos tests/${{ matrix.compile_features }}
+        run: |
+          cargo test -p smb --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" --test kerberos -- --ignored --nocapture
+      # Lists every logon with its mechanism, [SMB2,krb5] or [SMB2,NTLMSSP].
+      - name: Domain controller log
+        if: ${{ always() }}
+        run: docker compose logs
+
+  # The integration tests, with NTLM, against the runner's own SMB server.
+  test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        compile_features: [async, multi_threaded, single_threaded]
+    env:
+      SMB_RUST_TESTS_SERVER: 127.0.0.1
+      SMB_RUST_TESTS_USER_NAME: smbtest
+      RUST_LOG: debug
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      # A local user with a random password, and the MyShare share. Signing and
+      # encryption are left to the client, as in the Samba server's
+      # configuration: the tests cover both signed and unsigned sessions.
+      - name: Create the user and the share
+        run: |
+          $password = "Aa1!" + [guid]::NewGuid()
+          echo "::add-mask::$password"
+          "SMB_RUST_TESTS_PASSWORD=$password" >> $env:GITHUB_ENV
+          $user = $env:SMB_RUST_TESTS_USER_NAME
+          New-LocalUser -Name $user -Password (ConvertTo-SecureString $password -AsPlainText -Force)
+
+          New-Item -ItemType Directory -Path C:\shares\MyShare
+          icacls C:\shares\MyShare /grant "${user}:(OI)(CI)F"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Start-Service LanmanServer
+          New-SmbShare -Name MyShare -Path C:\shares\MyShare -FullAccess $user
+          Set-SmbServerConfiguration -RequireSecuritySignature $false -EncryptData $false -Force
+          Get-SmbServerConfiguration
+      # What doesn't apply to a Windows server:
+      # - posix: Samba's SMB3 POSIX extensions. Without the feature, posix.rs
+      #   is empty and long_dir.rs lists an ordinary directory.
+      # - test_basic_guest: needs PublicShare and guest access, which Windows
+      #   disables.
+      # - test_basic_integration_netbios: Windows doesn't listen on port 139 of
+      #   the loopback address.
+      # - test_shares_enum_ndr64_only_rejected_by_samba: Windows supports NDR64.
+      - name: Integration tests/${{ matrix.compile_features }}
+        run: |
+          $features = "${{ matrix.compile_features }},${{ env.COMMON_FEATURES }}" -replace ",posix", ""
+          cargo test -p smb --no-default-features --features $features --test "*" --no-fail-fast -- --nocapture --skip test_basic_guest --skip test_basic_integration_netbios --skip test_shares_enum_ndr64_only_rejected_by_samba
+
   build:
     strategy:
       matrix:

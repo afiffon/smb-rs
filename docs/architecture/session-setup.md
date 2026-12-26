@@ -96,5 +96,8 @@ Kerberos itself, disable NTLM (`AuthMethodsConfig::with_ntlm(false)`, or
 
 `setup::exchange_tests` runs whole setups in every threading mode against a
 loopback server that hashes and signs like a real one, with a scripted context
-(`authenticator::script`). They need no KDC. The integration tests in
-`crates/smb/tests` use NTLM only.
+(`authenticator::script`). They need no KDC.
+
+`crates/smb/tests/kerberos.rs` logs on with Kerberos, with NTLM disabled, to a
+Samba AD DC. The other integration tests in `crates/smb/tests` use NTLM. How to
+run both is in `crates/smb/tests/README.md`.

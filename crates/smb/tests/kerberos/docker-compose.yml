@@ -1,0 +1,28 @@
+# The server for the Kerberos integration tests (crates/smb/tests/kerberos.rs).
+# See "Kerberos" in crates/smb/tests/README.md.
+name: smb-rs-kerberos
+
+services:
+  dc:
+    build: .
+    hostname: dc
+    # Samba stores NT ACLs in security.* extended attributes.
+    cap_add:
+      - SYS_ADMIN
+    # On every address: `localhost` may resolve to IPv4 or IPv6 first.
+    ports:
+      - 10445:445
+      - 10088:88
+    environment:
+      REALM: SMB.TEST
+      DOMAIN: SMBTEST
+      SERVICE_NAME: localhost
+      ADMIN_PASSWORD: Throwaway-Admin-1
+      TEST_USER: krbuser
+      TEST_PASSWORD: Throwaway-User-1
+    # Healthy once a Kerberos logon to the share works.
+    healthcheck:
+      test: smbclient //dc.smb.test/MyShare -I 127.0.0.1 -U "$$TEST_USER@$$REALM%$$TEST_PASSWORD" --use-kerberos=required -c ls
+      interval: 2s
+      timeout: 10s
+      retries: 60

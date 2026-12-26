@@ -21,6 +21,51 @@ Then, you can run the tests as usual, using `cargo test`.
 > to specify the new port.
 > The same goes for the IP address, if necessary.
 
+## Kerberos
+
+`kerberos.rs` needs a KDC, so it has a server of its own: a Samba AD domain
+controller (realm `SMB.TEST`), defined in [`kerberos/`](kerberos). Its tests are
+ignored by default. To run them, from the repository root:
+
+```bash
+docker compose -f crates/smb/tests/kerberos/docker-compose.yml up -d --build --wait
+cargo test -p smb --features kerberos --test kerberos -- --ignored
+docker compose -f crates/smb/tests/kerberos/docker-compose.yml down
+```
+
+For the other threading modes, add
+`--no-default-features --features "<mode>,sign,encrypt,kerberos"`.
+
+It uses ports 10445 (SMB) and 10088 (KDC), so it can run next to the server above.
+The tests need no DNS or `/etc/hosts` setup:
+
+- They connect to `localhost`, and the domain has a `cifs/localhost` service
+  principal. An IP address wouldn't do: SSPI uses NTLM for those.
+- They set `SSPI_KDC_URL`, which SSPI uses instead of `krb5.conf` and DNS SRV
+  records.
+
+With both methods enabled, SSPI falls back to NTLM if it can't reach the KDC. To see
+which mechanism each logon used, look for `[SMB2,krb5]` or `[SMB2,NTLMSSP]` in the
+log:
+
+```bash
+docker compose -f crates/smb/tests/kerberos/docker-compose.yml logs | grep SMB2
+```
+
+## Windows
+
+CI also runs the tests, with NTLM, against the SMB server of a Windows runner: a local
+user and a `MyShare` share, with no domain. The `test-windows` job in
+[`build.yml`](../../../.github/workflows/build.yml) has the setup commands. It doesn't
+run what only applies to Samba:
+
+| Not run | Reason |
+| --- | --- |
+| The `posix` feature (`posix.rs`, and the POSIX listing in `long_dir.rs`) | SMB3 POSIX extensions are Samba's |
+| `test_basic_guest` | It needs `PublicShare` and guest access, which Windows disables |
+| `test_basic_integration_netbios` | Windows doesn't listen on port 139 of the loopback address |
+| `test_shares_enum_ndr64_only_rejected_by_samba` | Windows supports NDR64 |
+
 ## POSIX extensions
 
 The `posix` feature enables the client's POSIX opens and their integration tests.

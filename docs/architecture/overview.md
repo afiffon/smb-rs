@@ -100,6 +100,8 @@ User-facing background is in `crates/smb/docs/threading_models.md` and
   - Environment: `SMB_RUST_TESTS_SERVER` (default `127.0.0.1`),
     `SMB_RUST_TESTS_USER_NAME`, and `SMB_RUST_TESTS_PASSWORD`.
   - Tests are `#[serial]` (`serial_test`) and logged with `test-log`.
+  - `kerberos.rs` runs against its own server, a Samba AD DC
+    (`crates/smb/tests/kerberos`), and is ignored by default.
 - **Transport tests**: `crates/smb-transport/tests/quic_fingerprint.rs`
   (loopback QUIC, feature `quic`).
 - **Dev container**: the `dev` service in `docker-compose.yml`
@@ -140,6 +142,13 @@ cargo test -p smb-msg --features both --no-default-features
   build, a minimal-features `cargo check -p smb --no-default-features
   --features <mode>` (builds without optional features, #205), the `smb-msg`
   server/both tests, the full `cargo test`, and `cargo doc`.
+- `test-kerberos` job: runs `kerberos.rs` in the three modes on an Ubuntu
+  runner, against the Samba AD DC, whose image it builds itself. It logs which
+  mechanism each logon used.
+- `test-windows` job: runs `crates/smb/tests` in the three modes with NTLM
+  against the Windows runner's own SMB server, with a local user and share. It
+  leaves out the `posix` feature and skips the Samba-only tests by name; the
+  reasons are in the workflow and in `crates/smb/tests/README.md`.
 - `build` job: Ubuntu and Windows, Rust 1.93 and stable, building all three
   modes with `COMMON_FEATURES` (no `quic`) and `Cargo.lock` removed. Rust
   comes from the runner's preinstalled rustup; CI uses no third-party
