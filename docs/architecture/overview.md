@@ -24,6 +24,7 @@ For the message signing policy (`SigningMode`), see [signing.md](signing.md).
 | `smb-rpc` | `crates/smb-rpc` | MS-RPC (DCE/RPC PDUs, the NDR20 and NDR64 codec, interfaces) used over named pipes. Has an `is_sync` feature. See [rpc-ndr.md](rpc-ndr.md). |
 | `smb-rpc-derive` | `crates/smb-rpc-derive` | Proc macros for `smb-rpc`: `#[derive(Ndr)]` and `#[derive(NdrParams)]`. |
 | `smb-tests` | `crates/smb-tests` | Test-only helpers: `binrw` round-trip macros (`test_binrw!`, `test_binrw_read!`, and others) and hex helpers. It is a dev-dependency of the other crates. |
+| `smb-ffi` | `bindings/smb-ffi` | Prototype Python and C++ bindings over `smb` (async mode only), generated with UniFFI. Not a default workspace member. See its [README](../../bindings/smb-ffi/README.md). |
 | `smb-cli` | `smb-cli` | `clap` CLI (`info`, `copy`, `watch`, `security`, and other subcommands) over `smb`. |
 
 ### Dependency direction
