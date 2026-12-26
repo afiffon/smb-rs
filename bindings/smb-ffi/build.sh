@@ -14,13 +14,16 @@ Darwin) library=libsmb_ffi.dylib ;;
 *) library=libsmb_ffi.so ;;
 esac
 
-cargo build --release -p smb-ffi --lib
-# A debug build: the generator must not add its `cli` feature to the library.
+# Python: with asyncio. The bindgen is a debug build, so that its `cli` feature
+# does not end up in the library.
+cargo build --release -p smb-ffi --lib --features asyncio
 cargo run -p smb-ffi --features cli --bin uniffi-bindgen -- generate \
     --library "target/release/$library" --language python --no-format --out-dir target/ffi/python
-"$cpp_bindgen" --library "target/release/$library" --out-dir target/ffi/cpp
 cp "target/release/$library" target/ffi/python/
 
+# C++: without asyncio, which uniffi-bindgen-cpp does not support.
+cargo build --release -p smb-ffi --lib
+"$cpp_bindgen" --library "target/release/$library" --out-dir target/ffi/cpp
 cmake -S bindings/smb-ffi/cpp -B target/ffi/cpp-build -DCMAKE_BUILD_TYPE=Release \
     -DSMB_FFI_GENERATED="$PWD/target/ffi/cpp" -DSMB_FFI_LIBRARY="$PWD/target/release/$library"
 cmake --build target/ffi/cpp-build

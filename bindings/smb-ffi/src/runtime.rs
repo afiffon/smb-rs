@@ -26,3 +26,20 @@ pub(crate) fn drop_in_runtime<T>(value: T) {
     let _guard = RUNTIME.enter();
     drop(value);
 }
+
+/// Runs an operation as its own task, for async foreign callers.
+///
+/// Cancelling the caller drops only the wait: the operation still finishes, so
+/// a request is never abandoned half-way, and a result nobody takes (such as an
+/// opened file) is dropped inside the runtime, which closes it.
+#[cfg(feature = "asyncio")]
+pub(crate) async fn run<T: Send + 'static>(
+    operation: impl Future<Output = crate::error::Result<T>> + Send + 'static,
+) -> crate::error::Result<T> {
+    match RUNTIME.spawn(operation).await {
+        Ok(result) => result,
+        // The runtime is never shut down and tasks are never aborted, so the
+        // only failure is a panic; let UniFFI report it.
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}

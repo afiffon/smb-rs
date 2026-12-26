@@ -27,5 +27,7 @@ thiserror = { workspace = true }
 uniffi = { workspace = true }
 
 [features]
+# AsyncClient and AsyncFile. Python only: uniffi-bindgen-cpp has no async support.
+asyncio = []
 # The binding generator; not part of the shipped library.
 cli = ["uniffi/cli"]
