@@ -36,6 +36,7 @@ pub(crate) use no_job::NoNotificationJob as NotificationJobImpl;
 
 /// A job that receives the worker's notifications and hands them to the connection's
 /// handler.
+#[maybe_async(AFIT)]
 pub(crate) trait NotificationJob {
     /// Whether this threading model runs the job, so the client may ask the server for
     /// notifications.
@@ -49,21 +50,20 @@ pub(crate) trait NotificationJob {
         worker: &Arc<WorkerImpl>,
         label: String,
     ) -> crate::Result<()>;
-}
 
-/// Hands one notification to `handler`, logging a failure with the connection's `label` and
-/// the notification's session.
-#[cfg(not(feature = "single_threaded"))]
-#[maybe_async]
-async fn handle_notification(
-    handler: &ConnectionMessageHandler,
-    label: &str,
-    msg: crate::msg_handler::IncomingMessage,
-) {
-    use crate::msg_handler::MessageHandler;
-    let session_id = msg.message.header.session_id;
-    if let Err(e) = handler.notify(msg).await {
-        log::error!("[{label}] Error handling notification for session {session_id:#x}: {e:?}");
+    /// Hands one notification to `handler`, logging a failure with the connection's `label`
+    /// and the notification's session.
+    #[cfg(not(feature = "single_threaded"))]
+    async fn handle_notification(
+        handler: &ConnectionMessageHandler,
+        label: &str,
+        msg: crate::msg_handler::IncomingMessage,
+    ) {
+        use crate::msg_handler::MessageHandler;
+        let session_id = msg.message.header.session_id;
+        if let Err(e) = handler.notify(msg).await {
+            log::error!("[{label}] Error handling notification for session {session_id:#x}: {e:?}");
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-use super::{NotificationJob, handle_notification};
+use super::NotificationJob;
 use crate::connection::{ConnectionMessageHandler, worker::WorkerImpl};
 use crate::sync_helpers::*;
 
@@ -21,7 +21,7 @@ impl NotificationJob for ThreadingNotificationJob {
                     log::debug!("[{label}] Connection is gone.");
                     break;
                 };
-                handle_notification(&handler, &label, msg);
+                Self::handle_notification(&handler, &label, msg);
             }
             log::info!("[{label}] Notification job stopped.");
         });

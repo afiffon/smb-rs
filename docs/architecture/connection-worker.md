@@ -338,7 +338,8 @@ The `NotificationJob` trait has two items:
 
 The loop blocks on the channel with no timeout. For each message it upgrades
 the `Weak`; if the handler is gone it ends, otherwise it calls `notify` and
-logs a failure with the label and session id (`handle_notification`).
+logs a failure with the label and session id
+(`NotificationJob::handle_notification`).
 
 How the job ends: the worker drops its sender in `stop_and_fail_waiters`,
 which runs on `stop()`, on `disconnect_on`, and when the receive loop exits
