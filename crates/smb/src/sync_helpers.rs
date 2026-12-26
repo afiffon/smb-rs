@@ -259,9 +259,94 @@ pub(crate) fn with_current_runtime<R>(
     Ok(f(&runtime))
 }
 
+/// Runs `future`, and finishes it even if the caller is dropped halfway.
+///
+/// While the caller polls it, the future runs in the caller's task. If it is dropped before
+/// it is done, the rest runs in a new task on the runtime it was created on, and its output
+/// is dropped there. Use it for steps that must not stop in the middle, such as sending a
+/// message that already has a message ID.
+///
+/// The sync modes have no futures to drop: there this returns `future`, which `maybe_async`
+/// already turned into its value.
+#[cfg(feature = "async")]
+pub(crate) fn finish_on_drop<F>(future: F) -> FinishOnDrop<F>
+where
+    F: Future + Send + 'static,
+{
+    FinishOnDrop {
+        future: Some(Box::pin(future)),
+        runtime: with_current_runtime("finishing a dropped operation", |runtime| runtime.clone())
+            .ok(),
+    }
+}
+
+#[cfg(not(feature = "async"))]
+pub(crate) fn finish_on_drop<T>(value: T) -> T {
+    value
+}
+
+/// See [`finish_on_drop`].
+#[cfg(feature = "async")]
+pub(crate) struct FinishOnDrop<F: Future + Send + 'static> {
+    /// `None` once done, or if polling it panicked.
+    future: Option<std::pin::Pin<Box<F>>>,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+#[cfg(feature = "async")]
+impl<F: Future + Send + 'static> Future for FinishOnDrop<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        let mut future = self
+            .future
+            .take()
+            .expect("a future is not polled again after it is done or panicked");
+        let result = future.as_mut().poll(cx);
+        if result.is_pending() {
+            self.future = Some(future);
+        }
+        result
+    }
+}
+
+#[cfg(feature = "async")]
+impl<F: Future + Send + 'static> Drop for FinishOnDrop<F> {
+    fn drop(&mut self) {
+        let Some(future) = self.future.take() else {
+            return;
+        };
+        match &self.runtime {
+            Some(runtime) => {
+                runtime.spawn(async move { drop(future.await) });
+            }
+            None => log::warn!("An operation was dropped halfway, with no runtime to finish it on"),
+        }
+    }
+}
+
 #[cfg(all(test, feature = "async"))]
 mod runtime_tests {
-    use super::with_current_runtime;
+    use super::{finish_on_drop, with_current_runtime};
+
+    #[tokio::test]
+    async fn test_finish_on_drop() {
+        assert_eq!(finish_on_drop(async { 7 }).await, 7);
+
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let mut operation = Box::pin(finish_on_drop(async move {
+            resume_rx.await.unwrap();
+            done_tx.send(7).unwrap();
+        }));
+        assert!(futures_util::poll!(&mut operation).is_pending());
+        drop(operation);
+        resume_tx.send(()).unwrap();
+        assert_eq!(done_rx.await, Ok(7));
+    }
 
     #[test]
     fn test_with_current_runtime_outside_runtime() {

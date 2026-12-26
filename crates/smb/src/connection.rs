@@ -1,5 +1,6 @@
 pub mod config;
 pub mod connection_info;
+pub mod credits;
 mod notification_job;
 pub mod preauth_hash;
 pub mod transformer;
@@ -24,7 +25,7 @@ use smb_transport::*;
 use std::cmp::max;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 pub use transformer::TransformError;
 use worker::{Worker, WorkerImpl};
 
@@ -486,7 +487,7 @@ impl Connection {
 
         // `connect` takes `&self`, so concurrent calls can all pass its "Already connected"
         // check. Only the first one to get here keeps its worker; the others stop theirs.
-        if !self.handler.set_worker(worker.clone()) {
+        if self.handler.worker.set(worker.clone()).is_err() {
             if let Err(e) = worker.stop().await {
                 log::debug!("Failed to stop the worker of a concurrent connect: {e}");
             }
@@ -567,16 +568,8 @@ pub(crate) struct ConnectionMessageHandler {
     // Negotiation-related state.
     conn_info: OnceCell<Arc<ConnectionInfo>>,
 
-    /// Number of credits available to the client at the moment, for the next requests.
-    ///
-    /// The worker closes it when the connection stops, which fails the calls waiting for
-    /// credits and later ones. See [`Self::set_worker`].
-    curr_credits: Arc<Semaphore>,
     /// The current message ID to be used in the next message.
-    curr_msg_id: AtomicU64,
-    /// The number of credits granted to the client by the server, including the being-used ones.
-    /// This field is used ONLY when large MTU is enabled.
-    credit_pool: AtomicU16,
+    curr_msg_id: Arc<AtomicU64>,
 }
 
 impl ConnectionMessageHandler {
@@ -586,28 +579,13 @@ impl ConnectionMessageHandler {
             worker: OnceCell::new(),
             conn_info: OnceCell::new(),
             credits_backlog: credits_backlog.unwrap_or(128),
-            curr_credits: Arc::new(Semaphore::new(1)),
-            curr_msg_id: AtomicU64::new(0),
-            credit_pool: AtomicU16::new(1),
+            curr_msg_id: Arc::new(AtomicU64::new(0)),
             sessions: Mutex::new(HashMap::with_capacity(1)),
         }
     }
 
     pub fn worker(&self) -> Option<&Arc<WorkerImpl>> {
         self.worker.get()
-    }
-
-    /// Sets the connection's worker, and has it close the credits when the connection
-    /// stops. The worker holds only the semaphore, not this handler. Returns whether it
-    /// was set: `false` if the connection already has a worker.
-    fn set_worker(&self, worker: Arc<WorkerImpl>) -> bool {
-        let set = self.worker.set(worker.clone()).is_ok();
-        if set {
-            worker
-                .stop_state()
-                .close_on_stop(Arc::clone(&self.curr_credits));
-        }
-        set
     }
 
     const SET_CREDIT_CHARGE_CMDS: &'static [Command] = &[
@@ -618,7 +596,7 @@ impl ConnectionMessageHandler {
     ];
 
     const CREDIT_CALC_RATIO: u32 = 65536;
-    const CREDITS_PER_MSG_NO_LARGE_MTU: u32 = 1;
+    const CREDITS_PER_MSG_NO_LARGE_MTU: u16 = 1;
 
     /// Returns the credit charge of a multi-credit request, when large MTU is negotiated
     /// (MS-SMB2 3.2.4.1.5):
@@ -638,27 +616,18 @@ impl ConnectionMessageHandler {
         })
     }
 
-    /// Waits for `count` credits and takes them. Fails with the stopped connection's error
-    /// if it stopped, also while waiting.
-    #[maybe_async]
-    async fn take_credits(&self, worker: &WorkerImpl, count: u32) -> crate::Result<()> {
-        // They come back with a response, in `process_sequence_incoming`, or in
-        // `UnsentRequest` if the request is never sent.
-        self.curr_credits
-            .acquire_many(count)
-            .await
-            .map_err(|_| worker.stop_state().error())?
-            .forget();
-        Ok(())
-    }
-
     /// Takes the credits and the message ID for a request, and sets them in its header.
+    ///
+    /// Safe to drop while it waits for credits.
     #[maybe_async]
     async fn process_sequence_outgoing(
         &self,
-        worker: &WorkerImpl,
+        worker: &Arc<WorkerImpl>,
         msg: &mut OutgoingMessage,
-    ) -> crate::Result<UnsentRequest<'_>> {
+    ) -> crate::Result<UnsentRequest> {
+        let credits = worker.credits();
+        // Fails if the connection stopped, also while waiting.
+        let stopped = |_| worker.stop_state().error();
         if let Some(neg) = self.conn_info.get() {
             if neg.negotiation.caps.large_mtu() {
                 // Calculate the cost of the message (charge).
@@ -668,11 +637,11 @@ impl ConnectionMessageHandler {
                     1
                 };
 
-                self.take_credits(worker, cost as u32).await?;
+                credits.take(cost).await.map_err(stopped)?;
 
                 let mut request = cost;
                 // Request additional credits if required: if balance < extra, add to request the diff:
-                let current_pool_size = self.credit_pool.load(Ordering::SeqCst);
+                let current_pool_size = credits.pool_size();
                 if current_pool_size < self.credits_backlog {
                     request = request.saturating_add(self.credits_backlog - current_pool_size);
                 }
@@ -682,7 +651,7 @@ impl ConnectionMessageHandler {
                 msg.message.header.message_id =
                     self.curr_msg_id.fetch_add(cost as u64, Ordering::SeqCst);
 
-                return Ok(UnsentRequest::new(self, msg, cost));
+                return Ok(UnsentRequest::new(self, worker, msg, cost));
             } else {
                 debug_assert_eq!(msg.message.header.credit_request, 0);
                 debug_assert_eq!(msg.message.header.credit_charge, 0);
@@ -691,13 +660,10 @@ impl ConnectionMessageHandler {
 
         // Default case: logically waiting for single credit per message,
         // which will make the client wait for next response before allowing next request.
-        self.take_credits(worker, Self::CREDITS_PER_MSG_NO_LARGE_MTU)
-            .await?;
-        debug_assert!(
-            self.curr_credits.available_permits() == 0,
-            "Expected 0 credits available with no large mtu, got {}",
-            self.curr_credits.available_permits()
-        );
+        credits
+            .take(Self::CREDITS_PER_MSG_NO_LARGE_MTU)
+            .await
+            .map_err(stopped)?;
 
         msg.message.header.message_id = self
             .curr_msg_id
@@ -705,60 +671,10 @@ impl ConnectionMessageHandler {
 
         Ok(UnsentRequest::new(
             self,
+            worker,
             msg,
-            Self::CREDITS_PER_MSG_NO_LARGE_MTU as u16,
-        ))
-    }
-
-    /// Adds the credits a response granted, when large MTU is negotiated.
-    ///
-    /// MS-SMB2 3.2.5.1.4 has the client add every granted credit to its sequence
-    /// window, and sets no upper bound. A server that keeps granting more than it
-    /// charges would grow the counts without limit, so both are capped at
-    /// [`u16::MAX`], and grants above the cap are dropped. Using fewer credits than
-    /// granted is always allowed.
-    fn add_granted_credits(&self, granted_credits: u16, charged_credits: u16) {
-        // Update the pool size: it grows by the EXTRA credits granted,
-        // and shrinks when the server granted less credits than charged.
-        // `fetch_update` is deprecated on nightly in favor of `update`, which
-        // is not stable in the MSRV (1.93).
-        #[allow(deprecated)]
-        self.credit_pool
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pool| {
-                Some(
-                    pool.saturating_add(granted_credits)
-                        .saturating_sub(charged_credits),
-                )
-            })
-            .expect("the update closure always returns Some");
-
-        // Return the credits to the pool, up to the cap. Responses handled at the
-        // same time can each see the same room and overshoot the cap by their
-        // grants; that stays far below the semaphores' own limits.
-        let room = (u16::MAX as usize).saturating_sub(self.curr_credits.available_permits());
-        self.curr_credits
-            .add_permits((granted_credits as usize).min(room));
-    }
-
-    /// Returns the credits of a request the server answered. `granted` and `charged` are the
-    /// response's credit fields; without large MTU, a request always costs one credit.
-    fn process_sequence_incoming(&self, granted: u16, charged: u16) {
-        if let Some(neg) = self.conn_info.get()
-            && neg.negotiation.caps.large_mtu()
-        {
-            self.add_granted_credits(granted, charged);
-            return;
-        }
-
-        // Default case: return a single credit to the pool.
-        self.curr_credits
-            .add_permits(Self::CREDITS_PER_MSG_NO_LARGE_MTU as usize);
-        debug_assert!(
-            self.curr_credits.available_permits() <= Self::CREDITS_PER_MSG_NO_LARGE_MTU as usize,
-            "Expected at most {} credits available with no large mtu, got {}",
             Self::CREDITS_PER_MSG_NO_LARGE_MTU,
-            self.curr_credits.available_permits()
-        );
+        ))
     }
 
     /// Starts the notification job on the handler's worker.
@@ -772,45 +688,57 @@ impl ConnectionMessageHandler {
 }
 
 /// The credits and message IDs of a request that hasn't been sent. Dropping it, because the
-/// send failed or was cancelled, gives them back.
+/// send failed, gives them back.
 ///
 /// Each credit is permission to use one message ID, and the server accepts only the IDs it
 /// granted (MS-SMB2 3.2.4.1.6, 3.3.5.2.3). So a credit is given back only together with its
 /// ID. If a later request already took the next ID, neither is: the server still waits for
 /// the skipped ID, and using the credit for a newer one would go past what it granted.
-struct UnsentRequest<'a> {
-    handler: &'a ConnectionMessageHandler,
+struct UnsentRequest {
+    worker: Arc<WorkerImpl>,
+    curr_msg_id: Arc<AtomicU64>,
     message_id: u64,
     credits: u16,
+    sent: bool,
 }
 
-impl<'a> UnsentRequest<'a> {
-    fn new(handler: &'a ConnectionMessageHandler, msg: &OutgoingMessage, credits: u16) -> Self {
+impl UnsentRequest {
+    fn new(
+        handler: &ConnectionMessageHandler,
+        worker: &Arc<WorkerImpl>,
+        msg: &OutgoingMessage,
+        credits: u16,
+    ) -> Self {
         Self {
-            handler,
+            worker: Arc::clone(worker),
+            curr_msg_id: Arc::clone(&handler.curr_msg_id),
             message_id: msg.message.header.message_id,
             credits,
+            sent: false,
         }
     }
 
     /// The request was sent, or part of it may have been: only a response from the server
     /// brings its credits back.
-    fn sent(self) {
-        std::mem::forget(self);
+    fn sent(mut self) {
+        self.sent = true;
     }
 }
 
-impl Drop for UnsentRequest<'_> {
+impl Drop for UnsentRequest {
     fn drop(&mut self) {
+        if self.sent {
+            return;
+        }
         let next_id = self.message_id + self.credits as u64;
-        let id_returned = self.handler.curr_msg_id.compare_exchange(
+        let id_returned = self.curr_msg_id.compare_exchange(
             next_id,
             self.message_id,
             Ordering::SeqCst,
             Ordering::SeqCst,
         );
         match id_returned {
-            Ok(_) => self.handler.curr_credits.add_permits(self.credits as usize),
+            Ok(_) => self.worker.credits().give_back(self.credits),
             Err(_) => log::debug!(
                 "Request {} was not sent, but a later one took the next ID; losing {} credits.",
                 self.message_id,
@@ -848,49 +776,33 @@ impl MessageHandler for ConnectionMessageHandler {
         }
 
         let unsent = self.process_sequence_outgoing(worker, &mut msg).await?;
-        let result = worker.send(msg).await;
-        match &result {
-            // Refused before anything was written.
-            Err(Error::TransportError(TransportError::MessageTooLarge(_))) => {}
-            // `SingleWorker` writes the message itself, and may have written part of it.
-            Ok(_) | Err(Error::TransportError(_)) => unsent.sent(),
-            // The message never reached the transport, or the connection stopped.
-            Err(_) => {}
-        }
-        result
+        // Later requests may already have newer IDs, so this one must reach the server even if
+        // the caller is dropped now: the server closes the connection once a missing ID falls
+        // out of its window (MS-SMB2 3.3.5.2.3).
+        let worker = Arc::clone(worker);
+        finish_on_drop(async move {
+            let result = worker.send(msg).await;
+            match &result {
+                // Refused before anything was written.
+                Err(Error::TransportError(TransportError::MessageTooLarge(_))) => {}
+                // `SingleWorker` writes the message itself, and may have written part of it.
+                Ok(_) | Err(Error::TransportError(_)) => unsent.sent(),
+                // The message never reached the transport, or the connection stopped.
+                Err(_) => {}
+            }
+            result
+        })
+        .await
     }
 
     #[maybe_async]
     async fn recvo(&self, options: ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
-        let async_grants = AtomicU16::new(0);
-        let options = ReceiveOptions {
-            async_grants: Some(&async_grants),
-            ..options
-        };
-        let result = self
+        let msg = self
             .worker
             .get()
             .ok_or(Error::InvalidState("Worker is uninitialized".into()))?
             .receive(&options)
-            .await;
-        // Account for the response's credits before anything can reject it.
-        let msg = match result {
-            Ok(msg) => {
-                let header = &msg.message.header;
-                self.process_sequence_incoming(header.credit_request, header.credit_charge);
-                msg
-            }
-            Err(e) => {
-                // With no response, the server may still hold the request's credits, so the
-                // client can't use them. An interim response already granted new ones. The
-                // charge isn't known here, so this leaves `credit_pool` as it is.
-                let granted = async_grants.load(Ordering::SeqCst);
-                if granted > 0 {
-                    self.process_sequence_incoming(granted, granted);
-                }
-                return Err(e);
-            }
-        };
+            .await?;
 
         // Command matching (if needed).
         if let Some(cmd) = options.cmd
@@ -979,7 +891,7 @@ impl Drop for ConnectionMessageHandler {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::worker::{
-        WorkerImpl,
+        Worker, WorkerImpl,
         tests::{
             Step, echo_response, finish, frame, is_violation, message, receive_options, response,
             serve, spawn, start_worker, transform_message,
@@ -1023,7 +935,7 @@ pub(crate) mod tests {
         worker: Arc<WorkerImpl>,
     ) -> HandlerReference<ConnectionMessageHandler> {
         let handler = ConnectionMessageHandler::new(Guid::default(), None);
-        assert!(handler.set_worker(worker));
+        assert!(handler.worker.set(worker).is_ok());
         HandlerReference::new(handler)
     }
 
@@ -1202,22 +1114,6 @@ pub(crate) mod tests {
         assert!(matches!(charge(content), Err(Error::InvalidArgument(_))));
     }
 
-    /// A server that grants the maximum on every response, while charging one credit.
-    #[test]
-    fn granted_credits_are_capped() {
-        let handler = ConnectionMessageHandler::new(Guid::ZERO, None);
-        for _ in 0..(u16::MAX as u32 + 2) {
-            handler.add_granted_credits(u16::MAX, 1);
-        }
-        assert_eq!(handler.curr_credits.available_permits(), u16::MAX as usize);
-        assert_eq!(
-            handler
-                .credit_pool
-                .load(std::sync::atomic::Ordering::SeqCst),
-            u16::MAX - 1
-        );
-    }
-
     /// How the connection of [`calls_without_credits_fail_when_the_connection_stops`] ends.
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum End {
@@ -1255,7 +1151,7 @@ pub(crate) mod tests {
             let addr = serve(script);
             let conn = Arc::new(connection_for_test(addr, ConnectionConfig::default()));
             let worker = start_worker(addr).await;
-            assert!(conn.handler.set_worker(worker));
+            assert!(conn.handler.worker.set(worker).is_ok());
 
             let sent = conn.handler.send(EchoRequest::default().into()).await;
             assert!(sent.is_ok(), "{end:?}: {sent:?}");
@@ -1303,16 +1199,21 @@ pub(crate) mod tests {
         // There is no session to encrypt it for.
         let unsent = handler.sendo(echo().with_encrypt(true)).await;
         assert!(matches!(unsent, Err(Error::InvalidState(_))), "{unsent:?}");
-        assert_eq!(handler.curr_credits.available_permits(), 1);
+        assert_eq!(handler.worker().unwrap().credits().available(), 1);
         let next = handler.sendo(echo()).await.unwrap();
         assert_eq!(next.msg_id, 0);
-        assert_eq!(handler.curr_credits.available_permits(), 0);
+        assert_eq!(handler.worker().unwrap().credits().available(), 0);
 
         let mut skipped = echo();
         skipped.message.header.message_id = 1;
         handler.curr_msg_id.store(3, Ordering::SeqCst);
-        drop(super::UnsentRequest::new(&handler, &skipped, 1));
-        assert_eq!(handler.curr_credits.available_permits(), 0);
+        drop(super::UnsentRequest::new(
+            &handler,
+            handler.worker().unwrap(),
+            &skipped,
+            1,
+        ));
+        assert_eq!(handler.worker().unwrap().credits().available(), 0);
         assert_eq!(handler.curr_msg_id.load(Ordering::SeqCst), 3);
     }
 
@@ -1335,7 +1236,8 @@ pub(crate) mod tests {
             let mut script: Vec<_> = bytes.into_iter().map(Step::Write).collect();
             script.push(Step::Pause(Duration::from_secs(20)));
             let handler = handler_for_test(start_worker(serve(script)).await);
-            handler.send(EchoRequest::default().into()).await.unwrap();
+            // Kept until the end: a response to a dropped request is discarded.
+            let _sent = handler.send(EchoRequest::default().into()).await.unwrap();
             let options = ReceiveOptions {
                 cmd: Some(Command::Read),
                 allow_async: true,
@@ -1353,7 +1255,7 @@ pub(crate) mod tests {
                     "{case}: {result:?}"
                 ),
             }
-            let available = handler.curr_credits.available_permits();
+            let available = handler.worker().unwrap().credits().available();
             assert_eq!(available, credits, "{case}");
         }
     }

@@ -170,6 +170,10 @@ impl File {
     /// * `pos` - The offset in the file to write to. POSIX append-only opens require `File::POSIX_WRITE_TO_END_OF_FILE`.
     /// # Returns
     /// The number of bytes written.
+    ///
+    /// In the `async` model, dropping this future doesn't tell whether the data was written: the
+    /// server may still write it. See
+    /// [Dropping a future](crate::docs::threading_models#dropping-a-future-async).
     pub async fn write_block_zc(
         &self,
         buf: Arc<[u8]>,

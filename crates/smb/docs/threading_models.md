@@ -20,6 +20,28 @@ model, and add back the ones you need:
 cargo add smb --no-default-features --features multi_threaded,sign,encrypt
 ```
 
+## Dropping a future (`async`)
+
+In the `async` model you can drop a call before it is done, for example with `tokio::time::timeout`, `select!` or
+`JoinHandle::abort`. The connection stays usable, but dropping a call only means that you stop waiting for it. It does
+not undo the request, and it does not ask the server to cancel it:
+
+- **Read:** the data is discarded. The server may still do the read, so later requests may wait for it.
+- **Write**, and other calls that change something, such as setting file information: you can't tell whether it
+  happened. The request may not have been sent, or it may still be carried out, also after you dropped it. Don't assume
+  that a later write to the same range lands after it. Closing the file and checking its content is a safe way to find
+  out what happened.
+- **Open or create:** it finishes in the background, and the file is then closed. The file may be created (or
+  overwritten, depending on the disposition) even though you never got it, and it may stay open for a short while, so
+  an open that needs exclusive access may get a sharing violation until then.
+- **Close:** it finishes in the background. The resource can't be used again.
+
+The background work runs on the Tokio runtime that made the call. If that runtime shuts down first, the work is lost,
+and the server cleans up when the connection closes.
+
+A response timeout ([`ConnectionConfig::timeout`](crate::ConnectionConfig::timeout)) is similar in all the models: the
+request was sent, and the server may still carry it out.
+
 ## Supporting several models in your code
 
 The API is the same in all the models, except that methods are `async` only in the `async` model. If you choose one

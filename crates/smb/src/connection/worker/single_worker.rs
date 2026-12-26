@@ -1,5 +1,5 @@
 use crate::{
-    connection::transformer::Transformer,
+    connection::{credits::Credits, transformer::Transformer},
     error::*,
     msg_handler::{IncomingMessage, OutgoingMessage, ReceiveOptions, SendMessageResult},
 };
@@ -23,6 +23,7 @@ pub struct SingleWorker {
     /// that read to time out.
     connection: Box<dyn SmbTransportShutdown>,
     transformer: Transformer,
+    credits: Credits,
     /// Whether the connection stopped, and why. The transport is dropped when it does.
     stop_state: StopState,
     /// The connection's read timeout. A receive with its own timeout restores it afterwards.
@@ -33,11 +34,13 @@ impl Worker for SingleWorker {
     fn start(transport: Box<dyn SmbTransport>, timeout: Duration) -> crate::Result<Arc<Self>> {
         transport.set_read_timeout(Self::socket_read_timeout(timeout))?;
         let connection = transport.shutdown_handle()?;
+        let credits = Credits::default();
         Ok(Arc::new(Self {
             transport: Mutex::new(OnceLock::from(transport)),
             connection,
             transformer: Transformer::default(),
-            stop_state: StopState::default(),
+            stop_state: StopState::new(&credits),
+            credits,
             timeout,
         }))
     }
@@ -90,6 +93,7 @@ impl Worker for SingleWorker {
         let im = msg
             .and_then(|msg| self.transformer.transform_incoming(msg))
             .map_err(|e| self._on_error(&mut t, e))?;
+        self.credits.response_received(&im.message.header);
         // Make sure this is our message.
         // In async clients, this is no issue, but here, we can't deal with unordered/unexpected message IDs.
         if im.message.header.message_id != options.msg_id {
@@ -103,6 +107,10 @@ impl Worker for SingleWorker {
 
     fn transformer(&self) -> &Transformer {
         &self.transformer
+    }
+
+    fn credits(&self) -> &Credits {
+        &self.credits
     }
 }
 
