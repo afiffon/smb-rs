@@ -4,7 +4,8 @@
 //!
 //! Each case runs the real worker against a loopback server and checks three things: the
 //! error a waiting request gets, that `stop()` and the waiting request return within
-//! [`LIMIT`], and that both loops end. Cases that also apply to `single_threaded` live in `worker.rs`.
+//! [`LIMIT`], and that both loops end. Cases that also apply to `single_threaded` live in
+//! `worker/tests.rs`.
 
 use super::{Backend, ParallelWorker, backend_trait::MultiWorkerBackend, base};
 use crate::{
@@ -12,8 +13,8 @@ use crate::{
     connection::worker::{
         Worker,
         tests::{
-            LIMIT, Step, echo_response, finish, receive_options, serve, spawn, start_worker,
-            transform_message,
+            LIMIT, Step, echo_response, finish, is_violation, receive_options, serve, spawn,
+            start_worker, transform_message,
         },
     },
     msg_handler::OutgoingMessage,
@@ -94,9 +95,7 @@ impl End {
     fn is_expected_error<T>(self, result: &crate::Result<T>) -> bool {
         match self {
             End::UserStop | End::ServerCloses => matches!(result, Err(Error::ConnectionStopped)),
-            End::ViolationReported | End::ViolationReceived => {
-                matches!(result, Err(Error::SecurityViolation(v)) if *v == VIOLATION)
-            }
+            End::ViolationReported | End::ViolationReceived => is_violation(result, VIOLATION),
         }
     }
 }

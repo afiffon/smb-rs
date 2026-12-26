@@ -129,7 +129,9 @@ pub struct ChangeNotifyResponse {
 #[smb_response_binrw]
 pub struct ServerToClientNotification {
     /// Size of the SMB2_SERVER_TO_CLIENT_NOTIFICATION structure.
-    structure_size: u16,
+    #[br(temp)]
+    #[bw(calc = 12)]
+    _structure_size: u16,
     reserved: u16,
     /// Valid SMB_NOTIFICATION_ID enumeration notification type value.
     #[bw(calc = notification.get_type())]
@@ -207,6 +209,12 @@ mod tests {
         struct ChangeNotifyResponse => pending {
             buffer: Default::default(),
         } => "0900000000000000"
+    }
+
+    test_binrw_response! {
+        struct ServerToClientNotification => session_closed {
+            notification: Notification::NotifySessionClosed(NotifySessionClosed {}),
+        } => "0c0000000000000000000000"
     }
 
     test_response! {
