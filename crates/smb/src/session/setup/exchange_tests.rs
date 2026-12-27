@@ -111,8 +111,8 @@ impl Authenticator for ScriptedAuthenticator {
         Ok(self.key.is_some())
     }
 
-    fn session_key(&self) -> crate::Result<KeyToDerive> {
-        Ok(self.key.expect("the script has no key yet"))
+    fn full_session_key(&self) -> crate::Result<Vec<u8>> {
+        Ok(self.key.expect("the script has no key yet").to_vec())
     }
 }
 

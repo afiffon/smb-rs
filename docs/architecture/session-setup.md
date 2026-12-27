@@ -47,6 +47,8 @@ when `Authenticator::authentication_completed()`.
 3. Give the response's token to the context. It must complete, with nothing
    more to send.
 4. Take the session key, and derive the session's and the channel's keys.
+   AES-256 ciphers use all of the authentication's key, everything else its
+   first 16 bytes. Kerberos gives a 32-byte key, so the two differ.
 5. Verify the response's signature with the new channel's key.
 6. Only now install the channel, make the session ready (which may still
    reject it, for example a guest), and register it with the worker.

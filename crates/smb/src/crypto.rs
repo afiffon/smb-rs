@@ -3,7 +3,7 @@ mod kbkdf;
 mod signing;
 
 pub use encryption::{ENCRYPTING_ALGOS, EncryptingAlgo, make_encrypting_algo};
-pub use kbkdf::{DerivedKey, KeyToDerive, kbkdf_hmacsha256};
+pub use kbkdf::{DerivableKey, KeyToDerive, kbkdf_hmacsha256};
 pub use signing::{SIGNING_ALGOS, SigningAlgo, make_signing_algo};
 
 use crypto_common::InvalidLength;

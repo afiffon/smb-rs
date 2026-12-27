@@ -2,13 +2,17 @@
 
 use std::sync::Arc;
 
+use aes::{Aes128, Aes256};
+use crypto_common::Key;
+
 use crate::dialects::DialectImpl;
 use crate::{SecurityPolicyError, connection::SigningMode};
 
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
 use crate::crypto::{
-    CryptoError, DerivedKey, KeyToDerive, kbkdf_hmacsha256, make_encrypting_algo, make_signing_algo,
+    CryptoError, DerivableKey, KeyToDerive, kbkdf_hmacsha256, make_encrypting_algo,
+    make_signing_algo,
 };
 use smb_msg::{Dialect, EncryptionCipher, SessionFlags, SigningAlgorithmId};
 
@@ -43,6 +47,7 @@ impl SessionAlgosFactory {
 
     pub fn new_session(
         session_key: &KeyToDerive,
+        full_session_key: &[u8],
         preauth_hash: &Option<PreauthHashValue>,
         info: &ConnectionInfo,
     ) -> crate::Result<SessionAlgos> {
@@ -63,7 +68,7 @@ impl SessionAlgosFactory {
         }
 
         if info.negotiation.dialect_rev.is_smb3() {
-            Self::smb3xx_make_ciphers(session_key, preauth_hash, info)
+            Self::smb3xx_make_ciphers(session_key, full_session_key, preauth_hash, info)
         } else {
             Ok(SessionAlgos {
                 encryptor: None,
@@ -105,26 +110,26 @@ impl SessionAlgosFactory {
 
     fn smb3xx_make_ciphers(
         session_key: &KeyToDerive,
+        full_session_key: &[u8],
         preauth_hash: &Option<PreauthHashValue>,
         info: &ConnectionInfo,
     ) -> crate::Result<SessionAlgos> {
-        let deriver = KeyDeriver::new(session_key);
-
-        let (enc, dec) =
-            if let Some((e, d)) = Self::smb3xx_make_cipher_pair(&deriver, info, preauth_hash)? {
-                (Some(e), Some(d))
-            } else {
-                // There's no matching algorithm, so no encryption/decryption.
-                // if the encryption is required, then we should fail ASAP.
-                if info.config.encryption_mode.is_required() {
-                    return Err(SecurityPolicyError::EncryptionUnavailable {
-                        server_requires: false,
-                        config_requires: true,
-                    }
-                    .into());
-                };
-                (None, None)
+        let (enc, dec) = if let Some((e, d)) =
+            Self::smb3xx_make_cipher_pair(session_key, full_session_key, info, preauth_hash)?
+        {
+            (Some(e), Some(d))
+        } else {
+            // There's no matching algorithm, so no encryption/decryption.
+            // if the encryption is required, then we should fail ASAP.
+            if info.config.encryption_mode.is_required() {
+                return Err(SecurityPolicyError::EncryptionUnavailable {
+                    server_requires: false,
+                    config_requires: true,
+                }
+                .into());
             };
+            (None, None)
+        };
 
         Ok(SessionAlgos {
             encryptor: enc,
@@ -138,18 +143,20 @@ impl SessionAlgosFactory {
         dialect: &Arc<DialectImpl>,
         preauth_hash: &Option<PreauthHashValue>,
     ) -> Result<MessageSigner, CryptoError> {
-        let signing_key = deriver.derive(
+        // Every signing algorithm takes a 128-bit key.
+        let signing_key = deriver.derive::<Aes128>(
             dialect.get_signing_derive_label(),
             Self::preauth_hash_or(preauth_hash, Self::NO_PREAUTH_HASH_DERIVE_SIGN_CTX),
         )?;
         Ok(MessageSigner::new(make_signing_algo(
             signing_algo,
-            &signing_key,
+            &signing_key.into(),
         )?))
     }
 
     fn smb3xx_make_cipher_pair(
-        deriver: &KeyDeriver,
+        session_key: &KeyToDerive,
+        full_session_key: &[u8],
         info: &ConnectionInfo,
         preauth_hash: &Option<PreauthHashValue>,
     ) -> Result<Option<(MessageEncryptor, MessageDecryptor)>, CryptoError> {
@@ -178,20 +185,48 @@ impl SessionAlgosFactory {
             return Ok(None);
         }
 
-        // Make the keys.
-        let enc_key = deriver.derive(
+        // MS-SMB2 3.2.5.3.1: AES-256 keys come from the full session key.
+        let pair = match cipher {
+            EncryptionCipher::Aes128Ccm | EncryptionCipher::Aes128Gcm => {
+                Self::smb3xx_derive_cipher_pair::<Aes128>(
+                    &KeyDeriver::new(session_key),
+                    cipher,
+                    info,
+                    preauth_hash,
+                )?
+            }
+            EncryptionCipher::Aes256Ccm | EncryptionCipher::Aes256Gcm => {
+                Self::smb3xx_derive_cipher_pair::<Aes256>(
+                    &KeyDeriver::new(full_session_key),
+                    cipher,
+                    info,
+                    preauth_hash,
+                )?
+            }
+        };
+        Ok(Some(pair))
+    }
+
+    /// Derives both keys of `cipher`, whose key size is that of `K`.
+    fn smb3xx_derive_cipher_pair<K: DerivableKey>(
+        deriver: &KeyDeriver,
+        cipher: EncryptionCipher,
+        info: &ConnectionInfo,
+        preauth_hash: &Option<PreauthHashValue>,
+    ) -> Result<(MessageEncryptor, MessageDecryptor), CryptoError> {
+        let enc_key = deriver.derive::<K>(
             info.dialect.c2s_encrypt_key_derive_label(),
             Self::preauth_hash_or(preauth_hash, Self::NO_PREAUTH_HASH_DERIVE_ENCRYPT_C2S_CTX),
         )?;
-        let dec_key = deriver.derive(
+        let dec_key = deriver.derive::<K>(
             info.dialect.s2c_encrypt_key_derive_label(),
             Self::preauth_hash_or(preauth_hash, Self::NO_PREAUTH_HASH_DERIVE_ENCRYPT_S2C_CTX),
         )?;
 
-        Ok(Some((
+        Ok((
             MessageEncryptor::new(make_encrypting_algo(cipher, &enc_key)?),
             MessageDecryptor::new(make_encrypting_algo(cipher, &dec_key)?),
-        )))
+        ))
     }
 
     fn preauth_hash_or<'a>(
@@ -323,6 +358,7 @@ impl SessionInfo {
     pub fn setup(
         &mut self,
         session_key: &KeyToDerive,
+        full_session_key: &[u8],
         preauth_hash: &Option<PreauthHashValue>,
         info: &ConnectionInfo,
     ) -> crate::Result<()> {
@@ -332,7 +368,8 @@ impl SessionInfo {
             ));
         }
 
-        let algos = SessionAlgosFactory::new_session(session_key, preauth_hash, info)?;
+        let algos =
+            SessionAlgosFactory::new_session(session_key, full_session_key, preauth_hash, info)?;
         log::trace!("Session algos set up: {algos:?}");
 
         // Only a client that rejects guest sessions knows that this session will have keys.
@@ -539,18 +576,22 @@ impl SessionInfo {
 ///
 /// This is relevant for SMB3+ dialects.
 struct KeyDeriver<'a> {
-    session_key: &'a KeyToDerive,
+    session_key: &'a [u8],
 }
 
 impl<'a> KeyDeriver<'a> {
     #[inline]
-    pub fn new(session_key: &'a KeyToDerive) -> Self {
+    pub fn new(session_key: &'a [u8]) -> Self {
         Self { session_key }
     }
 
     #[inline]
-    pub fn derive(&self, label: &[u8], context: &'a [u8]) -> Result<DerivedKey, CryptoError> {
-        kbkdf_hmacsha256(self.session_key, label, context)
+    pub fn derive<K: DerivableKey>(
+        &self,
+        label: &[u8],
+        context: &[u8],
+    ) -> Result<Key<K>, CryptoError> {
+        kbkdf_hmacsha256::<K>(self.session_key, label, context)
     }
 }
 
@@ -562,6 +603,7 @@ mod tests {
         connection::{EncryptionMode, SigningMode, transformer::tests::conn_info},
         dialects::DialectImpl,
     };
+    use aes::{Aes128, Aes256};
     use smb_msg::{Dialect, SessionFlags};
 
     /// MS-SMB2 3.2.5.3.1, per mode: (session flags, server requires signing, can encrypt)
@@ -642,7 +684,9 @@ mod tests {
                 info.negotiation.server_requires_signing = server_requires_signing;
                 let mut session = SessionInfo::new(1);
                 assert!(session.should_sign().is_err(), "not set up yet");
-                session.setup(&[0x11; 16], &None, &info).unwrap();
+                session
+                    .setup(&SESSION_KEY, &SESSION_KEY, &None, &info)
+                    .unwrap();
                 assert!(session.is_setting_up());
                 assert_eq!(
                     session.should_sign().unwrap(),
@@ -726,7 +770,79 @@ mod tests {
     #[test]
     pub fn test_key_deriver() {
         let d = KeyDeriver::new(&SESSION_KEY);
-        let k = d.derive(b"SMBSigningKey\x00", &PREAUTH_HASH).unwrap();
+        let k = d
+            .derive::<Aes128>(b"SMBSigningKey\x00", &PREAUTH_HASH)
+            .unwrap();
         assert_eq!(k, SIGNING_KEY);
+    }
+
+    /// The keys of sessions between this client and Samba 4.22, as the server logged them
+    /// (`debug encryption = yes`).
+    #[test]
+    fn test_key_deriver_256() {
+        type Case = (&'static [u8], [u8; 64], [u8; 32], [u8; 32]);
+        // full session key, preauth hash, client to server key, server to client key
+        let cases: [Case; 2] = [
+            // Kerberos
+            (
+                &[
+                    0xAC, 0xAD, 0x2F, 0xC3, 0x52, 0x96, 0xF0, 0xB4, 0x71, 0xA4, 0x74, 0xC1, 0xD8,
+                    0xDD, 0x9E, 0x75, 0x25, 0xE7, 0x69, 0x1D, 0x79, 0x32, 0xD8, 0x77, 0xE2, 0x68,
+                    0x08, 0x84, 0x1A, 0xBC, 0xF7, 0xC4,
+                ],
+                [
+                    0x2A, 0x22, 0xF1, 0x0A, 0x0E, 0xBF, 0x42, 0x46, 0x1B, 0xC2, 0x4C, 0x92, 0xB7,
+                    0xF3, 0x0A, 0xA0, 0x37, 0x73, 0xE1, 0x60, 0xA8, 0xE9, 0x90, 0x15, 0x90, 0xBA,
+                    0x09, 0xCE, 0xC4, 0x43, 0xEF, 0xD0, 0xAB, 0xD2, 0xF6, 0xBB, 0xC5, 0x3A, 0x31,
+                    0x23, 0x34, 0xFF, 0xD6, 0x6C, 0x8A, 0x81, 0x9F, 0xFE, 0x42, 0x8C, 0xBF, 0xEA,
+                    0x36, 0x42, 0xA9, 0x79, 0x57, 0xE3, 0x99, 0xDC, 0x11, 0xA3, 0x33, 0xAE,
+                ],
+                [
+                    0x04, 0x58, 0x72, 0x3C, 0xA9, 0xC4, 0xB7, 0xB3, 0x5A, 0xBD, 0x87, 0x50, 0x9C,
+                    0x2B, 0xB2, 0xF5, 0x44, 0xF1, 0x76, 0xBE, 0x8E, 0x36, 0x1E, 0xF7, 0x33, 0x54,
+                    0x6A, 0xB8, 0xA3, 0x5B, 0x60, 0xE1,
+                ],
+                [
+                    0xFE, 0x30, 0x69, 0x15, 0x19, 0xDD, 0xDA, 0xAC, 0x73, 0xEC, 0x96, 0x42, 0x85,
+                    0xAC, 0x72, 0xB7, 0xE9, 0x0C, 0xF5, 0xA0, 0x61, 0x94, 0x01, 0xB2, 0x37, 0x00,
+                    0x45, 0x6C, 0x43, 0x2E, 0x29, 0x4A,
+                ],
+            ),
+            // NTLM
+            (
+                &[
+                    0x5E, 0x8B, 0xF3, 0x07, 0x1C, 0x1E, 0xB2, 0x78, 0x29, 0x3C, 0x25, 0xFE, 0x09,
+                    0x6B, 0x0D, 0x41,
+                ],
+                [
+                    0x14, 0x71, 0x3A, 0xBE, 0xE6, 0x4F, 0xF9, 0x3A, 0x2D, 0x81, 0x1A, 0x8A, 0x39,
+                    0xA9, 0xB5, 0x4A, 0x76, 0xD4, 0x1A, 0xA8, 0x94, 0xE6, 0x3F, 0xEA, 0x2A, 0x70,
+                    0x51, 0x41, 0x42, 0x86, 0x76, 0x39, 0xE5, 0x3E, 0x25, 0xA4, 0xA2, 0x4B, 0xB6,
+                    0x19, 0x87, 0x11, 0x4B, 0xC2, 0x85, 0x53, 0xBE, 0xCB, 0x7B, 0xF6, 0x69, 0x9C,
+                    0x2B, 0x85, 0x02, 0xB5, 0x55, 0xE3, 0x34, 0xE6, 0xD0, 0x17, 0x4A, 0xC1,
+                ],
+                [
+                    0x16, 0xFE, 0xB3, 0x82, 0xC7, 0x42, 0x45, 0xEF, 0xE6, 0xAB, 0x73, 0xF8, 0x84,
+                    0xCE, 0xA6, 0xDB, 0x5C, 0x26, 0xFB, 0x92, 0x08, 0x72, 0x28, 0xDE, 0x22, 0xCE,
+                    0xE3, 0x88, 0x36, 0x68, 0xBF, 0xC3,
+                ],
+                [
+                    0xB7, 0x55, 0x0E, 0x7A, 0x50, 0x8A, 0x36, 0x6B, 0xE8, 0x19, 0x05, 0xBC, 0xC7,
+                    0x8D, 0x72, 0xEB, 0xDE, 0x69, 0x3D, 0x7E, 0x82, 0xEB, 0xC1, 0x1D, 0xB4, 0xDD,
+                    0x05, 0x1A, 0x56, 0x0A, 0xF9, 0xCE,
+                ],
+            ),
+        ];
+        for (full_session_key, preauth_hash, c2s_key, s2c_key) in cases {
+            let d = KeyDeriver::new(full_session_key);
+            let k = d
+                .derive::<Aes256>(b"SMBC2SCipherKey\x00", &preauth_hash)
+                .unwrap();
+            assert_eq!(k, c2s_key);
+            let k = d
+                .derive::<Aes256>(b"SMBS2CCipherKey\x00", &preauth_hash)
+                .unwrap();
+            assert_eq!(k, s2c_key);
+        }
     }
 }

@@ -28,8 +28,18 @@ pub(crate) trait Authenticator {
     /// once it processes the server's AP-REP.
     fn has_session_key(&self) -> crate::Result<bool>;
 
-    /// The session key. Only final once [`Self::authentication_completed`].
-    fn session_key(&self) -> crate::Result<KeyToDerive>;
+    /// The whole key that the mechanism produced (`Session.FullSessionKey`, MS-SMB2
+    /// 3.2.5.3.1): 16 bytes with NTLM, 32 with Kerberos and AES-256. Only final once
+    /// [`Self::authentication_completed`].
+    fn full_session_key(&self) -> crate::Result<Vec<u8>>;
+
+    /// The start of [`Self::full_session_key`] (`Session.SessionKey`, MS-SMB2 3.2.5.3.1).
+    fn session_key(&self) -> crate::Result<KeyToDerive> {
+        self.full_session_key()?
+            .first_chunk()
+            .copied()
+            .ok_or_else(|| Error::InvalidState("The session key is shorter than 16 bytes.".into()))
+    }
 }
 
 /// Authenticates with NTLM or Kerberos, negotiated through SPNEGO, using [`sspi`].
@@ -241,15 +251,9 @@ impl Authenticator for SspiAuthenticator {
         }
     }
 
-    fn session_key(&self) -> crate::Result<KeyToDerive> {
-        // Use the first 16 bytes of the session key.
+    fn full_session_key(&self) -> crate::Result<Vec<u8>> {
         let key_info = self.ssp.query_context_session_key()?;
-        key_info
-            .session_key
-            .expose_secret()
-            .first_chunk::<16>()
-            .copied()
-            .ok_or_else(|| Error::InvalidState("SSPI session key is shorter than 16 bytes.".into()))
+        Ok(key_info.session_key.expose_secret().to_vec())
     }
 }
 

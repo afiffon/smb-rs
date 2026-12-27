@@ -571,7 +571,9 @@ pub(crate) mod tests {
         info: &ConnectionInfo,
     ) -> Arc<RwLock<SessionAndChannel>> {
         let mut session = SessionInfo::new(session_id);
-        session.setup(&SESSION_KEY, &None, info).unwrap();
+        session
+            .setup(&SESSION_KEY, &SESSION_KEY, &None, info)
+            .unwrap();
         session.ready(flags, info).unwrap();
         Arc::new(RwLock::new(SessionAndChannel::new(
             session_id,
@@ -598,7 +600,9 @@ pub(crate) mod tests {
         info: &ConnectionInfo,
     ) -> Arc<RwLock<SessionAndChannel>> {
         let mut session = SessionInfo::new(session_id);
-        session.setup(&SESSION_KEY, &None, info).unwrap();
+        session
+            .setup(&SESSION_KEY, &SESSION_KEY, &None, info)
+            .unwrap();
         session.ready(flags, info).unwrap();
         let mut session = SessionAndChannel::new(session_id, Arc::new(RwLock::new(session)));
         session.set_channel(ChannelInfo::new(1, &SESSION_KEY, &None, info).unwrap());
@@ -614,7 +618,7 @@ pub(crate) mod tests {
         plain: Vec<u8>,
     ) -> Vec<u8> {
         // MS-SMB2 3.2.5.3.1: Session.DecryptionKey for SMB 3.0.x.
-        let key = kbkdf_hmacsha256(
+        let key = kbkdf_hmacsha256::<aes::Aes128>(
             &SESSION_KEY,
             info.dialect.s2c_encrypt_key_derive_label(),
             b"ServerOut\x00",
@@ -678,7 +682,7 @@ pub(crate) mod tests {
         let mut raw = transformer.transform_outgoing(request).await.unwrap();
         let encrypted = EncryptedMessage::read_le(&mut Cursor::new(raw.consolidate())).unwrap();
         // MS-SMB2 3.2.5.3.1: Session.EncryptionKey for SMB 3.0.x.
-        let key = kbkdf_hmacsha256(
+        let key = kbkdf_hmacsha256::<aes::Aes128>(
             &SESSION_KEY,
             info.dialect.c2s_encrypt_key_derive_label(),
             b"ServerIn \x00",
