@@ -11,7 +11,7 @@ use std::time::Duration;
 use smb::connection::{AuthMethodsConfig, EncryptionMode, MultiChannelConfig, SigningMode};
 use smb::rpc::ndr::NdrSyntaxes;
 use smb::transport::config::TransportConfig;
-use smb::{ClientConfig, ConnectionConfig, Dialect, Guid};
+use smb::{ClientConfig, ConnectionConfig, Dialect, EncryptionCipher, Guid};
 
 #[test]
 fn client_config_api() {
@@ -55,6 +55,7 @@ fn connection_config_api() {
     assert_eq!(c.min_dialect(), None);
     assert_eq!(c.max_dialect(), None);
     assert_eq!(c.encryption_mode(), EncryptionMode::Allowed);
+    assert_eq!(c.encryption_ciphers(), &None);
     // Both modes are ordered from least to most strict.
     assert!(EncryptionMode::Disabled < EncryptionMode::Allowed);
     assert!(EncryptionMode::Allowed < EncryptionMode::Required);
@@ -90,6 +91,8 @@ fn connection_config_api() {
     let _: &mut ConnectionConfig = c.set_max_dialect(None);
     let _: EncryptionMode = c.encryption_mode();
     let _: &mut ConnectionConfig = c.set_encryption_mode(EncryptionMode::Required);
+    let _: &Option<Vec<EncryptionCipher>> = c.encryption_ciphers();
+    let _: &mut ConnectionConfig = c.set_encryption_ciphers(Some(vec![]));
     let _: SigningMode = c.signing_mode();
     let _: &mut ConnectionConfig = c.set_signing_mode(SigningMode::Enabled);
     let _: bool = c.compression();
@@ -126,6 +129,7 @@ fn connection_config_api() {
         .with_min_dialect(Some(Dialect::Smb0202))
         .with_max_dialect(Some(Dialect::MAX))
         .with_encryption_mode(EncryptionMode::Allowed)
+        .with_encryption_ciphers(None)
         .with_signing_mode(SigningMode::Required)
         .with_compression(false)
         .with_multichannel(MultiChannelConfig::Disabled)

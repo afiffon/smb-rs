@@ -180,8 +180,8 @@ impl SessionAlgosFactory {
             EncryptionCipher::Aes128Ccm
         };
 
-        // Check if the cipher is supported in the current build.
-        if !crate::crypto::ENCRYPTING_ALGOS.contains(&cipher) {
+        // Check if the config and the current build allow the cipher.
+        if !info.config.allowed_ciphers().contains(&cipher) {
             return Ok(None);
         }
 
