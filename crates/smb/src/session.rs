@@ -4,22 +4,23 @@
 //! including encryption and signing of messages.
 
 use crate::UncPath;
+use crate::connection::SigningMode;
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::{PreauthHashState, PreauthHashValue};
 use crate::connection::worker::Worker;
 use crate::error::BindRejection;
 use crate::{
-    Error,
+    Error, SecurityPolicyError, SecurityViolation,
     connection::ConnectionMessageHandler,
     crypto::KeyToDerive,
     msg_handler::{
         HandlerReference, IncomingMessage, MessageHandler, OutgoingMessage, ReceiveOptions,
-        SendMessageResult,
+        SendMessageResult, UNSOLICITED_MESSAGE_ID,
     },
     sync_helpers::*,
     tree::Tree,
 };
-use smb_msg::{Notification, ResponseContent, Status, session_setup::*};
+use smb_msg::{Command, Notification, RequestContent, ResponseContent, Status, session_setup::*};
 use smb_transport::IoVec;
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -111,6 +112,10 @@ impl Session {
                 },
             ));
         }
+        // A binding request is always signed; `SigningMode::Disabled` never signs it.
+        if conn_info.config.signing_mode == SigningMode::Disabled {
+            return Err(SecurityPolicyError::BindingRequiresSigning.into());
+        }
 
         {
             let primary_session_state = self.handler.session_state().read().await?;
@@ -120,7 +125,7 @@ impl Session {
                     "Cannot bind session that is not ready.".to_string(),
                 ));
             }
-            if session.allow_unsigned()? {
+            if session.is_guest_or_null()? {
                 return Err(Error::SessionBindRejected(
                     BindRejection::GuestOrAnonymousSession,
                 ));
@@ -157,7 +162,7 @@ impl Session {
         Ok(new_channel_id)
     }
 
-    async fn _common_setup<T>(mut session_setup: SessionSetup<'_, T>) -> crate::Result<Channel>
+    async fn _common_setup<T>(mut session_setup: SessionSetup<T>) -> crate::Result<Channel>
     where
         T: SessionSetupProperties,
     {
@@ -167,7 +172,7 @@ impl Session {
             let session = setup_result.read().await?;
             let session = session.session.read().await?;
             log::debug!("Session setup complete.");
-            if session.allow_unsigned()? {
+            if session.is_guest_or_null()? {
                 log::debug!("Session is guest/anonymous.");
             }
         };
@@ -243,6 +248,11 @@ pub(crate) struct SessionMessageHandler {
 
 #[maybe_async(AFIT)]
 impl SessionMessageHandler {
+    /// The session's state, shared by all of its channels.
+    pub(crate) fn session_state(&self) -> &Arc<RwLock<SessionAndChannel>> {
+        self.primary_channel.session_state()
+    }
+
     pub fn new(primary_channel: HandlerReference<ChannelMessageHandler>) -> Self {
         let session_id = primary_channel.session_id();
         let primary_channel_id = primary_channel.channel_id();

@@ -2,20 +2,103 @@
 
 use std::time::Duration;
 
-use smb_msg::Dialect;
+use smb_msg::{Dialect, NegotiateSecurityMode, SessionSecurityMode};
 use smb_transport::config::*;
+
+use crate::SecurityPolicyError;
 
 /// Specifies the encryption mode for the connection.
 /// Use this as part of the [ConnectionConfig] to specify the encryption mode for the connection.
+///
+/// The modes are ordered from least to most strict, like [`SigningMode`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EncryptionMode {
+    /// Encryption is disabled, server might fail the connection if it requires encryption.
+    Disabled,
     /// Encryption is allowed but not required, it's up to the server to decide.
     #[default]
     Allowed,
     /// Encryption is required, and connection will fail if the server does not support it.
     Required,
-    /// Encryption is disabled, server might fail the connection if it requires encryption.
+}
+
+/// Specifies the signing policy for sessions on the connection.
+/// Use this as part of the [ConnectionConfig].
+///
+/// The modes are ordered from least to most strict. The mode decides whether ordinary
+/// session traffic is signed (`Session.SigningRequired`, MS-SMB2 3.2.5.3.1). Some
+/// messages are signed or verified whatever the mode, because MS-SMB2 requires it:
+/// - on SMB 3.1.1, a TREE_CONNECT request on a session that is not guest, anonymous or
+///   encrypted (3.2.4.2.4). [`SigningMode::Disabled`] never signs, so it can't use
+///   SMB 3.1.1;
+/// - the server's final SESSION_SETUP response of a session that is not guest or
+///   anonymous, which the client verifies (3.2.5.3.1 requires it on SMB 3.1.1; this
+///   client checks it on every dialect, and servers always sign it);
+/// - a session binding request, for multichannel (the server rejects an unsigned one, 3.3.5.5), except in
+///   [`SigningMode::Disabled`], which refuses binding instead.
+///
+/// So every session that gets keys needs a signer in the build: see the `sign_*` features.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum SigningMode {
+    /// Never sign: like [`SigningMode::Enabled`], except that where `Enabled` would sign,
+    /// the client refuses instead:
+    /// - SMB 3.1.1 can't be used unsigned (MS-SMB2 3.2.4.2.4 signs its TREE_CONNECT), so
+    ///   [`ConnectionConfig::validate`] requires [`ConnectionConfig::max_dialect`] to be
+    ///   [`Dialect::Smb0302`] or lower
+    ///   ([`SecurityPolicyError::SigningDisabledNeedsOlderDialect`]). Set it yourself:
+    ///   the client doesn't lower the dialect for you;
+    /// - session setup fails, before any credentials are sent, if the server requires
+    ///   signing ([`SecurityPolicyError::ServerRequiresSigning`]);
+    /// - session binding and multichannel are refused
+    ///   ([`SecurityPolicyError::BindingRequiresSigning`]), in
+    ///   [`ConnectionConfig::validate`] and when binding.
+    ///
+    /// The client still verifies the server's signed final SESSION_SETUP response.
     Disabled,
+    /// Sign only when the server requires it. This is the MS-SMB2 client default
+    /// (`RequireMessageSigning` is FALSE). Guest and anonymous sessions are allowed, unsigned.
+    Enabled,
+    /// Sign every authenticated session, whether or not the server requires it.
+    /// Guest and anonymous sessions are allowed, unsigned.
+    RequiredUnlessGuest,
+    /// Sign every session, and reject guest and anonymous sessions.
+    /// The client also tells the server that it requires signing (`SIGNING_REQUIRED`).
+    #[default]
+    Required,
+}
+
+impl SigningMode {
+    /// The `SecurityMode` the client sends in a NEGOTIATE request (MS-SMB2 3.2.4.2.2.2).
+    ///
+    /// `SIGNING_ENABLED` is set whenever the build can sign (`can_sign`), in every mode:
+    /// the spec sets it whenever `RequireMessageSigning` is FALSE. `SIGNING_REQUIRED` is
+    /// `RequireMessageSigning`, which only [`SigningMode::Required`] sets. Without a
+    /// signer, the client claims neither.
+    pub(crate) fn negotiate_security_mode(self, can_sign: bool) -> NegotiateSecurityMode {
+        NegotiateSecurityMode::new()
+            .with_signing_enabled(can_sign)
+            .with_signing_required(can_sign && self.requires_message_signing())
+    }
+
+    /// The `SecurityMode` the client sends in a SESSION_SETUP request (MS-SMB2 3.2.4.2.3),
+    /// with the same bits as [`Self::negotiate_security_mode`].
+    pub(crate) fn session_setup_security_mode(self, can_sign: bool) -> SessionSecurityMode {
+        SessionSecurityMode::new()
+            .with_signing_enabled(can_sign)
+            .with_signing_required(can_sign && self.requires_message_signing())
+    }
+
+    /// The spec's `Client.RequireMessageSigning` (MS-SMB2 3.2.1.1).
+    fn requires_message_signing(self) -> bool {
+        self == SigningMode::Required
+    }
+
+    /// Whether this mode signs every authenticated session, whatever the server requires,
+    /// so the build must have a signer.
+    fn always_signs(self) -> bool {
+        self >= SigningMode::RequiredUnlessGuest
+    }
 }
 
 /// Controls POSIX extension negotiation. Individual opens still opt in through their arguments.
@@ -161,9 +244,10 @@ pub struct ConnectionConfig {
     #[getset(get_copy = "pub")]
     pub(crate) encryption_mode: EncryptionMode,
 
-    /// Sets whether signing may be skipped for guest or anonymous access.
+    /// Sets the signing policy for sessions on the connection.
+    /// See [SigningMode] for more information.
     #[getset(get_copy = "pub")]
-    pub(crate) allow_unsigned_guest_access: bool,
+    pub(crate) signing_mode: SigningMode,
 
     /// Whether to enable compression, if supported by the server and specified connection dialects.
     /// Disabled by default.
@@ -235,7 +319,7 @@ impl Default for ConnectionConfig {
             min_dialect: None,
             max_dialect: None,
             encryption_mode: EncryptionMode::default(),
-            allow_unsigned_guest_access: false,
+            signing_mode: SigningMode::default(),
             compression: false,
             #[cfg(feature = "posix")]
             posix_extension_mode: PosixExtensionMode::default(),
@@ -290,6 +374,31 @@ impl ConnectionConfig {
                 "Default transaction size cannot be zero".to_string(),
             ));
         }
+        self._validate_signing(!crate::crypto::SIGNING_ALGOS.is_empty())
+    }
+
+    /// Validates the signing mode against what the build can sign (`can_sign`: whether any
+    /// signing algorithm is compiled in). Whether the negotiated dialect's algorithm is
+    /// compiled in is checked before session setup, once the dialect is known.
+    fn _validate_signing(&self, can_sign: bool) -> crate::Result<()> {
+        // A session binding request is always signed, so multichannel needs signing too.
+        if self.multichannel.is_enabled() && self.signing_mode == SigningMode::Disabled {
+            return Err(SecurityPolicyError::BindingRequiresSigning.into());
+        }
+        // An SMB 3.1.1 session that is not guest, anonymous or encrypted signs its
+        // TREE_CONNECT (MS-SMB2 3.2.4.2.4), so a client that never signs can't use 3.1.1.
+        // The user lowers the dialect; the client doesn't do it for them.
+        if self.signing_mode == SigningMode::Disabled
+            && !self.max_dialect.is_some_and(|max| max < Dialect::Smb0311)
+        {
+            return Err(SecurityPolicyError::SigningDisabledNeedsOlderDialect {
+                max_dialect: self.max_dialect,
+            }
+            .into());
+        }
+        if (self.signing_mode.always_signs() || self.multichannel.is_enabled()) && !can_sign {
+            return Err(SecurityPolicyError::SigningUnavailable { algorithm: None }.into());
+        }
         Ok(())
     }
 
@@ -337,6 +446,48 @@ impl ConnectionConfig {
         self
     }
 
+    /// Returns whether guest and anonymous sessions may be unsigned: true for every
+    /// [`SigningMode`] below [`SigningMode::Required`].
+    #[deprecated(
+        since = "0.14.0",
+        note = "use `signing_mode()`; `true` corresponds to `SigningMode::RequiredUnlessGuest` or weaker"
+    )]
+    pub fn allow_unsigned_guest_access(&self) -> bool {
+        self.signing_mode < SigningMode::Required
+    }
+
+    /// Sets [`SigningMode::RequiredUnlessGuest`] when `value` is true, and
+    /// [`SigningMode::Required`] otherwise.
+    #[deprecated(
+        since = "0.14.0",
+        note = "use `set_signing_mode()`: `true` is `SigningMode::RequiredUnlessGuest`, `false` is `SigningMode::Required`"
+    )]
+    pub fn set_allow_unsigned_guest_access(&mut self, value: bool) -> &mut Self {
+        self.signing_mode = Self::_signing_mode_for_unsigned_guest(value);
+        self
+    }
+
+    /// Sets [`SigningMode::RequiredUnlessGuest`] when `value` is true, and
+    /// [`SigningMode::Required`] otherwise.
+    #[deprecated(
+        since = "0.14.0",
+        note = "use `with_signing_mode()`: `true` is `SigningMode::RequiredUnlessGuest`, `false` is `SigningMode::Required`"
+    )]
+    pub fn with_allow_unsigned_guest_access(mut self, value: bool) -> Self {
+        self.signing_mode = Self::_signing_mode_for_unsigned_guest(value);
+        self
+    }
+
+    /// The [`SigningMode`] that matches the old `allow_unsigned_guest_access` value:
+    /// `true` signed every authenticated session and allowed unsigned guests.
+    fn _signing_mode_for_unsigned_guest(allow: bool) -> SigningMode {
+        if allow {
+            SigningMode::RequiredUnlessGuest
+        } else {
+            SigningMode::Required
+        }
+    }
+
     /// Returns whether compression is enabled.
     #[deprecated(since = "0.14.0", note = "use `compression()`")]
     pub fn compression_enabled(&self) -> bool {
@@ -358,10 +509,106 @@ impl ConnectionConfig {
     }
 }
 
-#[cfg(all(test, feature = "posix"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A mode that signs every authenticated session needs a signing algorithm in the
+    /// build; the others are checked against the negotiated dialect at session setup.
+    /// `Disabled` refuses multichannel, since binding is always signed (MS-SMB2 3.3.5.5),
+    /// and multichannel needs a signing algorithm in the build in every mode.
+    #[test]
+    fn validate_rejects_multichannel_without_signing() {
+        use SigningMode::*;
+        let refusal = |config: &ConnectionConfig, can_sign| match config._validate_signing(can_sign)
+        {
+            Ok(()) => None,
+            Err(crate::Error::SecurityPolicy(refusal)) => Some(refusal),
+            Err(e) => panic!("unexpected error {e}"),
+        };
+        for mode in [Disabled, Enabled, RequiredUnlessGuest, Required] {
+            let config = ConnectionConfig::default()
+                .with_signing_mode(mode)
+                .with_max_dialect(Some(Dialect::Smb0302))
+                .with_multichannel(MultiChannelConfig::Always);
+            let expected =
+                (mode == Disabled).then_some(SecurityPolicyError::BindingRequiresSigning);
+            assert_eq!(refusal(&config, true), expected, "{mode:?}");
+            let expected = expected.or(Some(SecurityPolicyError::SigningUnavailable {
+                algorithm: None,
+            }));
+            assert_eq!(refusal(&config, false), expected, "{mode:?}");
+            // Without multichannel, `Disabled` is fine.
+            let single = config.with_multichannel(MultiChannelConfig::Disabled);
+            assert_eq!(refusal(&single, true), None, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_signing_modes_the_build_cannot_sign() {
+        use SigningMode::*;
+        for (mode, needs_signing) in [
+            (Disabled, false),
+            (Enabled, false),
+            (RequiredUnlessGuest, true),
+            (Required, true),
+        ] {
+            let config = ConnectionConfig::default()
+                .with_signing_mode(mode)
+                .with_max_dialect(Some(Dialect::Smb0302));
+            assert!(config._validate_signing(true).is_ok(), "{mode:?}");
+            let actual = config._validate_signing(false);
+            if needs_signing {
+                assert!(
+                    matches!(
+                        actual,
+                        Err(crate::Error::SecurityPolicy(
+                            SecurityPolicyError::SigningUnavailable { algorithm: None }
+                        ))
+                    ),
+                    "{mode:?}: {actual:?}"
+                );
+            } else {
+                assert!(actual.is_ok(), "{mode:?}: {actual:?}");
+            }
+        }
+    }
+
+    /// `SigningMode::Disabled` never signs, so it needs `max_dialect` below SMB 3.1.1,
+    /// whose TREE_CONNECT is signed (MS-SMB2 3.2.4.2.4). The other modes allow every
+    /// dialect. `Disabled` used to be accepted on 3.1.1 and still signed that request.
+    #[test]
+    fn validate_rejects_disabled_signing_on_smb311() {
+        use SigningMode::*;
+        let refused = |max_dialect| {
+            Some(SecurityPolicyError::SigningDisabledNeedsOlderDialect { max_dialect })
+        };
+        #[rustfmt::skip]
+        let cases = [
+            // mode, max dialect, expected
+            (Disabled, None, refused(None)),
+            (Disabled, Some(Dialect::Smb0311), refused(Some(Dialect::Smb0311))),
+            (Disabled, Some(Dialect::Smb0302), None),
+            (Disabled, Some(Dialect::Smb021), None),
+            (Enabled, None, None),
+            (Enabled, Some(Dialect::Smb0311), None),
+            (Required, None, None),
+        ];
+        for (mode, max_dialect, expected) in cases {
+            let config = ConnectionConfig::default()
+                .with_signing_mode(mode)
+                .with_max_dialect(max_dialect);
+            // As if the build could sign: `validate()` refuses `Required` without a signer.
+            let actual = match config._validate_signing(true) {
+                Ok(()) => None,
+                Err(crate::Error::SecurityPolicy(refusal)) => Some(refusal),
+                Err(e) => panic!("{mode:?}, {max_dialect:?}: unexpected error {e}"),
+            };
+            assert_eq!(actual, expected, "{mode:?}, {max_dialect:?}");
+        }
+    }
+
+    #[cfg(feature = "posix")]
     #[test]
     fn required_posix_checks_dialect() {
         let mut config = ConnectionConfig {

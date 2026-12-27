@@ -7,11 +7,11 @@ use std::ops::{Deref, DerefMut};
 /// An opened file on the server.
 ///
 /// # [std::io] Support
-/// The [File] struct also supports the [Read][std::io::Read] and [Write][std::io::Write] traits.
+/// The [File] struct also supports the [`std::io::Read`] and [`std::io::Write`] traits.
 /// Note that both of these traits are blocking, and will block the current thread until the operation is complete.
 /// Use [File::read_block] and [File::write_block] for non-blocking operations.
-/// The [File] struct also implements the [Seek][std::io::Seek] trait.
-/// This allows you to seek to a specific position in the file, combined with the [Read][std::io::Read] and [Write][std::io::Write] traits.
+/// The [File] struct also implements the [`std::io::Seek`] trait.
+/// This allows you to seek to a specific position in the file, combined with the [`std::io::Read`] and [`std::io::Write`] traits.
 /// Using any of the implemented [std::io] traits mentioned above should have no effect on calling the other, non-blocking methods.
 /// Since we would NOT like to call a tokio task from a blocking context, these traits are **NOT** implemented in the async context!
 ///
@@ -170,6 +170,10 @@ impl File {
     /// * `pos` - The offset in the file to write to. POSIX append-only opens require `File::POSIX_WRITE_TO_END_OF_FILE`.
     /// # Returns
     /// The number of bytes written.
+    ///
+    /// In the `async` model, dropping this future doesn't tell whether the data was written: the
+    /// server may still write it. See
+    /// [Dropping a future](crate::docs::threading_models#dropping-a-future-async).
     pub async fn write_block_zc(
         &self,
         buf: Arc<[u8]>,

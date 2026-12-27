@@ -14,6 +14,142 @@ pub enum TimedOutTask {
     ReceiveNextMessage,
 }
 
+/// The server broke an SMB signing or encryption rule: a message that should be
+/// protected isn't, or its protection doesn't check out.
+///
+/// The connection can no longer be trusted, so by default the client drops it on every
+/// violation: the request that saw it, every pending request, and every later call on the
+/// connection fail with [`Error::SecurityViolation`].
+///
+/// With the `minimal-security-checks` feature, the client drops the connection only where
+/// MS-SMB2 requires it, the encrypted-message checks of 3.2.5.1.1.1. Other violations
+/// discard the message and fail only the request it answers (3.2.5.1.3).
+///
+/// A refusal by the client's own configuration is a [`SecurityPolicyError`] instead.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SecurityViolation {
+    /// A message that must be signed or encrypted was neither (MS-SMB2 3.2.5.1.3).
+    #[error("{command} message is neither signed nor encrypted, but must be")]
+    UnsignedMessage { command: Command },
+    /// A plaintext message arrived on a session that encrypts (`Session.EncryptData`).
+    #[error("{command} message is not encrypted, but the session encrypts")]
+    UnencryptedMessage { command: Command },
+    /// A signed message's signature doesn't match its contents (MS-SMB2 3.2.5.1.3).
+    #[error("{command} message {message_id} has an invalid signature")]
+    InvalidSignature { command: Command, message_id: u64 },
+    /// An encrypted message names a session this connection doesn't have (MS-SMB2 3.2.5.1.1.1).
+    #[error("encrypted message for unknown session {session_id:#x}")]
+    UnknownEncryptedSession { session_id: u64 },
+    /// An encrypted message failed to decrypt or authenticate (MS-SMB2 3.2.5.1.1.1).
+    #[error("encrypted message for session {session_id:#x} failed to decrypt")]
+    DecryptionFailed { session_id: u64 },
+    /// A decrypted message's session differs from its transform header's (MS-SMB2 3.2.5.1.1.1).
+    #[error(
+        "decrypted message session {inner:#x} differs from its transform header session {outer:#x}"
+    )]
+    EncryptedSessionIdMismatch { outer: u64, inner: u64 },
+    /// A SESSION_SETUP response arrived on an established session outside a session
+    /// binding. The client doesn't reauthenticate, so it sent no request this answers.
+    #[error("SESSION_SETUP response on an established session that is not binding a channel")]
+    UnexpectedSessionSetupResponse,
+}
+
+impl SecurityViolation {
+    /// Whether the client should drop the connection on this violation.
+    ///
+    /// Always, unless the `minimal-security-checks` feature is enabled. Then only for the
+    /// violations MS-SMB2 3.2.5.1.1.1 needs a disconnect for; the others fail only the
+    /// message or operation they concern.
+    pub(crate) fn should_disconnect(&self) -> bool {
+        !cfg!(feature = "minimal-security-checks") || self.spec_requires_disconnect()
+    }
+
+    /// Whether MS-SMB2 requires the client to disconnect on this violation (3.2.5.1.1.1).
+    fn spec_requires_disconnect(&self) -> bool {
+        matches!(
+            self,
+            Self::UnknownEncryptedSession { .. }
+                | Self::DecryptionFailed { .. }
+                | Self::EncryptedSessionIdMismatch { .. }
+        )
+    }
+}
+
+/// The client refused a connection, session or operation because of its
+/// [`SigningMode`][crate::connection::SigningMode] or
+/// [`EncryptionMode`][crate::connection::EncryptionMode], or because this build can't sign
+/// or encrypt: the server did nothing wrong, but what it offers doesn't meet the configured
+/// policy. The client never drops the connection for these.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SecurityPolicyError {
+    /// Signing is needed, but the signing algorithm isn't compiled in: enable the matching
+    /// `sign_*` feature. `algorithm` is the one the connection signs with, or `None` when
+    /// the configuration needs signing and the build has no signing algorithm at all.
+    #[error(
+        "signing is needed, but {} is not compiled in",
+        match algorithm {
+            Some(algorithm) => format!("the {algorithm:?} signing algorithm"),
+            None => "any signing algorithm".to_string(),
+        }
+    )]
+    SigningUnavailable {
+        algorithm: Option<smb_msg::SigningAlgorithmId>,
+    },
+    /// The server requires signing, but [`SigningMode::Disabled`][crate::connection::SigningMode::Disabled]
+    /// is configured.
+    #[error("the server requires signing, but signing is disabled")]
+    ServerRequiresSigning,
+    /// The server set up a guest or anonymous session, which cannot be signed, but
+    /// [`SigningMode::Required`][crate::connection::SigningMode::Required] is configured.
+    #[error("guest or anonymous session cannot satisfy the required signing")]
+    GuestSessionRejected,
+    /// Binding a session to another channel (multichannel) needs a signed request
+    /// (MS-SMB2 3.3.5.5), but
+    /// [`SigningMode::Disabled`][crate::connection::SigningMode::Disabled] is configured.
+    #[error("session binding (multichannel) must be signed, but signing is disabled")]
+    BindingRequiresSigning,
+    /// [`SigningMode::Disabled`][crate::connection::SigningMode::Disabled] is configured,
+    /// but [`ConnectionConfig::max_dialect`][crate::ConnectionConfig::max_dialect] allows
+    /// SMB 3.1.1, which can't be used unsigned: an authenticated 3.1.1 session signs its
+    /// TREE_CONNECT (MS-SMB2 3.2.4.2.4). Set `max_dialect` to
+    /// [`Dialect::Smb0302`] or lower, or use
+    /// [`SigningMode::Enabled`][crate::connection::SigningMode::Enabled]. `max_dialect` is
+    /// the configured value; the client doesn't change it.
+    #[error(
+        "signing is disabled, but the maximum dialect ({max_dialect:?}) allows SMB 3.1.1, which can't be used unsigned: set max_dialect to Smb0302 or lower"
+    )]
+    SigningDisabledNeedsOlderDialect {
+        max_dialect: Option<smb_msg::Dialect>,
+    },
+    /// [`EncryptionMode::Required`][crate::connection::EncryptionMode::Required] is
+    /// configured, but the server negotiated no encryption: no cipher in its SMB 3.1.1
+    /// NEGOTIATE response, or no `SMB2_GLOBAL_CAP_ENCRYPTION` on SMB 3.0 and 3.0.2
+    /// (MS-SMB2 3.2.5.2).
+    #[error("encryption is required, but the server negotiated no encryption")]
+    ServerCannotEncrypt,
+    /// The share requires encryption (`SMB2_SHAREFLAG_ENCRYPT_DATA`), but
+    /// [`EncryptionMode::Disabled`][crate::connection::EncryptionMode::Disabled] is
+    /// configured.
+    #[error("the share requires encryption, but encryption is disabled")]
+    ServerRequiresEncryption,
+    /// A session must be encrypted, because the server requires it (`ENCRYPT_DATA`) or
+    /// the config does
+    /// ([`EncryptionMode::Required`][crate::connection::EncryptionMode::Required]), but
+    /// the client can't encrypt it: it is a guest or anonymous session, which is never
+    /// encrypted (MS-SMB2 3.2.4.1.8), or the client has no cipher for it (none was
+    /// negotiated, none is compiled in, or the config disables encryption). The client
+    /// fails instead of sending plaintext.
+    #[error(
+        "session must be encrypted (server requires it: {server_requires}, config requires it: {config_requires}), but it can't be: a guest or anonymous session, or no cipher available"
+    )]
+    EncryptionUnavailable {
+        server_requires: bool,
+        config_requires: bool,
+    },
+}
+
 /// Why a session can't be bound to a new connection, in [`Error::SessionBindRejected`].
 ///
 /// Each is a condition on which the server fails a binding SESSION_SETUP
@@ -84,8 +220,14 @@ pub enum Error {
     #[error("Negotiation error: {0}")]
     NegotiationError(String),
 
-    #[error("Signature verification failed!")]
-    SignatureVerificationFailed,
+    /// The server broke a signing or encryption rule. See [`SecurityViolation`] for
+    /// when this drops the connection.
+    #[error("Security violation: {0}")]
+    SecurityViolation(#[from] SecurityViolation),
+    /// The client's signing or encryption policy refused a connection, session or
+    /// operation. See [`SecurityPolicyError`].
+    #[error("Security policy: {0}")]
+    SecurityPolicy(#[from] SecurityPolicyError),
     #[error("Unexpected message status: {}.", Status::try_display_as_status(*.0))]
     UnexpectedMessageStatus(u32),
     // TODO: This vs UnexpectedMessageStatus?!
@@ -197,6 +339,23 @@ pub enum Error {
     Other(&'static str),
 }
 
+impl Error {
+    /// The ID of the message this error is about, if it is about one: a message that failed
+    /// to transform, or a received message with an invalid signature. For a received
+    /// message, the worker fails only the request waiting for it. `SingleWorker` has no
+    /// waiters to pick from: it returns every error to the one caller.
+    #[cfg_attr(feature = "single_threaded", allow(dead_code))]
+    pub(crate) fn associated_msg_id(&self) -> Option<u64> {
+        match self {
+            Error::TranformFailed(e) => e.msg_id,
+            Error::SecurityViolation(SecurityViolation::InvalidSignature {
+                message_id, ..
+            }) => Some(*message_id),
+            _ => None,
+        }
+    }
+}
+
 /// The one place transport errors become [`enum@Error`]s, so callers match on the same
 /// variants whatever the transport or threading model.
 impl From<TransportError> for Error {
@@ -258,7 +417,7 @@ impl From<Error> for std::io::Error {
             | Error::BinRWError(_)
             | Error::SmbMessageError(_)
             | Error::UnexpectedMessageCommand(_)
-            | Error::SignatureVerificationFailed
+            | Error::SecurityViolation(_)
             | Error::TransportError(
                 TransportError::InvalidMessage | TransportError::ParseError(_),
             ) => ErrorKind::InvalidData,

@@ -7,6 +7,12 @@ use std::sync::{Arc, PoisonError};
 #[cfg(feature = "async")]
 use tokio_util::sync::CancellationToken;
 
+/// The MessageId of an unsolicited server message, an OPLOCK_BREAK notification or a
+/// SERVER_TO_CLIENT_NOTIFICATION (MS-SMB2 3.2.5.20): `0xFFFFFFFFFFFFFFFF`. It answers
+/// no request, so no request uses it, and the client never verifies its signature
+/// (MS-SMB2 3.2.5.1.3).
+pub(crate) const UNSOLICITED_MESSAGE_ID: u64 = u64::MAX;
+
 #[derive(Debug)]
 pub struct OutgoingMessage {
     pub message: PlainRequest,
@@ -57,6 +63,11 @@ impl OutgoingMessage {
         self
     }
 
+    pub fn with_compress(mut self, compress: bool) -> Self {
+        self.compress = compress;
+        self
+    }
+
     pub fn with_channel_id(mut self, channel_id: Option<u32>) -> Self {
         self.channel_id = channel_id;
         self
@@ -64,16 +75,34 @@ impl OutgoingMessage {
 }
 
 #[derive(Debug)]
+#[must_use = "a response that arrives after this is dropped is discarded"]
 pub struct SendMessageResult {
     // The message ID for the sent message.
     pub msg_id: u64,
     // If finalized, this is set.
     pub raw: Option<IoVec>,
+    /// Keeps the request registered with the worker. Keep this result until the response is
+    /// received: once it is dropped, a response that arrives later is discarded.
+    _in_flight: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl SendMessageResult {
     pub fn new(msg_id: u64, raw: Option<IoVec>) -> SendMessageResult {
-        SendMessageResult { msg_id, raw }
+        SendMessageResult {
+            msg_id,
+            raw,
+            _in_flight: None,
+        }
+    }
+
+    /// Ties the worker's record of the request to this result. See `_in_flight`.
+    #[cfg(not(feature = "single_threaded"))]
+    pub(crate) fn with_in_flight(
+        mut self,
+        in_flight: Box<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        self._in_flight = Some(in_flight);
+        self
     }
 }
 
