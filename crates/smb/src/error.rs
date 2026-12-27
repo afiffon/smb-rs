@@ -183,6 +183,15 @@ pub enum BindRejection {
     GuestOrAnonymousSession,
 }
 
+/// Why the client couldn't authenticate, or refused the result.
+#[derive(Error, Debug, Clone)]
+#[non_exhaustive]
+pub enum AuthenticationError {
+    /// SSPI failed. Match on [`sspi::Error::error_type`] for the reason.
+    #[error("{0}")]
+    Sspi(#[from] sspi::Error),
+}
+
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("Unexpected Message, {0}")]
@@ -238,14 +247,9 @@ pub enum Error {
     #[error("Missing permissions to perform {0}")]
     MissingPermissions(String),
 
-    /// Indicates an error sourced from the underlying authentication SSPI
-    /// (Security Support Provider Interface) library.
-    ///
-    /// SSPI is used for handling authentication mechanisms like NTLM and Kerberos.
-    ///
-    /// For more references, see the [`sspi` crate documentation][sspi]
-    #[error("Sspi error: {0}")]
-    SspiError(#[from] sspi::Error),
+    /// The client couldn't authenticate, or refused the result.
+    #[error("Authentication failed: {0}")]
+    Authentication(#[from] AuthenticationError),
 
     /// Windows' own SSPI failed to authenticate, or its result was refused.
     #[cfg(all(windows, feature = "native-auth"))]
@@ -363,6 +367,12 @@ impl Error {
 
 /// The one place transport errors become [`enum@Error`]s, so callers match on the same
 /// variants whatever the transport or threading model.
+impl From<sspi::Error> for Error {
+    fn from(error: sspi::Error) -> Self {
+        AuthenticationError::from(error).into()
+    }
+}
+
 impl From<TransportError> for Error {
     fn from(error: TransportError) -> Self {
         match error {

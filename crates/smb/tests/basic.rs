@@ -8,7 +8,7 @@ use common::{TestConstants, TestEnv, make_server_connection, use_file};
 use serial_test::serial;
 use smb::ConnectionConfig;
 use smb::connection::{EncryptionMode, SigningMode};
-use smb::{Client, ClientConfig, SecurityPolicyError, UncPath};
+use smb::{AuthenticationError, Client, ClientConfig, SecurityPolicyError, UncPath};
 use smb_msg::{Dialect, Status};
 use smb_transport::{TransportConfig, TransportError};
 
@@ -156,7 +156,7 @@ async fn do_test_basic_auth_fail() -> smb::Result<()> {
         // rather than trust its claimed LogonFailure status (MS-SMB2 3.2.5.1.3).
         smb::Error::SecurityViolation(smb::SecurityViolation::UnsignedMessage { .. }) => {}
         // With Kerberos, the KDC refuses the logon before the server sees any token.
-        smb::Error::SspiError(error) if TestEnv::is_kerberos() => {
+        smb::Error::Authentication(AuthenticationError::Sspi(error)) if TestEnv::is_kerberos() => {
             assert_eq!(error.error_type, sspi::ErrorKind::KdcInvalidRequest);
         }
         error => {

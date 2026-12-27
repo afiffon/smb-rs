@@ -469,7 +469,7 @@ mod tests {
         let result = client.next(&final_token).await;
         if server_token == ServerToken::CorruptMic {
             assert!(
-                matches!(result, Err(Error::SspiError(error)) if error.error_type == ErrorKind::MessageAltered)
+                matches!(result, Err(Error::Authentication(crate::AuthenticationError::Sspi(error))) if error.error_type == ErrorKind::MessageAltered)
             );
             assert!(!client.authentication_completed().unwrap());
         } else {

@@ -4,8 +4,6 @@ use std::fmt;
 use smb_sspi_native::WindowsCredentials;
 use sspi::AuthIdentity;
 
-use crate::Error;
-
 /// Who to log on as.
 ///
 /// Use one [`Client`][crate::Client] per identity. A client reuses its connections and shares
@@ -26,7 +24,7 @@ impl Credentials {
     /// A user name, which may be `user`, `DOMAIN\user` or `user@domain`, and a password.
     pub fn password(user_name: &str, password: String) -> crate::Result<Self> {
         Ok(Self::Password(AuthIdentity {
-            username: sspi::Username::parse(user_name).map_err(|e| Error::SspiError(e.into()))?,
+            username: sspi::Username::parse(user_name).map_err(sspi::Error::from)?,
             password: password.into(),
         }))
     }
