@@ -391,7 +391,7 @@ impl ConnectionConfig {
         let Some(ciphers) = &self.encryption_ciphers else {
             return Ok(());
         };
-        if ciphers.is_empty() {
+        if ciphers.is_empty() && !self.encryption_mode.is_disabled() {
             return Err(crate::Error::InvalidConfiguration(
                 "The list of encryption ciphers is empty; use EncryptionMode::Disabled to not encrypt"
                     .to_string(),
@@ -654,6 +654,13 @@ mod tests {
         };
         assert!(validate(None).is_ok());
         assert!(validate(Some(vec![])).is_err());
+        assert!(
+            ConnectionConfig::default()
+                .with_encryption_mode(EncryptionMode::Disabled)
+                .with_encryption_ciphers(Some(vec![]))
+                ._validate_ciphers()
+                .is_ok()
+        );
         for cipher in [
             EncryptionCipher::Aes128Ccm,
             EncryptionCipher::Aes128Gcm,

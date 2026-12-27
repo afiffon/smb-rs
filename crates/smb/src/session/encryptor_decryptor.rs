@@ -116,8 +116,10 @@ mod tests {
     use smb_transport::IoVecBuf;
 
     fn encryptor() -> MessageEncryptor {
+        let key = [0x42; 16].into();
+        let deriver = crypto::KeyDeriver::new(&key);
         MessageEncryptor::new(
-            crypto::make_encrypting_algo(EncryptionCipher::Aes128Gcm, &[0x42; 16]).unwrap(),
+            crypto::make_encrypting_algo(EncryptionCipher::Aes128Gcm, &deriver, b"", b"").unwrap(),
         )
     }
 

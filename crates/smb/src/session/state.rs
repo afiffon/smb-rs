@@ -2,17 +2,13 @@
 
 use std::sync::Arc;
 
-use aes::{Aes128, Aes256};
-use crypto_common::Key;
-
 use crate::dialects::DialectImpl;
 use crate::{SecurityPolicyError, connection::SigningMode};
 
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
 use crate::crypto::{
-    CryptoError, DerivableKey, KeyToDerive, kbkdf_hmacsha256, make_encrypting_algo,
-    make_signing_algo,
+    CryptoError, KeyDeriver, KeyToDerive, make_encrypting_algo, make_signing_algo,
 };
 use smb_msg::{Dialect, EncryptionCipher, SessionFlags, SigningAlgorithmId};
 
@@ -47,7 +43,6 @@ impl SessionAlgosFactory {
 
     pub fn new_session(
         session_key: &KeyToDerive,
-        full_session_key: &[u8],
         preauth_hash: &Option<PreauthHashValue>,
         info: &ConnectionInfo,
     ) -> crate::Result<SessionAlgos> {
@@ -62,13 +57,13 @@ impl SessionAlgosFactory {
             log::debug!(
                 "Building session algorithms for dialect {:?} with session key {:02x?} and preauth hash {:02x?}",
                 info.negotiation.dialect_rev,
-                session_key,
+                session_key.full_session_key(),
                 preauth_hash.as_ref().map(|h| h.as_ref())
             );
         }
 
         if info.negotiation.dialect_rev.is_smb3() {
-            Self::smb3xx_make_ciphers(session_key, full_session_key, preauth_hash, info)
+            Self::smb3xx_make_ciphers(session_key, preauth_hash, info)
         } else {
             Ok(SessionAlgos {
                 encryptor: None,
@@ -104,32 +99,32 @@ impl SessionAlgosFactory {
         debug_assert!(info.negotiation.dialect_rev < Dialect::Smb030);
         Ok(MessageSigner::new(make_signing_algo(
             SigningAlgorithmId::HmacSha256,
-            session_key,
+            session_key.session_key(),
         )?))
     }
 
     fn smb3xx_make_ciphers(
         session_key: &KeyToDerive,
-        full_session_key: &[u8],
         preauth_hash: &Option<PreauthHashValue>,
         info: &ConnectionInfo,
     ) -> crate::Result<SessionAlgos> {
-        let (enc, dec) = if let Some((e, d)) =
-            Self::smb3xx_make_cipher_pair(session_key, full_session_key, info, preauth_hash)?
-        {
-            (Some(e), Some(d))
-        } else {
-            // There's no matching algorithm, so no encryption/decryption.
-            // if the encryption is required, then we should fail ASAP.
-            if info.config.encryption_mode.is_required() {
-                return Err(SecurityPolicyError::EncryptionUnavailable {
-                    server_requires: false,
-                    config_requires: true,
-                }
-                .into());
+        let deriver = KeyDeriver::new(session_key);
+
+        let (enc, dec) =
+            if let Some((e, d)) = Self::smb3xx_make_cipher_pair(&deriver, info, preauth_hash)? {
+                (Some(e), Some(d))
+            } else {
+                // There's no matching algorithm, so no encryption/decryption.
+                // if the encryption is required, then we should fail ASAP.
+                if info.config.encryption_mode.is_required() {
+                    return Err(SecurityPolicyError::EncryptionUnavailable {
+                        server_requires: false,
+                        config_requires: true,
+                    }
+                    .into());
+                };
+                (None, None)
             };
-            (None, None)
-        };
 
         Ok(SessionAlgos {
             encryptor: enc,
@@ -144,7 +139,7 @@ impl SessionAlgosFactory {
         preauth_hash: &Option<PreauthHashValue>,
     ) -> Result<MessageSigner, CryptoError> {
         // Every signing algorithm takes a 128-bit key.
-        let signing_key = deriver.derive::<Aes128>(
+        let signing_key = deriver.derive::<aes::Aes128>(
             dialect.get_signing_derive_label(),
             Self::preauth_hash_or(preauth_hash, Self::NO_PREAUTH_HASH_DERIVE_SIGN_CTX),
         )?;
@@ -155,8 +150,7 @@ impl SessionAlgosFactory {
     }
 
     fn smb3xx_make_cipher_pair(
-        session_key: &KeyToDerive,
-        full_session_key: &[u8],
+        deriver: &KeyDeriver,
         info: &ConnectionInfo,
         preauth_hash: &Option<PreauthHashValue>,
     ) -> Result<Option<(MessageEncryptor, MessageDecryptor)>, CryptoError> {
@@ -185,48 +179,23 @@ impl SessionAlgosFactory {
             return Ok(None);
         }
 
-        // MS-SMB2 3.2.5.3.1: AES-256 keys come from the full session key.
-        let pair = match cipher {
-            EncryptionCipher::Aes128Ccm | EncryptionCipher::Aes128Gcm => {
-                Self::smb3xx_derive_cipher_pair::<Aes128>(
-                    &KeyDeriver::new(session_key),
-                    cipher,
-                    info,
-                    preauth_hash,
-                )?
-            }
-            EncryptionCipher::Aes256Ccm | EncryptionCipher::Aes256Gcm => {
-                Self::smb3xx_derive_cipher_pair::<Aes256>(
-                    &KeyDeriver::new(full_session_key),
-                    cipher,
-                    info,
-                    preauth_hash,
-                )?
-            }
-        };
-        Ok(Some(pair))
-    }
-
-    /// Derives both keys of `cipher`, whose key size is that of `K`.
-    fn smb3xx_derive_cipher_pair<K: DerivableKey>(
-        deriver: &KeyDeriver,
-        cipher: EncryptionCipher,
-        info: &ConnectionInfo,
-        preauth_hash: &Option<PreauthHashValue>,
-    ) -> Result<(MessageEncryptor, MessageDecryptor), CryptoError> {
-        let enc_key = deriver.derive::<K>(
+        let encrypting_algo = make_encrypting_algo(
+            cipher,
+            deriver,
             info.dialect.c2s_encrypt_key_derive_label(),
             Self::preauth_hash_or(preauth_hash, Self::NO_PREAUTH_HASH_DERIVE_ENCRYPT_C2S_CTX),
         )?;
-        let dec_key = deriver.derive::<K>(
+        let decrypting_algo = make_encrypting_algo(
+            cipher,
+            deriver,
             info.dialect.s2c_encrypt_key_derive_label(),
             Self::preauth_hash_or(preauth_hash, Self::NO_PREAUTH_HASH_DERIVE_ENCRYPT_S2C_CTX),
         )?;
 
-        Ok((
-            MessageEncryptor::new(make_encrypting_algo(cipher, &enc_key)?),
-            MessageDecryptor::new(make_encrypting_algo(cipher, &dec_key)?),
-        ))
+        Ok(Some((
+            MessageEncryptor::new(encrypting_algo),
+            MessageDecryptor::new(decrypting_algo),
+        )))
     }
 
     fn preauth_hash_or<'a>(
@@ -358,7 +327,6 @@ impl SessionInfo {
     pub fn setup(
         &mut self,
         session_key: &KeyToDerive,
-        full_session_key: &[u8],
         preauth_hash: &Option<PreauthHashValue>,
         info: &ConnectionInfo,
     ) -> crate::Result<()> {
@@ -368,8 +336,7 @@ impl SessionInfo {
             ));
         }
 
-        let algos =
-            SessionAlgosFactory::new_session(session_key, full_session_key, preauth_hash, info)?;
+        let algos = SessionAlgosFactory::new_session(session_key, preauth_hash, info)?;
         log::trace!("Session algos set up: {algos:?}");
 
         // Only a client that rejects guest sessions knows that this session will have keys.
@@ -572,32 +539,9 @@ impl SessionInfo {
     }
 }
 
-/// A helper struct for deriving SMB2 keys from a session key and preauth hash.
-///
-/// This is relevant for SMB3+ dialects.
-struct KeyDeriver<'a> {
-    session_key: &'a [u8],
-}
-
-impl<'a> KeyDeriver<'a> {
-    #[inline]
-    pub fn new(session_key: &'a [u8]) -> Self {
-        Self { session_key }
-    }
-
-    #[inline]
-    pub fn derive<K: DerivableKey>(
-        &self,
-        label: &[u8],
-        context: &[u8],
-    ) -> Result<Key<K>, CryptoError> {
-        kbkdf_hmacsha256::<K>(self.session_key, label, context)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{KeyDeriver, SessionInfo, SessionProtection};
+    use super::{KeyDeriver, KeyToDerive, SessionInfo, SessionProtection};
     use crate::{
         Error, SecurityPolicyError,
         connection::{EncryptionMode, SigningMode, transformer::tests::conn_info},
@@ -684,9 +628,7 @@ mod tests {
                 info.negotiation.server_requires_signing = server_requires_signing;
                 let mut session = SessionInfo::new(1);
                 assert!(session.should_sign().is_err(), "not set up yet");
-                session
-                    .setup(&SESSION_KEY, &SESSION_KEY, &None, &info)
-                    .unwrap();
+                session.setup(&[0x11; 16].into(), &None, &info).unwrap();
                 assert!(session.is_setting_up());
                 assert_eq!(
                     session.should_sign().unwrap(),
@@ -769,7 +711,8 @@ mod tests {
 
     #[test]
     pub fn test_key_deriver() {
-        let d = KeyDeriver::new(&SESSION_KEY);
+        let key = SESSION_KEY.into();
+        let d = KeyDeriver::new(&key);
         let k = d
             .derive::<Aes128>(b"SMBSigningKey\x00", &PREAUTH_HASH)
             .unwrap();
@@ -834,7 +777,8 @@ mod tests {
             ),
         ];
         for (full_session_key, preauth_hash, c2s_key, s2c_key) in cases {
-            let d = KeyDeriver::new(full_session_key);
+            let key = KeyToDerive::new(full_session_key.to_vec().into()).unwrap();
+            let d = KeyDeriver::new(&key);
             let k = d
                 .derive::<Aes256>(b"SMBC2SCipherKey\x00", &preauth_hash)
                 .unwrap();

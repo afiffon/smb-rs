@@ -538,7 +538,7 @@ pub(crate) mod tests {
             connection_info::{ConnectionInfo, tests::conn_info_for_test},
             preauth_hash::PreauthHashState,
         },
-        crypto::{KeyToDerive, kbkdf_hmacsha256, make_encrypting_algo},
+        crypto::{KeyDeriver, make_encrypting_algo},
         dialects::DialectImpl,
         session::{ChannelInfo, MessageEncryptor, SessionAndChannel, SessionInfo},
         sync_helpers::RwLock,
@@ -549,7 +549,7 @@ pub(crate) mod tests {
     use std::{io::Cursor, sync::Arc};
 
     /// The session key of every session built by [`ready_session`].
-    const SESSION_KEY: KeyToDerive = [0x11; 16];
+    const SESSION_KEY: [u8; 16] = [0x11; 16];
 
     /// A negotiated SMB 3.0.2 connection, whose server doesn't require signing, with the
     /// given signing mode. SMB 3.0.2 encrypts with AES-128-CCM and needs no preauth hash.
@@ -571,9 +571,7 @@ pub(crate) mod tests {
         info: &ConnectionInfo,
     ) -> Arc<RwLock<SessionAndChannel>> {
         let mut session = SessionInfo::new(session_id);
-        session
-            .setup(&SESSION_KEY, &SESSION_KEY, &None, info)
-            .unwrap();
+        session.setup(&SESSION_KEY.into(), &None, info).unwrap();
         session.ready(flags, info).unwrap();
         Arc::new(RwLock::new(SessionAndChannel::new(
             session_id,
@@ -600,12 +598,10 @@ pub(crate) mod tests {
         info: &ConnectionInfo,
     ) -> Arc<RwLock<SessionAndChannel>> {
         let mut session = SessionInfo::new(session_id);
-        session
-            .setup(&SESSION_KEY, &SESSION_KEY, &None, info)
-            .unwrap();
+        session.setup(&SESSION_KEY.into(), &None, info).unwrap();
         session.ready(flags, info).unwrap();
         let mut session = SessionAndChannel::new(session_id, Arc::new(RwLock::new(session)));
-        session.set_channel(ChannelInfo::new(1, &SESSION_KEY, &None, info).unwrap());
+        session.set_channel(ChannelInfo::new(1, &SESSION_KEY.into(), &None, info).unwrap());
         Arc::new(RwLock::new(session))
     }
 
@@ -618,13 +614,13 @@ pub(crate) mod tests {
         plain: Vec<u8>,
     ) -> Vec<u8> {
         // MS-SMB2 3.2.5.3.1: Session.DecryptionKey for SMB 3.0.x.
-        let key = kbkdf_hmacsha256::<aes::Aes128>(
-            &SESSION_KEY,
+        let algo = make_encrypting_algo(
+            EncryptionCipher::Aes128Ccm,
+            &KeyDeriver::new(&SESSION_KEY.into()),
             info.dialect.s2c_encrypt_key_derive_label(),
             b"ServerOut\x00",
         )
         .unwrap();
-        let algo = make_encrypting_algo(EncryptionCipher::Aes128Ccm, &key).unwrap();
         let mut payload = IoVec::from(plain);
         let header = MessageEncryptor::new(algo)
             .encrypt_message(&mut payload, session_id)
@@ -682,22 +678,21 @@ pub(crate) mod tests {
         let mut raw = transformer.transform_outgoing(request).await.unwrap();
         let encrypted = EncryptedMessage::read_le(&mut Cursor::new(raw.consolidate())).unwrap();
         // MS-SMB2 3.2.5.3.1: Session.EncryptionKey for SMB 3.0.x.
-        let key = kbkdf_hmacsha256::<aes::Aes128>(
-            &SESSION_KEY,
+        let mut plain = encrypted.encrypted_message;
+        make_encrypting_algo(
+            EncryptionCipher::Aes128Ccm,
+            &KeyDeriver::new(&SESSION_KEY.into()),
             info.dialect.c2s_encrypt_key_derive_label(),
             b"ServerIn \x00",
         )
+        .unwrap()
+        .decrypt(
+            &mut plain,
+            &encrypted.header.aead_bytes(),
+            &encrypted.header.nonce,
+            encrypted.header.signature,
+        )
         .unwrap();
-        let mut plain = encrypted.encrypted_message;
-        make_encrypting_algo(EncryptionCipher::Aes128Ccm, &key)
-            .unwrap()
-            .decrypt(
-                &mut plain,
-                &encrypted.header.aead_bytes(),
-                &encrypted.header.nonce,
-                encrypted.header.signature,
-            )
-            .unwrap();
         assert_eq!(&plain[..4], b"\xfeSMB", "not a plain SMB2 message inside");
         const SIGNED: u32 = 8;
         let flags = u32::from_le_bytes(plain[16..20].try_into().unwrap());

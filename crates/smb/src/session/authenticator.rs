@@ -5,7 +5,6 @@ use crate::connection::AuthMethodsConfig;
 use crate::connection::connection_info::ConnectionInfo;
 use crate::crypto::KeyToDerive;
 use maybe_async::maybe_async;
-use secrecy::ExposeSecret;
 use sspi::{
     AcquireCredentialsHandleResult, AuthIdentity, BufferType, ClientRequestFlags, CredentialUse,
     DataRepresentation, InitializeSecurityContextResult, Negotiate, SecurityBuffer, Sspi,
@@ -28,18 +27,8 @@ pub(crate) trait Authenticator {
     /// once it processes the server's AP-REP.
     fn has_session_key(&self) -> crate::Result<bool>;
 
-    /// The whole key that the mechanism produced (`Session.FullSessionKey`, MS-SMB2
-    /// 3.2.5.3.1): 16 bytes with NTLM, 32 with Kerberos and AES-256. Only final once
-    /// [`Self::authentication_completed`].
-    fn full_session_key(&self) -> crate::Result<Vec<u8>>;
-
-    /// The start of [`Self::full_session_key`] (`Session.SessionKey`, MS-SMB2 3.2.5.3.1).
-    fn session_key(&self) -> crate::Result<KeyToDerive> {
-        self.full_session_key()?
-            .first_chunk()
-            .copied()
-            .ok_or_else(|| Error::InvalidState("The session key is shorter than 16 bytes.".into()))
-    }
+    /// The session key. Only final once [`Self::authentication_completed`].
+    fn session_key(&self) -> crate::Result<KeyToDerive>;
 }
 
 /// Authenticates with NTLM or Kerberos, negotiated through SPNEGO, using [`sspi`].
@@ -251,9 +240,9 @@ impl Authenticator for SspiAuthenticator {
         }
     }
 
-    fn full_session_key(&self) -> crate::Result<Vec<u8>> {
-        let key_info = self.ssp.query_context_session_key()?;
-        Ok(key_info.session_key.expose_secret().to_vec())
+    fn session_key(&self) -> crate::Result<KeyToDerive> {
+        KeyToDerive::new(self.ssp.query_context_session_key()?.session_key)
+            .ok_or_else(|| Error::InvalidState("SSPI session key is shorter than 16 bytes.".into()))
     }
 }
 
@@ -396,7 +385,10 @@ mod tests {
                 client.authentication_completed().unwrap(),
                 server_token == ServerToken::Real
             );
-            assert_eq!(client.session_key().unwrap(), key_before_final_token);
+            assert_eq!(
+                client.session_key().unwrap().full_session_key(),
+                key_before_final_token.full_session_key()
+            );
         }
     }
 
