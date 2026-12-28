@@ -250,8 +250,11 @@ The `smb` crate builds in exactly one of three modes: `async`,
 - **New behavior is off by default.** A new protocol option is a config
   setting that defaults to disabled, checked in addition to the cargo feature.
   Prefer a mode enum (`Disabled`, `Enabled`, `Required`) over a boolean when
-  "required" is a meaningful choice (#197). `native-auth` is on by default as an
-  exception, by the maintainer's decision (#267).
+  "required" is a meaningful choice (#197). Windows' own SSPI is the default on
+  Windows as an exception, by the maintainer's decision (#267).
+- **Check an authentication's result in `Authenticator`, not per SSPI
+  implementation.** `smb-sspi-native` and `SspiRsContext` only run the exchange, so
+  a security rule can't hold for one and be missing in the other (#267).
 - **Unsafe code only in `smb-sspi-native`.** Each `unsafe` block there has a
   `SAFETY` comment. `smb` and `smb-transport` forbid unsafe code (#267).
 - **Build without optional features.** Make sure the crate builds and tests
@@ -260,7 +263,8 @@ The `smb` crate builds in exactly one of three modes: `async`,
 - **CI enables `COMMON_FEATURES` in every job that takes a feature list.**
   Add a new stable optional feature to that list in
   `.github/workflows/build.yml` and to the default in
-  `scripts/semver-checks.sh` (#217). `native-auth` isn't there yet (#267).
+  `scripts/semver-checks.sh` (#217). `sspi-rs` is an exception:
+  it would turn Windows' own SSPI off in every Windows job (#267).
 
 ## Panics and shutdown
 
@@ -359,7 +363,7 @@ The `smb` crate builds in exactly one of three modes: `async`,
   replace a dependency (for example SSPI, which needs a KDC), put the
   dependency behind a trait, and implement the double in the test module. No
   `#[cfg(test)]` fields or branches in the production type. Example:
-  `Authenticator` and `session/setup/exchange_tests.rs` (#263).
+  `SspiContext` and `session/setup/exchange_tests.rs` (#263).
 - **Watch for `maybe_async` pitfalls in tests:**
   - It does not remove `.await` inside macro arguments. Bind the result
     first: `let r = f().await; assert!(r.is_ok());`.
