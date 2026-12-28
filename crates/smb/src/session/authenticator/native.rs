@@ -159,6 +159,7 @@ mod tests {
         let credentials = WindowsCredentials::new(WindowsIdentity::CurrentUser).unwrap();
         let info = info(AuthMethodsConfig::default().with_ntlm(false));
         let mut context = NativeContext::new(&credentials, &info).unwrap();
-        assert!(context.step(&[]).await.is_err());
+        let result = context.step(&[]).await;
+        assert!(result.is_err());
     }
 }

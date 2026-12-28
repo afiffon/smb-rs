@@ -138,7 +138,8 @@ async fn completion_rules() {
 async fn failed_step_ends_the_exchange() {
     let steps = vec![(&b""[..], Err(Error::InvalidState("failed".into())))];
     let mut authenticator = scripted(steps, methods(true, true), false);
-    assert!(authenticator.next(b"").await.is_err());
+    let result = authenticator.next(b"").await;
+    assert!(result.is_err());
     assert_ended(authenticator, "failed").await;
 }
 
@@ -347,7 +348,8 @@ async fn exchange<C: SspiContext>(
         }
         ServerToken::Real => {}
     }
-    assert!(client.next(&last).await?.is_empty());
+    let output = client.next(&last).await?;
+    assert!(output.is_empty());
     if client.is_completed() {
         let key = server.query_context_session_key().unwrap().session_key;
         let key = Step::key_to_derive(key.expose_secret()).unwrap();
