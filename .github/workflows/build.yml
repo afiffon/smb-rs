@@ -216,12 +216,13 @@ jobs:
           cargo test -p smb --no-default-features --features "single_threaded,sign,encrypt" --lib session::
       # The test job lints on Linux, where the Windows-only code, notably its
       # unsafe blocks, isn't compiled.
+      # The quotes keep pwsh from splitting the argument at the colons.
       - name: Lint smb
         if: ${{ !cancelled() }}
-        run: cargo clippy -p smb --no-default-features --features $env:FEATURES -- -Dwarnings -Dclippy::all
+        run: cargo clippy -p smb --no-default-features --features $env:FEATURES -- -Dwarnings '-Dclippy::all'
       - name: Lint smb-sspi-native
         if: ${{ !cancelled() && matrix.sspi == 'native' }}
-        run: cargo clippy -p smb-sspi-native --all-targets -- -Dwarnings -Dclippy::all
+        run: cargo clippy -p smb-sspi-native --all-targets -- -Dwarnings '-Dclippy::all'
 
   build:
     strategy:
