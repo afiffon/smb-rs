@@ -2,7 +2,10 @@ use std::{ffi::c_void, fmt, ptr, sync::Arc};
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_NO_TOKEN, HANDLE, LUID},
+        Foundation::{
+            CloseHandle, ERROR_NO_TOKEN, HANDLE, LUID, SEC_E_INVALID_PARAMETER,
+            SEC_E_NO_CREDENTIALS, SEC_E_UNKNOWN_CREDENTIALS,
+        },
         Security::{
             Authentication::Identity::{
                 AcquireCredentialsHandleW, FreeContextBuffer, FreeCredentialsHandle,
@@ -20,6 +23,7 @@ use windows::{
     },
     core::{HRESULT, PCWSTR, PWSTR, w},
 };
+use zeroize::Zeroizing;
 
 use crate::{Error, Result, SecurityContext};
 
@@ -49,17 +53,11 @@ impl Packages {
 /// It is fixed when this is created, whichever thread uses it later. Clones share it.
 #[derive(Clone)]
 pub struct WindowsCredentials {
-    pub(crate) handles: Arc<Handles>,
+    /// One for each of [`Packages`], because the caller only knows which it needs once it has
+    /// a connection. An error is kept until its handle is needed.
+    handles: Arc<[Result<CredentialsHandle>; 3]>,
+    account_name: Option<String>,
     pub(crate) delegation: bool,
-}
-
-/// One handle for each [`Packages`], because the caller only knows which it needs once it
-/// has a connection. An error is kept until its handle is needed.
-pub(crate) struct Handles {
-    pub(crate) all: Result<CredentialsHandle>,
-    pub(crate) kerberos: Result<CredentialsHandle>,
-    pub(crate) ntlm: Result<CredentialsHandle>,
-    pub(crate) account_name: Option<String>,
 }
 
 impl WindowsCredentials {
@@ -92,14 +90,17 @@ impl WindowsCredentials {
     #[doc(hidden)]
     pub fn password(user_name: &str, domain: Option<&str>, password: &str) -> Result<Self> {
         if user_name.is_empty() {
-            return Err(Error::EmptyUserName);
+            return Err(Error::new(
+                SEC_E_UNKNOWN_CREDENTIALS,
+                "The user name is empty",
+            ));
         }
         Self::acquire(
             None,
             Some(&PasswordIdentity {
-                user_name: WideString::new(user_name),
-                domain: domain.map(WideString::new),
-                password: WideString::new(password),
+                user_name: wide(user_name),
+                domain: domain.map(wide),
+                password: wide(password),
             }),
         )
     }
@@ -114,7 +115,7 @@ impl WindowsCredentials {
 
     /// The account's name as Windows reports it, for logs.
     pub fn account_name(&self) -> Option<&str> {
-        self.handles.account_name.as_deref()
+        self.account_name.as_deref()
     }
 
     /// For `smb`: starts an authentication to `server_name`'s SMB service (`cifs/<server_name>`) with one
@@ -128,35 +129,24 @@ impl WindowsCredentials {
     }
 
     pub(crate) fn handle(&self, packages: Packages) -> Result<&SecHandle> {
-        match packages {
-            Packages::All => &self.handles.all,
-            Packages::Kerberos => &self.handles.kerberos,
-            Packages::Ntlm => &self.handles.ntlm,
+        match &self.handles[packages as usize] {
+            Ok(handle) => Ok(&handle.0),
+            Err(e) => Err(e.clone()),
         }
-        .as_ref()
-        .map(|handle| &handle.0)
-        .map_err(Clone::clone)
     }
 
     fn acquire(luid: Option<u64>, identity: Option<&PasswordIdentity>) -> Result<Self> {
-        let acquire = |packages| CredentialsHandle::acquire(packages, luid, identity);
-        let all = acquire(Packages::All);
-        let kerberos = acquire(Packages::Kerberos);
-        let ntlm = acquire(Packages::Ntlm);
-        if let (Err(e), Err(_), Err(_)) = (&all, &kerberos, &ntlm) {
+        let handles = [Packages::All, Packages::Kerberos, Packages::Ntlm]
+            .map(|packages| CredentialsHandle::acquire(packages, luid, identity));
+        if let [Err(e), Err(_), Err(_)] = &handles {
             return Err(e.clone());
         }
-        let account_name = [&all, &kerberos, &ntlm]
-            .into_iter()
-            .flatten()
-            .find_map(CredentialsHandle::account_name);
         Ok(Self {
-            handles: Arc::new(Handles {
-                all,
-                kerberos,
-                ntlm,
-                account_name,
-            }),
+            account_name: handles
+                .iter()
+                .flatten()
+                .find_map(CredentialsHandle::account_name),
+            handles: Arc::new(handles),
             delegation: true,
         })
     }
@@ -166,7 +156,10 @@ impl WindowsCredentials {
         const ANONYMOUS_LOGON: u64 = 0x3e6;
         const LOCAL_SERVICE: u64 = 0x3e5;
         match luid {
-            ANONYMOUS_LOGON | LOCAL_SERVICE => Err(Error::AnonymousLogonSession { luid }),
+            ANONYMOUS_LOGON | LOCAL_SERVICE => Err(Error::new(
+                SEC_E_NO_CREDENTIALS,
+                format!("Logon session {luid:#x} is anonymous on the network"),
+            )),
             _ => Ok(()),
         }
     }
@@ -210,56 +203,40 @@ impl WindowsCredentials {
 impl fmt::Debug for WindowsCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WindowsCredentials")
-            .field("account_name", &self.handles.account_name)
+            .field("account_name", &self.account_name)
             .field("delegation", &self.delegation)
             .finish_non_exhaustive()
     }
 }
 
-/// A UTF-16 string that is erased when dropped, since it may be a password.
-struct WideString(Vec<u16>);
-
-impl WideString {
-    fn new(value: &str) -> Self {
-        // Reserved up front, so that growing doesn't leave copies behind.
-        let mut wide = Vec::with_capacity(value.len() + 1);
-        wide.extend(value.encode_utf16());
-        wide.push(0);
-        Self(wide)
-    }
-
-    /// The pointer and length, without the terminator, for a structure that only reads it.
-    fn as_raw(&self) -> Result<(*mut u16, u32)> {
-        let len = self.0.len() - 1;
-        let raw_len = u32::try_from(len).map_err(|_| Error::TooLong {
-            what: "a credential",
-            len,
-        })?;
-        Ok((self.0.as_ptr().cast_mut(), raw_len))
-    }
+/// A NUL-terminated UTF-16 string that is erased when dropped, since it may be a password.
+fn wide(value: &str) -> Zeroizing<Vec<u16>> {
+    // Reserved up front, so that growing doesn't leave copies behind.
+    let mut wide = Zeroizing::new(Vec::with_capacity(value.len() + 1));
+    wide.extend(value.encode_utf16());
+    wide.push(0);
+    wide
 }
 
-impl Drop for WideString {
-    fn drop(&mut self) {
-        for unit in &mut self.0 {
-            // SAFETY: a valid, exclusive reference. The compiler may drop ordinary writes to
-            // memory that is about to be freed, but not volatile ones.
-            unsafe { ptr::write_volatile(unit, 0) };
-        }
-    }
+/// The pointer and length of a [`wide`] string, without the terminator, for a structure that
+/// only reads it.
+fn as_raw(wide: &[u16]) -> Result<(*mut u16, u32)> {
+    let len = u32::try_from(wide.len() - 1)
+        .map_err(|_| Error::new(SEC_E_INVALID_PARAMETER, "A credential is too long"))?;
+    Ok((wide.as_ptr().cast_mut(), len))
 }
 
-pub(crate) struct PasswordIdentity {
-    user_name: WideString,
-    domain: Option<WideString>,
-    password: WideString,
+struct PasswordIdentity {
+    user_name: Zeroizing<Vec<u16>>,
+    domain: Option<Zeroizing<Vec<u16>>>,
+    password: Zeroizing<Vec<u16>>,
 }
 
 /// An outbound Negotiate credentials handle. Windows allows several threads to use one.
-pub(crate) struct CredentialsHandle(SecHandle);
+struct CredentialsHandle(SecHandle);
 
 impl CredentialsHandle {
-    pub(crate) fn acquire(
+    fn acquire(
         packages: Packages,
         luid: Option<u64>,
         identity: Option<&PasswordIdentity>,
@@ -272,14 +249,14 @@ impl CredentialsHandle {
             ..Default::default()
         };
         if let Some(identity) = identity {
-            (auth_data.User, auth_data.UserLength) = identity.user_name.as_raw()?;
-            (auth_data.Password, auth_data.PasswordLength) = identity.password.as_raw()?;
+            (auth_data.User, auth_data.UserLength) = as_raw(&identity.user_name)?;
+            (auth_data.Password, auth_data.PasswordLength) = as_raw(&identity.password)?;
             if let Some(domain) = &identity.domain {
-                (auth_data.Domain, auth_data.DomainLength) = domain.as_raw()?;
+                (auth_data.Domain, auth_data.DomainLength) = as_raw(domain)?;
             }
         }
-        let list = WideString::new(packages.list());
-        (auth_data.PackageList, auth_data.PackageListLength) = list.as_raw()?;
+        let list = wide(packages.list());
+        (auth_data.PackageList, auth_data.PackageListLength) = as_raw(&list)?;
 
         let luid = luid.map(|luid| LUID {
             LowPart: luid as u32,

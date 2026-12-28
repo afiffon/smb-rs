@@ -74,20 +74,27 @@ impl SspiContext for NativeContext {
         // Windows may contact a domain controller, and has no asynchronous API for user mode.
         #[cfg(feature = "async")]
         let (context, result) = tokio::task::spawn_blocking(move || {
-            let result = context.next(&token);
+            let result = context.step(&token);
             (context, result)
         })
         .await?;
         #[cfg(not(feature = "async"))]
-        let result = context.next(&token);
+        let result = context.step(&token);
 
-        let step = Step {
-            token: result?,
-            completed: context.package().map(String::from),
-            session_key: context.session_key().map(Step::key_to_derive).transpose()?,
-        };
+        let step = result?;
         self.context = Some(context);
-        Ok(step)
+        let (completed, session_key) = match step.completed {
+            Some(completed) => (
+                Some(completed.package),
+                Some(Step::key_to_derive(&completed.session_key)?),
+            ),
+            None => (None, None),
+        };
+        Ok(Step {
+            token: step.token,
+            completed,
+            session_key,
+        })
     }
 }
 

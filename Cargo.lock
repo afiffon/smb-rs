@@ -2832,6 +2832,7 @@ dependencies = [
  "log",
  "thiserror",
  "windows",
+ "zeroize",
 ]
 
 [[package]]

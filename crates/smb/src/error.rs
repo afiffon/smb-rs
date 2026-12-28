@@ -187,9 +187,18 @@ pub enum BindRejection {
 #[derive(Error, Debug, Clone)]
 #[non_exhaustive]
 pub enum AuthenticationError {
-    /// SSPI failed. Match on [`sspi::Error::error_type`] for the reason.
+    /// SSPI failed. Match on [`sspi::Error::error_type`] for the reason. Windows' SSPI uses the
+    /// same codes as `sspi-rs`.
     #[error("{0}")]
     Sspi(#[from] sspi::Error),
+    /// Windows failed with a code that isn't one of [`sspi::ErrorKind`], such as
+    /// `ERROR_PRIVILEGE_NOT_HELD` (0x80070522).
+    #[error("{message} ({code:#010x})")]
+    Windows {
+        /// The `HRESULT`.
+        code: u32,
+        message: String,
+    },
     /// SSPI chose NTLM, but [`AuthMethodsConfig::ntlm`][crate::connection::AuthMethodsConfig::ntlm]
     /// is off. Its token was not sent.
     #[error("NTLM is disabled, but SSPI chose it")]
@@ -263,11 +272,6 @@ pub enum Error {
     /// The client couldn't authenticate, or refused the result.
     #[error("Authentication failed: {0}")]
     Authentication(#[from] AuthenticationError),
-
-    /// Windows' own SSPI failed to authenticate, or its result was refused.
-    #[cfg(all(windows, feature = "native-auth"))]
-    #[error("Windows authentication error: {0}")]
-    NativeSspiError(#[from] smb_sspi_native::Error),
 
     #[error("Provided buffer size too small to contain {data_type}")]
     BufferTooSmall {
@@ -382,6 +386,41 @@ impl Error {
 /// variants whatever the transport or threading model.
 impl From<sspi::Error> for Error {
     fn from(error: sspi::Error) -> Self {
+        AuthenticationError::from(error).into()
+    }
+}
+
+#[cfg(all(windows, feature = "native-auth"))]
+impl From<smb_sspi_native::Error> for AuthenticationError {
+    fn from(smb_sspi_native::Error { code, message }: smb_sspi_native::Error) -> Self {
+        use sspi::ErrorKind::*;
+        /// The codes that callers are likely to act on.
+        const KINDS: [sspi::ErrorKind; 14] = [
+            NoCredentials,
+            UnknownCredentials,
+            LogonDenied,
+            TargetUnknown,
+            WrongPrincipalName,
+            TimeSkew,
+            NoAuthenticatingAuthority,
+            MessageAltered,
+            OutOfSequence,
+            InvalidToken,
+            InvalidParameter,
+            MutualAuthFailed,
+            UnsupportedFunction,
+            InternalError,
+        ];
+        match KINDS.into_iter().find(|&kind| u32::from(kind) == code) {
+            Some(kind) => Self::Sspi(sspi::Error::new(kind, message)),
+            None => Self::Windows { code, message },
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "native-auth"))]
+impl From<smb_sspi_native::Error> for Error {
+    fn from(error: smb_sspi_native::Error) -> Self {
         AuthenticationError::from(error).into()
     }
 }
@@ -527,6 +566,26 @@ mod tests {
         assert!(matches!(
             Error::from(TransportError::InvalidMessage),
             Error::TransportError(TransportError::InvalidMessage)
+        ));
+    }
+
+    #[cfg(all(windows, feature = "native-auth"))]
+    #[test]
+    fn windows_errors_keep_their_code() {
+        let convert = |code| {
+            let message = String::from("message");
+            AuthenticationError::from(smb_sspi_native::Error { code, message })
+        };
+        assert!(matches!(
+            convert(0x8009_030e),
+            AuthenticationError::Sspi(e) if e.error_type == sspi::ErrorKind::NoCredentials
+        ));
+        assert!(matches!(
+            convert(0x8007_0522),
+            AuthenticationError::Windows {
+                code: 0x8007_0522,
+                ..
+            }
         ));
     }
 

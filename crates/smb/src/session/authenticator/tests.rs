@@ -373,13 +373,11 @@ async fn check_exchanges<C: SspiContext>(context: impl Fn(&ConnectionInfo) -> C)
         let result = exchange(&mut client, server_token).await;
         let expected = match server_token {
             ServerToken::Real => result.is_ok() && client.is_completed(),
-            ServerToken::CorruptMic => result.is_err(),
+            ServerToken::CorruptMic | ServerToken::OmitSupportedMech(_) => {
+                result.is_err() && !client.is_completed()
+            }
             // `sspi-rs` waits for another token, while Windows completes without a MIC.
             ServerToken::OmitMic => !client.is_completed(),
-            ServerToken::OmitSupportedMech(_) => matches!(
-                result,
-                Err(Error::Authentication(AuthenticationError::MissingServerMic))
-            ),
         };
         assert!(expected, "{server_token:?}: {result:?}");
     }
@@ -388,4 +386,11 @@ async fn check_exchanges<C: SspiContext>(context: impl Fn(&ConnectionInfo) -> C)
 #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
 async fn sspi_rs_exchanges() {
     check_exchanges(|info| SspiRsContext::new(identity(), info).unwrap()).await;
+}
+
+#[cfg(all(windows, feature = "native-auth"))]
+#[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+async fn native_exchanges() {
+    let credentials = NativeContext::password_credentials(&identity()).unwrap();
+    check_exchanges(|info| NativeContext::new(&credentials, info).unwrap()).await;
 }

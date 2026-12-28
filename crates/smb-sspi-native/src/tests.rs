@@ -1,11 +1,14 @@
 //! Exchanges with Windows' own acceptor, in this process. They log on as the user who runs the
 //! tests, and need no server or domain.
 
-use std::{ffi::c_void, ptr, sync::Arc};
+use std::{ffi::c_void, ptr};
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, SEC_E_NO_CREDENTIALS, SEC_E_OK, SEC_I_CONTINUE_NEEDED},
+        Foundation::{
+            CloseHandle, HANDLE, SEC_E_NO_CREDENTIALS, SEC_E_OK, SEC_E_UNKNOWN_CREDENTIALS,
+            SEC_I_CONTINUE_NEEDED,
+        },
         Security::{
             Authentication::Identity::*, Credentials::SecHandle, ImpersonateLoggedOnUser,
             LOGON32_LOGON_NEW_CREDENTIALS, LOGON32_PROVIDER_WINNT50, LogonUserW, RevertToSelf,
@@ -15,8 +18,7 @@ use windows::{
 };
 
 use crate::{
-    Error, Packages, SecurityContext, WindowsCredentials,
-    credentials::{CredentialsHandle, Handles, SspiBuffer},
+    Error, Packages, Result, SecurityContext, WindowsCredentials, credentials::SspiBuffer,
 };
 
 /// An address, for which Windows doesn't try Kerberos.
@@ -157,18 +159,41 @@ impl Drop for Acceptor {
     }
 }
 
-fn windows_code<T: std::fmt::Debug>(result: Result<T, Error>) -> i32 {
-    match result {
-        Err(Error::Windows { code, .. }) => code as i32,
-        other => panic!("expected a Windows error, got {other:?}"),
-    }
+/// Runs a step, and returns its token and whether it completed the exchange.
+fn step(client: &mut SecurityContext, token: &[u8]) -> Result<(Vec<u8>, bool)> {
+    let step = client.step(token)?;
+    Ok((step.token, step.completed.is_some()))
+}
+
+/// The client's AUTHENTICATE message, after exchanging the server's first tokens. `change` edits
+/// the challenge.
+fn authenticate(
+    client: &mut SecurityContext,
+    server: &mut Acceptor,
+    change: fn(&mut [u8]),
+) -> Result<Vec<u8>> {
+    let (negotiate, _) = step(client, &Acceptor::negotiate_token())?;
+    let (completed, mut challenge) = server.accept(&negotiate);
+    assert!(!completed);
+    change(&mut challenge);
+    let (authenticate, completed) = step(client, &challenge)?;
+    assert!(!authenticate.is_empty() && !completed);
+    Ok(authenticate)
+}
+
+fn code<T>(result: Result<T>) -> Option<i32> {
+    result.err().map(|Error { code, .. }| code as i32)
 }
 
 /// With the server's NEGOTIATE token, NTLM runs inside SPNEGO even for an IP address, and
-/// completes only after the server's last token, the SPNEGO MIC.
+/// completes only after the server's last token, the SPNEGO MIC. A changed MIC is refused.
 #[test]
 fn ntlm_completes_with_the_servers_last_token() {
-    for packages in [Packages::All, Packages::Ntlm] {
+    for (packages, corrupt) in [
+        (Packages::All, false),
+        (Packages::Ntlm, false),
+        (Packages::Ntlm, true),
+    ] {
         let credentials = WindowsCredentials::current().unwrap();
         assert!(
             credentials
@@ -177,29 +202,25 @@ fn ntlm_completes_with_the_servers_last_token() {
         );
         let mut client = credentials.context(packages, SERVER).unwrap();
         let mut server = Acceptor::new();
-
-        let negotiate = client.next(&Acceptor::negotiate_token()).unwrap();
-        assert!(!client.is_completed() && client.session_key().is_none());
-        let (completed, challenge) = server.accept(&negotiate);
-        assert!(!completed);
-        let authenticate = client.next(&challenge).unwrap();
-        assert!(!authenticate.is_empty() && !client.is_completed());
-        assert!(client.session_key().is_none());
-        let (completed, mic) = server.accept(&authenticate);
+        let authenticate = authenticate(&mut client, &mut server, |_| {}).unwrap();
+        let (completed, mut mic) = server.accept(&authenticate);
         assert!(completed && !mic.is_empty());
-        assert!(client.next(&mic).unwrap().is_empty());
-
-        assert!(client.is_completed());
-        assert_eq!(client.package(), Some("NTLM"));
-        assert_eq!(client.session_key(), Some(&server.session_key()[..]));
-        assert_eq!(client.next(&[]), Err(Error::AlreadyEnded));
+        *mic.last_mut().unwrap() ^= u8::from(corrupt);
+        let last = client.step(&mic);
+        assert_eq!(last.is_err(), corrupt);
+        if let Ok(last) = last {
+            assert!(last.token.is_empty());
+            let completed = last.completed.unwrap();
+            assert_eq!(completed.package, "NTLM");
+            assert_eq!(*completed.session_key, server.session_key());
+        }
     }
 }
 
-/// A server that doesn't know the password can't end the exchange: neither without a MIC, which
-/// Windows itself accepts, nor with a wrong one, nor by turning signing off in its challenge.
+/// What Windows accepts from a server that doesn't know the password. If it stops accepting a
+/// token without a MIC, `smb` doesn't need its own check any more.
 #[test]
-fn server_without_a_valid_mic_is_rejected() {
+fn windows_does_not_require_a_mic() {
     const ACCEPT_COMPLETED: [u8; 5] = [0xa0, 0x03, 0x0a, 0x01, 0x00];
     let neg_token_resp = |mic: &[u8]| {
         let len = (ACCEPT_COMPLETED.len() + mic.len()) as u8;
@@ -209,19 +230,14 @@ fn server_without_a_valid_mic_is_rejected() {
     let mut unsigned_mic = vec![0xa3, 0x12, 0x04, 0x10, 0x01];
     unsigned_mic.resize(20, 0);
     let last_tokens = [
-        ("no MIC", neg_token_resp(&[])),
-        ("empty MIC", neg_token_resp(&[0xa3, 0x02, 0x04, 0x00])),
-        ("unsigned MIC", neg_token_resp(&unsigned_mic)),
-        ("no token", vec![]),
+        ("no MIC", neg_token_resp(&[]), true),
+        ("empty MIC", neg_token_resp(&[0xa3, 0x02, 0x04, 0x00]), true),
+        ("unsigned MIC", neg_token_resp(&unsigned_mic), false),
+        ("no token", vec![], false),
     ];
     type Change = fn(&mut [u8]);
-    let challenges: [(&str, Change); 3] = [
+    let challenges: [(&str, Change); 2] = [
         ("as is", |_| {}),
-        // MsvAvTimestamp becomes an unknown value. Without it, AUTHENTICATE has no MIC of its own.
-        ("no timestamp", |challenge| {
-            let timestamp = position(challenge, &[7, 0, 8, 0]).unwrap();
-            challenge[timestamp] = 0x7f;
-        }),
         // Clears NTLMSSP_NEGOTIATE_SIGN and _ALWAYS_SIGN (MS-NLMP 2.2.1.2, 2.2.2.5).
         ("no signing", |challenge| {
             let flags = position(challenge, b"NTLMSSP\0").unwrap() + 20;
@@ -230,50 +246,20 @@ fn server_without_a_valid_mic_is_rejected() {
         }),
     ];
     for (challenge_name, change) in challenges {
-        for (token_name, last_token) in &last_tokens {
+        for (token_name, last_token, accepted) in &last_tokens {
             let mut client = password_credentials()
                 .context(Packages::All, REMOTE_SERVER)
                 .unwrap();
-            let mut server = Acceptor::new();
-            let negotiate = client.next(&Acceptor::negotiate_token()).unwrap();
-            let (_, mut challenge) = server.accept(&negotiate);
-            change(&mut challenge);
-            // Windows may already refuse the challenge.
-            let result = client
-                .next(&challenge)
-                .and_then(|_| client.next(last_token));
-            let case = format!("{challenge_name}, {token_name}");
-            assert!(result.is_err(), "{case}");
-            assert!(!client.is_completed(), "{case}");
-            assert_eq!(client.next(last_token), Err(Error::AlreadyEnded), "{case}");
+            let result = authenticate(&mut client, &mut Acceptor::new(), change)
+                .and_then(|_| step(&mut client, last_token));
+            let case = format!("{challenge_name}, {token_name}: {result:?}");
+            assert_eq!(
+                result.is_ok_and(|(_, completed)| completed),
+                *accepted,
+                "{case}"
+            );
         }
     }
-}
-
-/// Changes of the server's real MIC are detected.
-#[test]
-fn corrupt_mic_is_rejected() {
-    let credentials = WindowsCredentials::current().unwrap();
-    let mut client = credentials.context(Packages::Ntlm, SERVER).unwrap();
-    let mut server = Acceptor::new();
-    let (_, challenge) = server.accept(&client.next(&Acceptor::negotiate_token()).unwrap());
-    let (_, mut mic) = server.accept(&client.next(&challenge).unwrap());
-    *mic.last_mut().unwrap() ^= 1;
-    windows_code(client.next(&mic));
-    assert!(!client.is_completed());
-}
-
-/// Without the server's NEGOTIATE token, Windows sends NTLM outside SPNEGO, which has no MIC.
-/// The AUTHENTICATE message must not be returned then.
-#[test]
-fn ntlm_without_a_mic_is_rejected() {
-    let credentials = WindowsCredentials::current().unwrap();
-    let mut client = credentials.context(Packages::Ntlm, SERVER).unwrap();
-    // It must outlive the exchange, which Windows recognizes as one with itself.
-    let mut server = Acceptor::new();
-    let (_, challenge) = server.accept(&client.next(&[]).unwrap());
-    assert_eq!(client.next(&challenge), Err(Error::MissingServerMic));
-    assert!(!client.is_completed());
 }
 
 /// Without NTLM there is no way to log on to an IP address.
@@ -281,27 +267,8 @@ fn ntlm_without_a_mic_is_rejected() {
 fn windows_does_not_offer_ntlm_when_excluded() {
     let credentials = WindowsCredentials::current().unwrap();
     let mut client = credentials.context(Packages::Kerberos, SERVER).unwrap();
-    let result = client.next(&Acceptor::negotiate_token());
-    assert_eq!(windows_code(result), SEC_E_NO_CREDENTIALS.0);
-}
-
-/// If Windows offers NTLM although it is excluded, its token is still never returned.
-#[test]
-fn ntlm_token_is_never_returned_when_excluded() {
-    let unrestricted = || CredentialsHandle::acquire(Packages::All, None, None);
-    let credentials = WindowsCredentials {
-        handles: Arc::new(Handles {
-            all: unrestricted(),
-            kerberos: unrestricted(),
-            ntlm: unrestricted(),
-            account_name: None,
-        }),
-        delegation: true,
-    };
-    for token in [vec![], Acceptor::negotiate_token()] {
-        let mut client = credentials.context(Packages::Kerberos, SERVER).unwrap();
-        assert_eq!(client.next(&token), Err(Error::NtlmNotAllowed));
-    }
+    let result = client.step(&Acceptor::negotiate_token());
+    assert_eq!(code(result), Some(SEC_E_NO_CREDENTIALS.0));
 }
 
 /// The client's AUTHENTICATE message, made on another thread. `None` if Windows has no password
@@ -309,9 +276,7 @@ fn ntlm_token_is_never_returned_when_excluded() {
 fn authenticate_message(credentials: WindowsCredentials) -> Option<Vec<u8>> {
     std::thread::spawn(move || {
         let mut client = credentials.context(Packages::Ntlm, REMOTE_SERVER).unwrap();
-        let mut server = Acceptor::new();
-        let (_, challenge) = server.accept(&client.next(&Acceptor::negotiate_token()).unwrap());
-        client.next(&challenge).ok()
+        authenticate(&mut client, &mut Acceptor::new(), |_| {}).ok()
     })
     .join()
     .unwrap()
@@ -335,10 +300,8 @@ fn password_logon_sends_the_user_and_the_domain() {
         assert!(names(&message, user), "{user}");
         assert_eq!(names(&message, "DOMAIN"), domain.is_some(), "{user}");
     }
-    assert_eq!(
-        WindowsCredentials::password("", None, "password").unwrap_err(),
-        Error::EmptyUserName
-    );
+    let no_user = WindowsCredentials::password("", None, "password");
+    assert_eq!(code(no_user), Some(SEC_E_UNKNOWN_CREDENTIALS.0));
 }
 
 /// The identity is the one of the thread that created the credentials, not of the thread that
@@ -375,10 +338,8 @@ fn identity_is_fixed_when_created() {
 #[test]
 fn anonymous_logon_sessions_are_rejected() {
     for luid in [0x3e5, 0x3e6] {
-        assert_eq!(
-            WindowsCredentials::logon_session(luid).unwrap_err(),
-            Error::AnonymousLogonSession { luid }
-        );
+        let result = WindowsCredentials::logon_session(luid);
+        assert_eq!(code(result), Some(SEC_E_NO_CREDENTIALS.0));
     }
 }
 
