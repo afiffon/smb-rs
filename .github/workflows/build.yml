@@ -130,11 +130,17 @@ jobs:
         if: ${{ always() }}
         run: docker compose logs tests
 
-  # The integration tests, with NTLM, against a Windows runner's own SMB
-  # server. In async only, as in test-samba-alternative.
+  # Both SSPI implementations on Windows, with NTLM, against the runner's own
+  # SMB server. In async only, as in test-samba-alternative, except the session
+  # tests. `native` (Windows' own SSPI, the default) runs every test; `sspi-rs`
+  # runs those of authentication, signing and encryption.
   test-windows:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        sspi: [native, sspi-rs]
     env:
       SMB_RUST_TESTS_SERVER: 127.0.0.1
       SMB_RUST_TESTS_SERVER_TYPE: windows
@@ -147,8 +153,16 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      # A local user with a random password, and the MyShare share. The server
-      # keeps its settings. It requires signing in NEGOTIATE, although
+          rustup component add clippy
+      # Without posix (see below), and with the feature that selects sspi-rs.
+      - name: Choose the features
+        run: |
+          $features = "async,${{ env.COMMON_FEATURES }}" -replace ",posix", ""
+          if ("${{ matrix.sspi }}" -eq "sspi-rs") { $features += ",sspi-rs" }
+          "FEATURES=$features" >> $env:GITHUB_ENV
+      # A local user with a random password, and the MyShare share. The runner's
+      # own user can access it too, for current_user.rs. The server keeps its
+      # settings. It requires signing in NEGOTIATE, although
       # Get-SmbServerConfiguration says otherwise and setting it has no effect;
       # test_basic_signing_modes expects that.
       - name: Create the user and the share
@@ -160,10 +174,10 @@ jobs:
           New-LocalUser -Name $user -Password (ConvertTo-SecureString $password -AsPlainText -Force)
 
           New-Item -ItemType Directory -Path C:\shares\MyShare
-          icacls C:\shares\MyShare /grant "${user}:(OI)(CI)F"
+          icacls C:\shares\MyShare /grant "${user}:(OI)(CI)F" "${env:USERNAME}:(OI)(CI)F"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          New-SmbShare -Name MyShare -Path C:\shares\MyShare -FullAccess $user
+          New-SmbShare -Name MyShare -Path C:\shares\MyShare -FullAccess $user, $env:USERNAME
       # What doesn't apply to a Windows server:
       # - posix: Samba's SMB3 POSIX extensions. Without the feature, posix.rs
       #   is empty and long_dir.rs lists an ordinary directory.
@@ -172,10 +186,42 @@ jobs:
       # - test_basic_integration_netbios: Windows doesn't listen on port 139 of
       #   the loopback address.
       # - test_shares_enum_ndr64_only_rejected_by_samba: Windows supports NDR64.
+      #
+      # exchange_tests cover accepted guest sessions here (in the unit tests),
+      # with a server of their own.
+      #
+      # One cargo command per step: a pwsh step fails only if its last one does.
       - name: Integration tests
+        if: ${{ matrix.sspi == 'native' }}
+        run: cargo test -p smb --no-default-features --features $env:FEATURES --test "*" --no-fail-fast -- --nocapture --skip test_basic_guest --skip test_basic_integration_netbios --skip test_shares_enum_ndr64_only_rejected_by_samba
+      - name: Integration tests of authentication, signing and encryption
+        if: ${{ matrix.sspi == 'sspi-rs' }}
+        run: cargo test -p smb --no-default-features --features $env:FEATURES --test basic --test dialects --test security --no-fail-fast -- --nocapture --skip test_basic_guest --skip test_basic_integration_netbios
+      - name: Unit tests
+        if: ${{ !cancelled() }}
+        run: cargo test -p smb --no-default-features --features $env:FEATURES --lib
+      - name: Current user
+        if: ${{ !cancelled() && matrix.sspi == 'native' }}
+        run: cargo test -p smb --no-default-features --features $env:FEATURES --test current_user -- --nocapture --include-ignored
+      - name: Tests of smb-sspi-native
+        if: ${{ !cancelled() && matrix.sspi == 'native' }}
+        run: cargo test -p smb-sspi-native
+      - name: Session tests/multi_threaded
+        if: ${{ !cancelled() && matrix.sspi == 'native' }}
         run: |
-          $features = "async,${{ env.COMMON_FEATURES }}" -replace ",posix", ""
-          cargo test -p smb --no-default-features --features $features --test "*" --no-fail-fast -- --nocapture --skip test_basic_guest --skip test_basic_integration_netbios --skip test_shares_enum_ndr64_only_rejected_by_samba
+          cargo test -p smb --no-default-features --features "multi_threaded,sign,encrypt" --lib session::
+      - name: Session tests/single_threaded
+        if: ${{ !cancelled() && matrix.sspi == 'native' }}
+        run: |
+          cargo test -p smb --no-default-features --features "single_threaded,sign,encrypt" --lib session::
+      # The test job lints on Linux, where the Windows-only code, notably its
+      # unsafe blocks, isn't compiled.
+      - name: Lint smb
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p smb --no-default-features --features $env:FEATURES -- -Dwarnings -Dclippy::all
+      - name: Lint smb-sspi-native
+        if: ${{ !cancelled() && matrix.sspi == 'native' }}
+        run: cargo clippy -p smb-sspi-native --all-targets -- -Dwarnings -Dclippy::all
 
   build:
     strategy:
