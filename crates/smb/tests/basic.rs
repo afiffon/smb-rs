@@ -76,6 +76,39 @@ async fn test_basic_guest() -> smb::Result<()> {
     Ok(())
 }
 
+/// Windows servers have no guest access by default. The refusal isn't signed, so a client that
+/// requires signing doesn't trust it (`SigningMode::Required`), and this one lets guests in.
+#[test_log::test(maybe_async::test(
+    not(feature = "async"),
+    async(feature = "async", tokio::test(flavor = "multi_thread"))
+))]
+#[serial]
+async fn test_guest_is_refused_by_windows() {
+    if !TestEnv::is_windows_server() {
+        // Samba's test server accepts guests: see `test_basic_guest`.
+        return;
+    }
+    let error = with_temp_env!(
+        [
+            (TestEnv::USER, Some(TestEnv::GUEST_USER.to_string())),
+            (TestEnv::PASSWORD, Some(TestEnv::GUEST_PASSWORD.to_string())),
+        ],
+        _do_minimal_connection_test(
+            Some(ConnectionConfig::default().with_signing_mode(SigningMode::RequiredUnlessGuest)),
+            None
+        )
+    )
+    .unwrap_err();
+    // Any status that the server gives: Windows 11 sends STATUS_INVALID_PARAMETER.
+    assert!(
+        matches!(
+            error,
+            smb::Error::UnexpectedMessageStatus(_) | smb::Error::ReceivedErrorMessage(..)
+        ),
+        "{error:?}"
+    );
+}
+
 /// Samba's default `server signing` lets the client choose. `Enabled` and `Disabled`
 /// then run unsigned, and `Required` signs. Encryption is disabled so that SMB 3.x
 /// traffic after the session setup is plain, and its signing is what protects it.
