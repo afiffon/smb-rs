@@ -28,6 +28,12 @@ impl Credentials {
             password: password.into(),
         }))
     }
+
+    /// Whether this is `/GUEST`, the user name that logs on as a guest.
+    pub(crate) fn is_guest(&self) -> bool {
+        matches!(self, Self::Password(identity)
+            if identity.username.inner().eq_ignore_ascii_case("/GUEST"))
+    }
 }
 
 /// The account's name, for logs.

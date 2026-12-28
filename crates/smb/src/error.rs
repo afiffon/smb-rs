@@ -190,6 +190,19 @@ pub enum AuthenticationError {
     /// SSPI failed. Match on [`sspi::Error::error_type`] for the reason.
     #[error("{0}")]
     Sspi(#[from] sspi::Error),
+    /// SSPI chose NTLM, but [`AuthMethodsConfig::ntlm`][crate::connection::AuthMethodsConfig::ntlm]
+    /// is off. Its token was not sent.
+    #[error("NTLM is disabled, but SSPI chose it")]
+    NtlmNotAllowed,
+    /// SSPI authenticated with a package that isn't enabled.
+    #[error("SSPI authenticated with {package}, which is not allowed")]
+    PackageNotAllowed { package: String },
+    /// NTLM completed without the SPNEGO MIC that proves that the server knows the password.
+    #[error("NTLM completed without the server's SPNEGO MIC, so the server is not verified")]
+    MissingServerMic,
+    /// Another step was requested after the exchange completed or failed.
+    #[error("the authentication has already completed or failed")]
+    AlreadyEnded,
 }
 
 #[derive(Error, Debug)]

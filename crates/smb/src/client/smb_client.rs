@@ -931,3 +931,10 @@ impl MultiChannelUtils {
         Ok(index_to_address)
     }
 }
+
+/// Fails to compile if a logon's future isn't `Send`, which callers need to spawn it.
+#[cfg(all(test, feature = "async"))]
+fn _logon_is_send(client: &Client, target: &UncPath, credentials: Credentials) {
+    fn assert_send(_: impl Send) {}
+    assert_send(client.share_connect_with(target, credentials));
+}

@@ -1,5 +1,5 @@
 use crate::connection::{SigningMode, worker::WorkerImpl};
-use crate::session::authenticator::{AnyAuthenticator, Authenticator};
+use crate::session::authenticator::{AnyContext, Authenticator, SspiContext};
 
 use super::*;
 use binrw::BinRead;
@@ -12,11 +12,12 @@ use std::io::Cursor;
 /// Internal state relies on the invariants of the in-crate implementations of T.
 /// Responses from the server must be validated before they update that state.
 ///
-/// `T` is the kind of setup: a new session, or a binding. `A` authenticates the user.
-pub(crate) struct SessionSetup<T, A = AnyAuthenticator>
+/// `T` is the kind of setup: a new session, or a binding. `C` runs the
+/// authentication.
+pub(crate) struct SessionSetup<T, C = AnyContext>
 where
     T: SessionSetupProperties,
-    A: Authenticator,
+    C: SspiContext,
 {
     /// The server's last challenge, consumed once by the next authentication step.
     last_setup_response: Option<SessionSetupResponse>,
@@ -30,7 +31,7 @@ where
     /// Whether `session_state` is registered with the connection's worker.
     registered: bool,
 
-    authenticator: A,
+    authenticator: Authenticator<C>,
     upstream: ChannelUpstream,
     conn_info: Arc<ConnectionInfo>,
     new_channel_id: u32,
@@ -39,7 +40,7 @@ where
 }
 
 #[maybe_async]
-impl<T> SessionSetup<T, AnyAuthenticator>
+impl<T> SessionSetup<T>
 where
     T: SessionSetupProperties,
 {
@@ -51,7 +52,7 @@ where
         primary_session: Option<&Arc<RwLock<SessionAndChannel>>>,
     ) -> crate::Result<Self> {
         Self::_check_signing(conn_info)?;
-        let authenticator = AnyAuthenticator::build(credentials, conn_info)?;
+        let authenticator = Authenticator::build(credentials, conn_info)?;
         Self::with_authenticator(
             authenticator,
             upstream,
@@ -85,13 +86,13 @@ where
 }
 
 #[maybe_async]
-impl<T, A> SessionSetup<T, A>
+impl<T, C> SessionSetup<T, C>
 where
     T: SessionSetupProperties,
-    A: Authenticator,
+    C: SspiContext,
 {
     async fn with_authenticator(
-        authenticator: A,
+        authenticator: Authenticator<C>,
         upstream: &ChannelUpstream,
         conn_info: &Arc<ConnectionInfo>,
         new_channel_id: u32,
@@ -185,7 +186,7 @@ where
 
             // MORE_PROCESSING_REQUIRED: only these responses extend the preauthentication
             // transcript.
-            if self.authenticator.authentication_completed()? {
+            if self.authenticator.is_completed() {
                 return Err(Error::UnexpectedMessageStatus(
                     response.message.header.status,
                 ));
@@ -273,7 +274,7 @@ where
     /// Passes the server's last token to the security context, which must complete with it.
     async fn complete_authentication(&mut self, token: &[u8]) -> crate::Result<()> {
         // Without a token for it to consume, the context may already be complete.
-        if !self.authenticator.authentication_completed()? {
+        if !self.authenticator.is_completed() {
             // Consumed locally: another setup request would restart a completed exchange.
             let output = self.authenticator.next(token).await?;
             if !output.is_empty() {
@@ -282,7 +283,7 @@ where
                 ));
             }
         }
-        if !self.authenticator.authentication_completed()? {
+        if !self.authenticator.is_completed() {
             return Err(Error::InvalidState(
                 "SMB session setup succeeded before SSPI authentication completed.".into(),
             ));
@@ -375,7 +376,7 @@ where
                 // STATUS_LOGON_FAILURE.
                 let failure_must_be_signed = self.conn_info.config.signing_mode
                     == SigningMode::Required
-                    && self.authenticator.has_session_key()?;
+                    && self.authenticator.has_session_key();
                 handler
                     .recvo_session_setup(roptions, failure_must_be_signed)
                     .await?
@@ -454,9 +455,9 @@ pub(crate) trait SessionSetupProperties: Sized {
     const BINDING: bool;
 
     /// This function is called when setup error is encountered, to perform any necessary cleanup.
-    async fn error_cleanup<A>(setup: &mut SessionSetup<Self, A>) -> crate::Result<()>
+    async fn error_cleanup<C>(setup: &mut SessionSetup<Self, C>) -> crate::Result<()>
     where
-        A: Authenticator;
+        C: SspiContext;
 
     fn _make_default_request(buffer: Vec<u8>, conn_info: &ConnectionInfo) -> OutgoingMessage {
         let dfs = conn_info.negotiation.caps.dfs();
@@ -478,34 +479,34 @@ pub(crate) trait SessionSetupProperties: Sized {
         .with_compress(false)
     }
 
-    async fn make_request<A>(
-        _setup: &mut SessionSetup<Self, A>,
+    async fn make_request<C>(
+        _setup: &mut SessionSetup<Self, C>,
         buffer: Vec<u8>,
     ) -> crate::Result<OutgoingMessage>
     where
-        A: Authenticator,
+        C: SspiContext,
     {
         Ok(Self::_make_default_request(buffer, _setup.conn_info()))
     }
 
-    async fn init_session<A>(
-        _setup: &'_ SessionSetup<Self, A>,
+    async fn init_session<C>(
+        _setup: &'_ SessionSetup<Self, C>,
         _session_id: u64,
     ) -> crate::Result<Arc<RwLock<SessionInfo>>>
     where
-        A: Authenticator;
+        C: SspiContext;
 
-    async fn on_session_key_exchanged<A>(_setup: &mut SessionSetup<Self, A>) -> crate::Result<()>
+    async fn on_session_key_exchanged<C>(_setup: &mut SessionSetup<Self, C>) -> crate::Result<()>
     where
-        A: Authenticator,
+        C: SspiContext,
     {
         // Default implementation does nothing.
         Ok(())
     }
 
-    async fn on_setup_success<A>(_setup: &mut SessionSetup<Self, A>) -> crate::Result<()>
+    async fn on_setup_success<C>(_setup: &mut SessionSetup<Self, C>) -> crate::Result<()>
     where
-        A: Authenticator;
+        C: SspiContext;
 }
 
 pub(crate) struct SmbSessionBind;
@@ -533,39 +534,39 @@ impl SmbSessionBind {
 impl SessionSetupProperties for SmbSessionBind {
     const BINDING: bool = true;
 
-    async fn make_request<A>(
-        _setup: &mut SessionSetup<Self, A>,
+    async fn make_request<C>(
+        _setup: &mut SessionSetup<Self, C>,
         buffer: Vec<u8>,
     ) -> crate::Result<OutgoingMessage>
     where
-        A: Authenticator,
+        C: SspiContext,
     {
         // TODO: what about DFS in previous session?
         Ok(Self::_make_binding_request(buffer, _setup.conn_info()))
     }
 
-    async fn error_cleanup<A>(setup: &mut SessionSetup<Self, A>) -> crate::Result<()>
+    async fn error_cleanup<C>(setup: &mut SessionSetup<Self, C>) -> crate::Result<()>
     where
-        A: Authenticator,
+        C: SspiContext,
     {
         setup.unregister_session().await
     }
 
-    async fn init_session<A>(
-        _setup: &SessionSetup<Self, A>,
+    async fn init_session<C>(
+        _setup: &SessionSetup<Self, C>,
         _session_id: u64,
     ) -> crate::Result<Arc<RwLock<SessionInfo>>>
     where
-        A: Authenticator,
+        C: SspiContext,
     {
         unreachable!(
             "a bind gets its session in SessionSetup::new, and init_session is only called without one"
         );
     }
 
-    async fn on_setup_success<A>(setup: &mut SessionSetup<Self, A>) -> crate::Result<()>
+    async fn on_setup_success<C>(setup: &mut SessionSetup<Self, C>) -> crate::Result<()>
     where
-        A: Authenticator,
+        C: SspiContext,
     {
         // MS-SMB2 3.2.5.3.3. The server never binds such a session (3.3.5.5).
         if setup
@@ -586,9 +587,9 @@ pub(crate) struct SmbSessionNew;
 impl SessionSetupProperties for SmbSessionNew {
     const BINDING: bool = false;
 
-    async fn error_cleanup<A>(setup: &mut SessionSetup<Self, A>) -> crate::Result<()>
+    async fn error_cleanup<C>(setup: &mut SessionSetup<Self, C>) -> crate::Result<()>
     where
-        A: Authenticator,
+        C: SspiContext,
     {
         let Some(session) = setup.session_state.as_ref() else {
             log::trace!("No session to cleanup in setup.");
@@ -604,9 +605,9 @@ impl SessionSetupProperties for SmbSessionNew {
         setup.unregister_session().await
     }
 
-    async fn on_session_key_exchanged<A>(setup: &mut SessionSetup<Self, A>) -> crate::Result<()>
+    async fn on_session_key_exchanged<C>(setup: &mut SessionSetup<Self, C>) -> crate::Result<()>
     where
-        A: Authenticator,
+        C: SspiContext,
     {
         // Only on new sessions we need to initialize the session state with the keys.
         log::trace!("Session keys exchanged. Setting up session state.");
@@ -626,9 +627,9 @@ impl SessionSetupProperties for SmbSessionNew {
             )
     }
 
-    async fn on_setup_success<A>(setup: &mut SessionSetup<Self, A>) -> crate::Result<()>
+    async fn on_setup_success<C>(setup: &mut SessionSetup<Self, C>) -> crate::Result<()>
     where
-        A: Authenticator,
+        C: SspiContext,
     {
         log::trace!("Session setup successful");
         let result = setup
@@ -644,12 +645,12 @@ impl SessionSetupProperties for SmbSessionNew {
         session.ready(flags, &setup.conn_info)
     }
 
-    async fn init_session<A>(
-        _setup: &SessionSetup<Self, A>,
+    async fn init_session<C>(
+        _setup: &SessionSetup<Self, C>,
         session_id: u64,
     ) -> crate::Result<Arc<RwLock<SessionInfo>>>
     where
-        A: Authenticator,
+        C: SspiContext,
     {
         let session_info = SessionInfo::new(session_id);
         let session_info = Arc::new(RwLock::new(session_info));

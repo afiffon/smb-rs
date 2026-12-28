@@ -1,24 +1,28 @@
 //! Whole session setups against a loopback server that hashes and signs like a real one, with
-//! a scripted authenticator, so any mechanism's exchange can be tested without a KDC.
+//! a scripted security context, so any mechanism's exchange can be tested without a KDC.
 
 use super::*;
 #[cfg(feature = "encrypt_aes128ccm")]
 use crate::connection::{transformer::tests::server_encrypt, worker::tests::echo};
 use crate::{
+    AuthenticationError,
     connection::{
-        ConnectionConfig,
+        AuthMethodsConfig, ConnectionConfig,
         connection_info::tests::conn_info_for_test,
         tests::handler_for_test,
         transformer::tests::{has_session, session_with_channel},
         worker::tests::{frame, message, response, start_worker},
     },
     dialects::DialectImpl,
+    session::authenticator::{
+        Step,
+        tests::{ScriptStep, ScriptedContext},
+    },
 };
 #[cfg(feature = "encrypt_aes128ccm")]
 use smb_msg::EncryptedMessage;
 use smb_msg::{Dialect, ErrorResponse, SessionSetupResponse};
 use std::{
-    collections::VecDeque,
     io::{Read, Write},
     net::{SocketAddr, TcpListener},
     thread::JoinHandle,
@@ -66,68 +70,24 @@ fn reply(status: Status, token: &'static [u8], sign: Sign) -> Reply {
     }
 }
 
-/// One call to [`ScriptedAuthenticator::next`], and the state after it.
-struct ScriptStep {
-    /// The server token it must be called with.
-    input: &'static [u8],
-    output: &'static [u8],
-    key: Option<KeyToDerive>,
-    completed: bool,
-}
-
-/// Follows a script instead of a real mechanism.
-struct ScriptedAuthenticator {
-    steps: VecDeque<ScriptStep>,
-    key: Option<KeyToDerive>,
-    completed: bool,
-}
-
-impl ScriptedAuthenticator {
-    fn new(steps: Vec<ScriptStep>) -> Self {
-        Self {
-            steps: steps.into(),
-            key: None,
-            completed: false,
-        }
-    }
-}
-
-#[maybe_async(AFIT)]
-impl Authenticator for ScriptedAuthenticator {
-    async fn next(&mut self, gss_token: &[u8]) -> crate::Result<Vec<u8>> {
-        assert!(!self.completed, "the authentication has completed");
-        let step = self.steps.pop_front().expect("the script has ended");
-        assert_eq!(gss_token, step.input, "unexpected server token");
-        self.key = step.key;
-        self.completed = step.completed;
-        Ok(step.output.to_vec())
-    }
-
-    fn authentication_completed(&self) -> crate::Result<bool> {
-        Ok(self.completed)
-    }
-
-    fn has_session_key(&self) -> crate::Result<bool> {
-        Ok(self.key.is_some())
-    }
-
-    fn session_key(&self) -> crate::Result<KeyToDerive> {
-        Ok(self.key.expect("the script has no key yet"))
-    }
-}
-
+/// A step of a mechanism that has no rules of its own in [`Authenticator`], as Kerberos.
 fn step(
     input: &'static [u8],
     output: &'static [u8],
     key: Option<[u8; 16]>,
     completed: bool,
 ) -> ScriptStep {
-    ScriptStep {
-        input,
-        output,
-        key,
-        completed,
-    }
+    let step = Step {
+        token: output.to_vec(),
+        completed: completed.then(|| "Kerberos".into()),
+        session_key: key,
+    };
+    (input, Ok(step))
+}
+
+fn scripted(steps: Vec<ScriptStep>) -> Authenticator<ScriptedContext> {
+    let methods = AuthMethodsConfig::default().with_kerberos(true);
+    Authenticator::new(ScriptedContext(steps.into()), methods, false)
 }
 
 /// SMB 3.0.2 derives its keys without the preauthentication hash, 3.1.1 with it.
@@ -237,7 +197,7 @@ async fn run<T: SessionSetupProperties>(
     let worker = start_worker(addr).await;
     worker.negotaite_complete(info).await.unwrap();
     let upstream = handler_for_test(worker.clone());
-    let authenticator = ScriptedAuthenticator::new(steps);
+    let authenticator = scripted(steps);
     let mut setup =
         SessionSetup::<T, _>::with_authenticator(authenticator, &upstream, info, 7, primary)
             .await
@@ -275,7 +235,7 @@ fn one_round() -> Vec<ScriptStep> {
     ]
 }
 
-/// NTLM: two rounds, and a final token (the SPNEGO MIC) that keeps the key.
+/// Two rounds and a final token that keeps the key, as with NTLM.
 fn two_rounds() -> Vec<ScriptStep> {
     vec![
         step(b"", b"negotiate", None, false),
@@ -457,7 +417,7 @@ async fn success_does_not_affect_another_session() {
         let existing = session_with_channel(SESSION, SessionFlags::new(), &info);
         worker.session_started(&existing).await.unwrap();
         let upstream = handler_for_test(worker.clone());
-        let authenticator = ScriptedAuthenticator::new(one_round());
+        let authenticator = scripted(one_round());
         let mut setup = SessionSetup::<SmbSessionNew, _>::with_authenticator(
             authenticator,
             &upstream,
@@ -509,6 +469,27 @@ async fn unsigned_guest_success_by_signing_mode() {
         }
         assert_eq!(outcome.registered, accepted, "{mode:?}");
     }
+}
+
+/// Only a user who asks for a guest session is exempt from the server's MIC, whatever the
+/// server's flags say.
+#[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+async fn guest_flag_does_not_replace_the_servers_mic() {
+    let mut steps = two_rounds();
+    let (_, last) = steps.last_mut().unwrap();
+    last.as_mut().unwrap().completed = Some("NTLM".into());
+    let guest = Reply {
+        flags: SessionFlags::new().with_is_guest(true),
+        ..reply(SUCCESS, b"mic", No)
+    };
+    let info = info(Dialect::Smb0302, SigningMode::RequiredUnlessGuest);
+    let replies = vec![reply(MORE, b"challenge", No), guest];
+    let outcome = run::<SmbSessionNew>(&info, steps, replies, None).await;
+    assert!(matches!(
+        outcome.result,
+        Err(Error::Authentication(AuthenticationError::MissingServerMic))
+    ));
+    assert!(!outcome.registered);
 }
 
 /// Once there is a key, an unsigned failure, such as a forged STATUS_LOGON_FAILURE, is
