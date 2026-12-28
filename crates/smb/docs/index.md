@@ -149,7 +149,7 @@ The LZNT1, LZ77, and LZ77+Huffman compression algorithms are not supported. The 
 
 On Windows, the `native-auth` feature:
 
-* Adds `WindowsCredentials`, an identity that Windows already has. `WindowsCredentials::current()` is
+* Adds `Credentials::windows`, for an identity that Windows already has. `WindowsIdentity::CurrentUser` is
   the user who runs the process, or the client that the calling thread impersonates. Services that run as
   LocalSystem or NetworkService log on as the computer account.
 * Uses Windows' SSPI for user names and passwords too. To use `sspi-rs` instead, turn it off with
@@ -162,7 +162,7 @@ On Windows, the `native-auth` feature:
 # async fn main() -> smb::Result<()> {
 # let client = smb::Client::default();
 # let share = smb::UncPath::new("server")?.with_share("share")?;
-let me = smb::WindowsCredentials::current()?;
+let me = smb::Credentials::windows(smb::WindowsIdentity::CurrentUser)?;
 client.share_connect_with(&share, me).await?;
 # Ok(())}
 ```

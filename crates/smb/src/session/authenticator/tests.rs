@@ -226,7 +226,7 @@ fn implementation_is_chosen_by_credentials() {
         (password("/guest", ""), true, false),
         (password("user", &nt_hash), false, false),
         #[cfg(all(windows, feature = "native-auth"))]
-        (smb_sspi_native::WindowsCredentials::current().unwrap().into(), false, true),
+        (Credentials::windows(smb_sspi_native::WindowsIdentity::CurrentUser).unwrap(), false, true),
     ];
     for (credentials, guest, native) in cases {
         let authenticator = build(&credentials, methods(false, true)).unwrap();

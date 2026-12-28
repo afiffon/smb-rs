@@ -42,7 +42,7 @@ pub use encryptor_decryptor::{MessageDecryptor, MessageEncryptor};
 
 pub use signer::MessageSigner;
 #[cfg(all(windows, feature = "native-auth"))]
-pub use smb_sspi_native::WindowsCredentials;
+pub use smb_sspi_native::{WindowsCredentials, WindowsIdentity};
 pub use state::{ChannelInfo, SessionInfo};
 
 use setup::*;

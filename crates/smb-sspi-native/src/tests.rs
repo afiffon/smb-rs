@@ -18,7 +18,8 @@ use windows::{
 };
 
 use crate::{
-    Error, Packages, Result, SecurityContext, WindowsCredentials, credentials::SspiBuffer,
+    Error, Packages, Result, SecurityContext, WindowsCredentials, WindowsIdentity,
+    credentials::SspiBuffer,
 };
 
 /// An address, for which Windows doesn't try Kerberos.
@@ -194,7 +195,7 @@ fn ntlm_completes_with_the_servers_last_token() {
         (Packages::Ntlm, false),
         (Packages::Ntlm, true),
     ] {
-        let credentials = WindowsCredentials::current().unwrap();
+        let credentials = WindowsCredentials::new(WindowsIdentity::CurrentUser).unwrap();
         assert!(
             credentials
                 .account_name()
@@ -265,7 +266,7 @@ fn windows_does_not_require_a_mic() {
 /// Without NTLM there is no way to log on to an IP address.
 #[test]
 fn windows_does_not_offer_ntlm_when_excluded() {
-    let credentials = WindowsCredentials::current().unwrap();
+    let credentials = WindowsCredentials::new(WindowsIdentity::CurrentUser).unwrap();
     let mut client = credentials.context(Packages::Kerberos, SERVER).unwrap();
     let result = client.step(&Acceptor::negotiate_token());
     assert_eq!(code(result), Some(SEC_E_NO_CREDENTIALS.0));
@@ -321,7 +322,7 @@ fn identity_is_fixed_when_created() {
         )
         .unwrap();
         ImpersonateLoggedOnUser(token).unwrap();
-        let credentials = WindowsCredentials::current();
+        let credentials = WindowsCredentials::new(WindowsIdentity::CurrentUser);
         RevertToSelf().unwrap();
         CloseHandle(token).unwrap();
         credentials.unwrap()
@@ -330,7 +331,8 @@ fn identity_is_fixed_when_created() {
         &authenticate_message(impersonated).unwrap(),
         "smb-rs-test"
     ));
-    let current = authenticate_message(WindowsCredentials::current().unwrap());
+    let current =
+        authenticate_message(WindowsCredentials::new(WindowsIdentity::CurrentUser).unwrap());
     assert!(!current.is_some_and(|message| names(&message, "smb-rs-test")));
 }
 
@@ -338,7 +340,7 @@ fn identity_is_fixed_when_created() {
 #[test]
 fn anonymous_logon_sessions_are_rejected() {
     for luid in [0x3e5, 0x3e6] {
-        let result = WindowsCredentials::logon_session(luid);
+        let result = WindowsCredentials::new(WindowsIdentity::LogonSession(luid));
         assert_eq!(code(result), Some(SEC_E_NO_CREDENTIALS.0));
     }
 }
@@ -346,7 +348,7 @@ fn anonymous_logon_sessions_are_rejected() {
 /// The context requirements, notably that `USE_SESSION_KEY` is never one (#255).
 #[test]
 fn context_requirements() {
-    let credentials = WindowsCredentials::current().unwrap();
+    let credentials = WindowsCredentials::new(WindowsIdentity::CurrentUser).unwrap();
     for delegation in [true, false] {
         let credentials = credentials.clone().with_delegation(delegation);
         let context = SecurityContext::new(credentials, Packages::All, SERVER);

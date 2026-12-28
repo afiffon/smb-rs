@@ -1,7 +1,7 @@
 use std::fmt;
 
 #[cfg(all(windows, feature = "native-auth"))]
-use smb_sspi_native::WindowsCredentials;
+use smb_sspi_native::{WindowsCredentials, WindowsIdentity};
 use sspi::AuthIdentity;
 
 /// Who to log on as.
@@ -15,7 +15,7 @@ pub enum Credentials {
     /// A user name and a password.
     Password(AuthIdentity),
     /// An identity that Windows already has, such as the user who runs the process.
-    /// See [`WindowsCredentials::current`].
+    /// See [`Credentials::windows`].
     #[cfg(all(windows, feature = "native-auth"))]
     Windows(WindowsCredentials),
 }
@@ -27,6 +27,13 @@ impl Credentials {
             username: sspi::Username::parse(user_name).map_err(sspi::Error::from)?,
             password: password.into(),
         }))
+    }
+
+    /// An identity that Windows already has. Fixed by this call, whichever thread uses it later:
+    /// see [`WindowsCredentials::new`].
+    #[cfg(all(windows, feature = "native-auth"))]
+    pub fn windows(identity: WindowsIdentity) -> crate::Result<Self> {
+        Ok(Self::Windows(WindowsCredentials::new(identity)?))
     }
 
     /// Whether this is `/GUEST`, the user name that logs on as a guest.

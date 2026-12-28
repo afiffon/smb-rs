@@ -103,6 +103,7 @@ mod tests {
     use super::super::tests::{NEGOTIATE_TOKEN, info};
     use super::*;
     use crate::Credentials;
+    use smb_sspi_native::WindowsIdentity;
 
     #[test]
     fn packages_follow_auth_methods() {
@@ -140,7 +141,7 @@ mod tests {
     /// SPNEGO for an IP address, and nothing verifies the server.
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn ntlm_is_sent_inside_spnego() {
-        let credentials = WindowsCredentials::current().unwrap();
+        let credentials = WindowsCredentials::new(WindowsIdentity::CurrentUser).unwrap();
         for (negotiate_token, in_spnego) in [(NEGOTIATE_TOKEN, true), (&[], false)] {
             let mut info = info(AuthMethodsConfig::default().with_kerberos(false));
             info.negotiation.auth_buffer = negotiate_token.to_vec();
@@ -155,7 +156,7 @@ mod tests {
     /// is disabled.
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn disabled_ntlm_produces_no_token() {
-        let credentials = WindowsCredentials::current().unwrap();
+        let credentials = WindowsCredentials::new(WindowsIdentity::CurrentUser).unwrap();
         let info = info(AuthMethodsConfig::default().with_ntlm(false));
         let mut context = NativeContext::new(&credentials, &info).unwrap();
         assert!(context.step(&[]).await.is_err());

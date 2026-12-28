@@ -202,7 +202,7 @@ impl Cli {
     pub fn credentials(&self) -> smb::Result<Credentials> {
         if self.current_user {
             #[cfg(all(windows, feature = "native-auth"))]
-            return Ok(smb::WindowsCredentials::current()?.into());
+            return Credentials::windows(smb::WindowsIdentity::CurrentUser);
             #[cfg(not(all(windows, feature = "native-auth")))]
             return Err(smb::Error::UnsupportedOperation(
                 "--current-user needs Windows, and the native-auth feature".into(),

@@ -47,6 +47,20 @@ impl Packages {
     }
 }
 
+/// Which of Windows' own identities to log on with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WindowsIdentity {
+    /// The calling thread's: the client it impersonates, or else the process's user.
+    /// LocalSystem and NetworkService log on as the computer account.
+    CurrentUser,
+    /// The computer account, from LocalSystem's logon session. Requires the `SeTcbPrivilege`
+    /// (`SE_TCB_NAME`), which LocalSystem has and administrators don't.
+    LocalMachine,
+    /// Another logon session, by its LUID. Requires the `SeTcbPrivilege` too.
+    LogonSession(u64),
+}
+
 /// An identity that Windows logs on with: the caller's own, another logon session's, or a
 /// user name and a password.
 ///
@@ -61,24 +75,27 @@ pub struct WindowsCredentials {
 }
 
 impl WindowsCredentials {
-    /// The identity of the calling thread: the client it impersonates, or else the
-    /// process's user. LocalSystem and NetworkService log on as the computer account.
-    ///
-    /// This is not an `async` function, because Windows takes the identity from the calling
-    /// thread. If you impersonate a client, call it before any `.await`, which may move the
-    /// task to another thread. You may stop impersonating once it returns.
+    /// This is not an `async` function, because Windows takes [`WindowsIdentity::CurrentUser`]
+    /// from the calling thread. If you impersonate a client, call it before any `.await`, which
+    /// may move the task to another thread. You may stop impersonating once it returns.
     ///
     /// Fails for an account that is anonymous on the network, such as LocalService.
-    pub fn current() -> Result<Self> {
-        Self::check_not_anonymous(Self::current_logon_session()?)?;
-        Self::acquire(None, None)
-    }
-
-    /// The identity of another logon session, by its LUID. Requires the `SeTcbPrivilege`
-    /// (`SE_TCB_NAME`), which LocalSystem has.
-    pub fn logon_session(luid: u64) -> Result<Self> {
-        Self::check_not_anonymous(luid)?;
-        Self::acquire(Some(luid), None)
+    pub fn new(identity: WindowsIdentity) -> Result<Self> {
+        // From winnt.h: SYSTEM_LUID, ANONYMOUS_LOGON_LUID and LOCALSERVICE_LUID.
+        const LOCAL_SYSTEM: u64 = 0x3e7;
+        const ANONYMOUS_LOGON: u64 = 0x3e6;
+        const LOCAL_SERVICE: u64 = 0x3e5;
+        let luid = match identity {
+            WindowsIdentity::CurrentUser => None,
+            WindowsIdentity::LocalMachine => Some(LOCAL_SYSTEM),
+            WindowsIdentity::LogonSession(luid) => Some(luid),
+        };
+        let session = luid.map_or_else(Self::current_logon_session, Ok)?;
+        if [ANONYMOUS_LOGON, LOCAL_SERVICE].contains(&session) {
+            let message = format!("Logon session {session:#x} is anonymous on the network");
+            return Err(Error::new(SEC_E_NO_CREDENTIALS, message));
+        }
+        Self::acquire(luid, None)
     }
 
     /// For `smb`, whose `Credentials` take a password and apply its configuration.
@@ -149,19 +166,6 @@ impl WindowsCredentials {
             handles: Arc::new(handles),
             delegation: true,
         })
-    }
-
-    fn check_not_anonymous(luid: u64) -> Result<()> {
-        // From winnt.h: ANONYMOUS_LOGON_LUID and LOCALSERVICE_LUID.
-        const ANONYMOUS_LOGON: u64 = 0x3e6;
-        const LOCAL_SERVICE: u64 = 0x3e5;
-        match luid {
-            ANONYMOUS_LOGON | LOCAL_SERVICE => Err(Error::new(
-                SEC_E_NO_CREDENTIALS,
-                format!("Logon session {luid:#x} is anonymous on the network"),
-            )),
-            _ => Ok(()),
-        }
     }
 
     /// The logon session of the calling thread's token, or else of the process's.

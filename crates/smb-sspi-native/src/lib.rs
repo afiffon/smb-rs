@@ -13,7 +13,7 @@ mod context;
 mod credentials;
 
 pub use context::{Completed, SecurityContext, Step};
-pub use credentials::{Packages, WindowsCredentials};
+pub use credentials::{Packages, WindowsCredentials, WindowsIdentity};
 
 use windows::core::HRESULT;
 

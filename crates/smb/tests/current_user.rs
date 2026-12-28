@@ -5,7 +5,7 @@ mod common;
 
 use common::{TestConstants, connect_as, default_connection_config, smb_tests_server, use_file};
 use serial_test::serial;
-use smb::{ClientConfig, WindowsCredentials, connection::AuthMethodsConfig};
+use smb::{ClientConfig, Credentials, WindowsIdentity, connection::AuthMethodsConfig};
 
 #[test_log::test(maybe_async::test(
     not(feature = "async"),
@@ -20,7 +20,7 @@ async fn test_current_user() -> smb::Result<()> {
         let (client, share) = connect_as(
             &smb_tests_server(),
             TestConstants::DEFAULT_SHARE,
-            WindowsCredentials::current()?.into(),
+            Credentials::windows(WindowsIdentity::CurrentUser)?,
             ClientConfig::default().with_connection(config),
         )
         .await?;
