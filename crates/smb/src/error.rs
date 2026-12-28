@@ -381,8 +381,6 @@ impl Error {
     }
 }
 
-/// The one place transport errors become [`enum@Error`]s, so callers match on the same
-/// variants whatever the transport or threading model.
 impl From<sspi::Error> for Error {
     fn from(error: sspi::Error) -> Self {
         AuthenticationError::from(error).into()
@@ -424,6 +422,8 @@ impl From<smb_sspi_native::Error> for Error {
     }
 }
 
+/// The one place transport errors become [`enum@Error`]s, so callers match on the same
+/// variants whatever the transport or threading model.
 impl From<TransportError> for Error {
     fn from(error: TransportError) -> Self {
         match error {
