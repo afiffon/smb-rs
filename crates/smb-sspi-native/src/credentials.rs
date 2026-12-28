@@ -135,7 +135,8 @@ impl WindowsCredentials {
         self.account_name.as_deref()
     }
 
-    /// For `smb`: starts an authentication to `cifs/<server_name>` with one of `packages`. Each session setup needs a context of its own, and so does each channel.
+    /// For `smb`: starts an authentication to `cifs/<server_name>` with one of
+    /// `packages`. Each session setup needs a context of its own, and so does each channel.
     ///
     /// Fails if Windows couldn't acquire the credentials for `packages`.
     #[doc(hidden)]

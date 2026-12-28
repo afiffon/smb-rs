@@ -191,7 +191,7 @@ pub enum AuthenticationError {
     /// same codes as `sspi-rs`.
     #[error("{0}")]
     Sspi(#[from] sspi::Error),
-    /// Windows failed with a code that isn't one of [`sspi::ErrorKind`].
+    /// Windows failed with a less common code, which isn't converted to an [`sspi::ErrorKind`].
     #[error("{message} ({code:#010x})")]
     Windows {
         /// The `HRESULT`.
