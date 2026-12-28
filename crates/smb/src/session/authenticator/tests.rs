@@ -208,11 +208,11 @@ pub(super) const NEGOTIATE_TOKEN: &[u8] = &[
     0x4, 0x1, 0x82, 0x37, 0x2, 0x2, 0xa,
 ];
 
-/// Password logons use Windows' SSPI, if it is there and supports them. Only the credentials make
-/// a guest.
+/// Password logons use Windows' SSPI, unless this build prefers `sspi-rs` or only
+/// `sspi-rs` supports them. Only the credentials make a guest.
 #[test]
 fn implementation_is_chosen_by_credentials() {
-    let native = cfg!(all(windows, feature = "native-auth"));
+    let native = cfg!(all(windows, not(feature = "sspi-rs")));
     let password = |user, password: &str| Credentials::password(user, password.into()).unwrap();
     let nt_hash = format!("{}{}", sspi::NTLM_HASH_PREFIX, "0".repeat(32));
     let build = |credentials: &Credentials, methods| {
@@ -226,7 +226,7 @@ fn implementation_is_chosen_by_credentials() {
         (password("DOMAIN\\user", "password"), false, native),
         (password("/guest", ""), true, false),
         (password("user", &nt_hash), false, false),
-        #[cfg(all(windows, feature = "native-auth"))]
+        #[cfg(windows)]
         (Credentials::windows(smb_sspi_native::WindowsIdentity::CurrentUser).unwrap(), false, true),
     ];
     for (credentials, guest, native) in cases {
@@ -390,7 +390,7 @@ async fn sspi_rs_exchanges() {
     check_exchanges(|info| SspiRsContext::new(identity(), info).unwrap()).await;
 }
 
-#[cfg(all(windows, feature = "native-auth"))]
+#[cfg(windows)]
 #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
 async fn native_exchanges() {
     let credentials = NativeContext::password_credentials(&identity()).unwrap();

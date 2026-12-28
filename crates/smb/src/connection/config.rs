@@ -176,32 +176,17 @@ pub struct AuthMethodsConfig {
     pub(crate) ntlm: bool,
 
     /// Whether to try using Kerberos authentication.
-    /// This is supported only if the `kerberos` feature is enabled, or on Windows with the
-    /// `native-auth` feature, and if so, enabled by default.
+    /// This is enabled by default on Windows, and elsewhere with the `kerberos` feature, which
+    /// is what `sspi-rs` needs. So with the `sspi-rs` feature but without `kerberos`, it only
+    /// applies to an identity that Windows already has, and not to a user name and a password.
     pub(crate) kerberos: bool,
-
-    /// Whether to log on with Windows' own SSPI, rather than with `sspi-rs`, when given a user
-    /// name and a password. This is enabled by default, and does nothing on other systems.
-    /// Without it, Kerberos needs the `kerberos` feature.
-    ///
-    /// Windows takes its Kerberos settings from the system, and ignores
-    /// [`ConnectionConfig::client_name`] and the environment variables of `sspi-rs`. A guest
-    /// (`/GUEST`) and an NT hash always use `sspi-rs`, and an identity that Windows already has
-    /// (`WindowsCredentials`) never does.
-    #[cfg(feature = "native-auth")]
-    pub(crate) native_sspi: bool,
 }
 
 impl Default for AuthMethodsConfig {
     fn default() -> Self {
         Self {
             ntlm: true,
-            kerberos: cfg!(any(
-                feature = "kerberos",
-                all(windows, feature = "native-auth")
-            )),
-            #[cfg(feature = "native-auth")]
-            native_sspi: true,
+            kerberos: cfg!(any(windows, feature = "kerberos")),
         }
     }
 }

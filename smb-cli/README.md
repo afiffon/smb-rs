@@ -24,7 +24,7 @@ On Windows, `--current-user` logs on as the user who runs the command, instead o
 cargo run -- --current-user info '\\server\share\dir'
 ```
 
-User names and passwords also go through Windows' own SSPI there. To use `sspi-rs`, add `--sspi-rs`.
+User names and passwords also go through Windows' own SSPI there. To use `sspi-rs`, build with `--features sspi-rs`.
 
 | Command | What it does |
 | --- | --- |
@@ -33,7 +33,7 @@ User names and passwords also go through Windows' own SSPI there. To use `sspi-r
 | `watch` | Reports changes in a directory |
 | `security` | Shows or changes the permissions of a file or directory |
 
-QUIC is off by default, and so is Kerberos with `sspi-rs`, the only kind outside Windows. To include them, run `cargo run --features kerberos,quic -- --help`.
+QUIC is off by default, and so is Kerberos outside Windows. To include them, run `cargo run --features kerberos,quic -- --help`.
 
 ## Profiling
 

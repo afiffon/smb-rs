@@ -43,7 +43,7 @@ impl SspiRsContext {
     }
 
     /// Whether the password is an NT hash, which only `sspi-rs` can log on with.
-    #[cfg(all(windows, feature = "native-auth"))]
+    #[cfg(windows)]
     pub fn is_nt_hash(identity: &AuthIdentity) -> bool {
         identity
             .password

@@ -38,7 +38,7 @@ pub use resource::{
     Resource, ResourceHandle, WriteAt, WriteAtChannel,
 };
 pub use session::{Credentials, Session};
-#[cfg(all(windows, feature = "native-auth"))]
+#[cfg(windows)]
 pub use session::{WindowsCredentials, WindowsIdentity};
 pub use tree::{DfsRootTreeRef, Tree};
 

@@ -54,12 +54,6 @@ pub struct Cli {
     #[arg(long, conflicts_with_all = ["username", "password"])]
     pub current_user: bool,
 
-    /// Logs on with sspi-rs instead of Windows' own SSPI. Kerberos then needs the `kerberos`
-    /// feature. Does nothing on other systems.
-    #[cfg(feature = "native-auth")]
-    #[arg(long, conflicts_with = "current_user")]
-    pub sspi_rs: bool,
-
     /// Sets the message signing policy.
     #[arg(long, default_value_t = CliSigningMode::default())]
     pub signing: CliSigningMode,
@@ -201,11 +195,11 @@ impl Cli {
     /// Who to log on as.
     pub fn credentials(&self) -> smb::Result<Credentials> {
         if self.current_user {
-            #[cfg(all(windows, feature = "native-auth"))]
+            #[cfg(windows)]
             return Credentials::windows(smb::WindowsIdentity::CurrentUser);
-            #[cfg(not(all(windows, feature = "native-auth")))]
+            #[cfg(not(windows))]
             return Err(smb::Error::UnsupportedOperation(
-                "--current-user needs Windows, and the native-auth feature".into(),
+                "--current-user needs Windows".into(),
             ));
         }
         match (&self.username, &self.password) {
@@ -247,8 +241,6 @@ impl Cli {
         let auth_methods = AuthMethodsConfig::default()
             .with_ntlm(!self.no_ntlm)
             .with_kerberos(!self.no_kerberos);
-        #[cfg(feature = "native-auth")]
-        let auth_methods = auth_methods.with_native_sspi(!self.sspi_rs);
         let connection = ConnectionConfig::default()
             .with_max_dialect(Some(max_dialect))
             .with_timeout(

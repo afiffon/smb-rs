@@ -191,8 +191,7 @@ pub enum AuthenticationError {
     /// same codes as `sspi-rs`.
     #[error("{0}")]
     Sspi(#[from] sspi::Error),
-    /// Windows failed with a code that isn't one of [`sspi::ErrorKind`], such as
-    /// `ERROR_PRIVILEGE_NOT_HELD` (0x80070522).
+    /// Windows failed with a code that isn't one of [`sspi::ErrorKind`].
     #[error("{message} ({code:#010x})")]
     Windows {
         /// The `HRESULT`.
@@ -390,7 +389,7 @@ impl From<sspi::Error> for Error {
     }
 }
 
-#[cfg(all(windows, feature = "native-auth"))]
+#[cfg(windows)]
 impl From<smb_sspi_native::Error> for AuthenticationError {
     fn from(smb_sspi_native::Error { code, message }: smb_sspi_native::Error) -> Self {
         use sspi::ErrorKind::*;
@@ -418,7 +417,7 @@ impl From<smb_sspi_native::Error> for AuthenticationError {
     }
 }
 
-#[cfg(all(windows, feature = "native-auth"))]
+#[cfg(windows)]
 impl From<smb_sspi_native::Error> for Error {
     fn from(error: smb_sspi_native::Error) -> Self {
         AuthenticationError::from(error).into()
@@ -569,7 +568,7 @@ mod tests {
         ));
     }
 
-    #[cfg(all(windows, feature = "native-auth"))]
+    #[cfg(windows)]
     #[test]
     fn windows_errors_keep_their_code() {
         let convert = |code| {

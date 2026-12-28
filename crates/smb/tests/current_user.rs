@@ -1,5 +1,5 @@
 //! Logs on as the Windows user who runs the tests, without a password.
-#![cfg(all(windows, feature = "native-auth"))]
+#![cfg(windows)]
 
 mod common;
 

@@ -132,8 +132,8 @@ The other features work with every threading model, unless noted otherwise:
 | `compress_pattern_v1` | Yes | Pattern_V1, for decompression only |
 | `netbios-transport` | Yes | SMB over NetBIOS (port 139) |
 | `quic` | No | SMB over QUIC (port 443); `async` only |
-| `native-auth` | Yes | On Windows, authentication (NTLM and Kerberos) with its own SSPI; see [Authentication](#authentication) |
-| `kerberos` | No | Kerberos authentication with `sspi-rs`, on any system |
+| `kerberos` | No | Kerberos authentication with `sspi-rs`. Windows' own SSPI doesn't need it |
+| `sspi-rs` | No | On Windows, `sspi-rs` instead of Windows' own SSPI for user names and passwords; see [Authentication](#authentication) |
 | `posix` | No | SMB3 POSIX extensions |
 | `std-fs-impls` | Yes | Copying to and from local files (`std::fs::File` or `tokio::fs::File`) |
 | `minimal-security-checks` | No | Dropping the connection only when MS-SMB2 requires it; see [Security violations](#security-violations) |
@@ -147,17 +147,26 @@ The LZNT1, LZ77, and LZ77+Huffman compression algorithms are not supported. The 
 [`Client::share_connect`][crate::Client::share_connect] takes a user name and a password, and
 [`Client::share_connect_with`][crate::Client::share_connect_with] any [`Credentials`][crate::Credentials].
 
-On Windows, the `native-auth` feature:
+On Windows, a user name and a password log on through Windows' own SSPI, with NTLM or Kerberos. Other systems use the
+[`sspi`](https://crates.io/crates/sspi) crate (`sspi-rs`), and so does Windows:
 
-* Adds `Credentials::windows`, for an identity that Windows already has. `WindowsIdentity::CurrentUser` is
-  the user who runs the process, or the client that the calling thread impersonates. Services that run as
-  LocalSystem or NetworkService log on as the computer account.
-* Uses Windows' SSPI for user names and passwords too. To use `sspi-rs` instead, turn it off with
-  [`AuthMethodsConfig::with_native_sspi(false)`][crate::connection::AuthMethodsConfig].
+* For a guest (`/GUEST`), and for an NT hash instead of a password, which Windows' SSPI doesn't support.
+* With the `sspi-rs` feature, for all user names and passwords. Any crate in your build that enables it does so for all of
+  them. Unlike Windows' SSPI, `sspi-rs` uses
+  [`ConnectionConfig::client_name`][crate::ConnectionConfig::client_name] and `SSPI_KDC_URL`, and needs the `kerberos`
+  feature for Kerberos.
+
+`Credentials::windows`, which exists only on Windows, logs on without a password, always through Windows' own SSPI:
+
+| `WindowsIdentity` | Logs on as |
+| --- | --- |
+| `CurrentUser` | The user who runs the process, or the client that the calling thread impersonates |
+| `LocalMachine` | The computer account. Only for LocalSystem, or another process with `SeTcbPrivilege` |
+| `LogonSession(luid)` | The user of another logon session. Needs `SeTcbPrivilege` too |
 
 ```rust,no_run
-# #[cfg(not(all(windows, feature = "native-auth", feature = "async")))] fn main() {}
-# #[cfg(all(windows, feature = "native-auth", feature = "async"))]
+# #[cfg(not(all(windows, feature = "async")))] fn main() {}
+# #[cfg(all(windows, feature = "async"))]
 # #[tokio::main]
 # async fn main() -> smb::Result<()> {
 # let client = smb::Client::default();

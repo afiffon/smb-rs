@@ -79,7 +79,8 @@ impl WindowsCredentials {
     /// from the calling thread. If you impersonate a client, call it before any `.await`, which
     /// may move the task to another thread. You may stop impersonating once it returns.
     ///
-    /// Fails for an account that is anonymous on the network, such as LocalService.
+    /// Fails for an account that is anonymous on the network, such as LocalService. Without the
+    /// privilege that `identity` needs, Windows says that there are no credentials.
     pub fn new(identity: WindowsIdentity) -> Result<Self> {
         // From winnt.h: SYSTEM_LUID, ANONYMOUS_LOGON_LUID and LOCALSERVICE_LUID.
         const LOCAL_SYSTEM: u64 = 0x3e7;
@@ -100,8 +101,7 @@ impl WindowsCredentials {
 
     /// For `smb`, whose `Credentials` take a password and apply its configuration.
     ///
-    /// `user_name` may be a user principal name (`user@domain`),
-    /// without a `domain`.
+    /// `user_name` may be a user principal name (`user@domain`), without a `domain`.
     ///
     /// Windows doesn't check them until it logs on to a server. Fails if `user_name` is empty.
     #[doc(hidden)]
@@ -135,8 +135,7 @@ impl WindowsCredentials {
         self.account_name.as_deref()
     }
 
-    /// For `smb`: starts an authentication to `server_name`'s SMB service (`cifs/<server_name>`) with one
-    /// of `packages`. Each session setup needs a context of its own, and so does each channel.
+    /// For `smb`: starts an authentication to `cifs/<server_name>` with one of `packages`. Each session setup needs a context of its own, and so does each channel.
     ///
     /// Fails if Windows couldn't acquire the credentials for `packages`.
     #[doc(hidden)]

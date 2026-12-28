@@ -4,12 +4,12 @@ use crate::crypto::KeyToDerive;
 use crate::{AuthenticationError, Error};
 use maybe_async::maybe_async;
 
-#[cfg(all(windows, feature = "native-auth"))]
+#[cfg(windows)]
 mod native;
 mod spnego;
 mod sspi_rs;
 
-#[cfg(all(windows, feature = "native-auth"))]
+#[cfg(windows)]
 use native::NativeContext;
 use sspi_rs::SspiRsContext;
 
@@ -50,7 +50,7 @@ impl Step {
 /// The SSPI implementation in use.
 pub(crate) enum AnyContext {
     SspiRs(Box<SspiRsContext>),
-    #[cfg(all(windows, feature = "native-auth"))]
+    #[cfg(windows)]
     Native(NativeContext),
 }
 
@@ -59,7 +59,7 @@ impl SspiContext for AnyContext {
     async fn step(&mut self, token: &[u8]) -> crate::Result<Step> {
         match self {
             Self::SspiRs(context) => context.step(token).await,
-            #[cfg(all(windows, feature = "native-auth"))]
+            #[cfg(windows)]
             Self::Native(context) => context.step(token).await,
         }
     }
@@ -90,14 +90,14 @@ impl Authenticator {
         log::debug!("Authenticating user {credentials}.");
         let guest = credentials.is_guest();
         let context = match credentials {
-            #[cfg(all(windows, feature = "native-auth"))]
+            #[cfg(windows)]
             Credentials::Windows(credentials) => {
                 AnyContext::Native(NativeContext::new(&credentials, conn_info)?)
             }
             // Windows' SSPI supports neither a guest nor an NT hash.
-            #[cfg(all(windows, feature = "native-auth"))]
+            #[cfg(windows)]
             Credentials::Password(identity)
-                if conn_info.config.auth_methods.native_sspi
+                if cfg!(not(feature = "sspi-rs"))
                     && !guest
                     && !SspiRsContext::is_nt_hash(&identity) =>
             {

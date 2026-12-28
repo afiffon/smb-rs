@@ -1,6 +1,6 @@
 use std::fmt;
 
-#[cfg(all(windows, feature = "native-auth"))]
+#[cfg(windows)]
 use smb_sspi_native::{WindowsCredentials, WindowsIdentity};
 use sspi::AuthIdentity;
 
@@ -16,7 +16,7 @@ pub enum Credentials {
     Password(AuthIdentity),
     /// An identity that Windows already has, such as the user who runs the process.
     /// See [`Credentials::windows`].
-    #[cfg(all(windows, feature = "native-auth"))]
+    #[cfg(windows)]
     Windows(WindowsCredentials),
 }
 
@@ -31,7 +31,7 @@ impl Credentials {
 
     /// An identity that Windows already has. Fixed by this call, whichever thread uses it later:
     /// see [`WindowsCredentials::new`].
-    #[cfg(all(windows, feature = "native-auth"))]
+    #[cfg(windows)]
     pub fn windows(identity: WindowsIdentity) -> crate::Result<Self> {
         Ok(Self::Windows(WindowsCredentials::new(identity)?))
     }
@@ -48,7 +48,7 @@ impl fmt::Display for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Password(identity) => f.write_str(identity.username.inner()),
-            #[cfg(all(windows, feature = "native-auth"))]
+            #[cfg(windows)]
             Self::Windows(credentials) => f.write_str(
                 credentials
                     .account_name()
@@ -64,7 +64,7 @@ impl From<AuthIdentity> for Credentials {
     }
 }
 
-#[cfg(all(windows, feature = "native-auth"))]
+#[cfg(windows)]
 impl From<WindowsCredentials> for Credentials {
     fn from(credentials: WindowsCredentials) -> Self {
         Self::Windows(credentials)

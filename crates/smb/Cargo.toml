@@ -63,7 +63,7 @@ lz4_flex = { workspace = true, features = ["std"], optional = true }
 
 # Windows' own SSPI
 [target.'cfg(windows)'.dependencies]
-smb-sspi-native = { workspace = true, optional = true }
+smb-sspi-native = { workspace = true }
 
 # Dev - Tests
 [dev-dependencies]
@@ -83,7 +83,6 @@ default = [
     "async",
     "std-fs-impls",
     "netbios-transport",
-    "native-auth",
 ]
 
 # Threading models
@@ -134,8 +133,9 @@ netbios-transport = ["smb-transport/netbios-transport"]
 # Kerberos requires reqwest for HTTP transport, for kerberos
 kerberos = ["reqwest", "dep:byteorder"]
 
-# On Windows, authenticate with its own SSPI rather than sspi-rs. Does nothing elsewhere.
-native-auth = ["dep:smb-sspi-native"]
+# On Windows, log on with a user name and a password through sspi-rs, as other systems do,
+# rather than through Windows' own SSPI. Does nothing elsewhere.
+sspi-rs = []
 
 # Implement traits for std::fs::File/tokio::fs::File
 std-fs-impls = ["tokio?/fs"]
@@ -164,7 +164,6 @@ features = [
     "encrypt",
     "compress",
     "kerberos",
-    "native-auth",
     "quic",
     "posix",
 ]
