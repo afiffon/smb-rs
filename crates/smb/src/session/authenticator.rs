@@ -121,20 +121,25 @@ impl SspiAuthenticator {
     }
 
     /// Fails if NTLM completed without the server's SPNEGO `mechListMIC`, which proves that
-    /// the server knows the password (MS-SPNG 3.3.5.1). It is what authenticates the server
-    /// of a guest session, whose final response isn't signed.
+    /// the server knows the password (RFC 4178, section 5). It is what authenticates the
+    /// server of a guest session, whose final response isn't signed.
     ///
-    /// SSPI requires the MIC once the server selects NTLM, but a server can avoid that by
-    /// leaving `supportedMech` out of its challenge, although RFC 4178 (4.2.2) requires it.
-    /// NTLM then completes with the AUTHENTICATE message, before the server's last token.
-    fn _check_ntlm_mic(&self, status: sspi::SecurityStatus, output: &[u8]) -> crate::Result<()> {
+    /// The server can only make the MIC after the client's AUTHENTICATE message. So NTLM must
+    /// not complete in the step that makes that message, and the session key: `had_session_key`
+    /// is whether there was a key before this step. SSPI allows it if the server's challenge
+    /// has no `supportedMech`, although RFC 4178 (4.2.2) requires it.
+    fn _check_ntlm_mic(
+        &self,
+        status: sspi::SecurityStatus,
+        had_session_key: bool,
+    ) -> crate::Result<()> {
         if status == sspi::SecurityStatus::Ok
             && self.ssp.negotiated_protocol().is_ntlm()
-            && !output.is_empty()
+            && !had_session_key
             && !self.guest_user
         {
             return Err(Error::InvalidMessage(
-                "The server's NTLM challenge does not select NTLM, so SPNEGO can't verify the server.".into(),
+                "NTLM completed before the server could send its SPNEGO MIC, so the server is not verified.".into(),
             ));
         }
         Ok(())
@@ -157,6 +162,7 @@ impl Authenticator for SspiAuthenticator {
         if self.authentication_completed()? {
             return Err(Error::InvalidState("Authentication already done.".into()));
         }
+        let had_session_key = self.has_session_key()?;
 
         let mut output_buffer = vec![SecurityBuffer::new(Vec::new(), BufferType::Token)];
         let target_name = Self::make_sspi_target_name(&self.server_hostname);
@@ -215,7 +221,7 @@ impl Authenticator for SspiAuthenticator {
             .ok_or_else(|| Error::InvalidState("SSPI output buffer is empty.".to_string()))?
             .buffer;
 
-        self._check_ntlm_mic(result.status, &output_buffer)?;
+        self._check_ntlm_mic(result.status, had_session_key)?;
         self.current_state = Some(result);
         // Reject unsupported SSPI statuses before an output token can be sent.
         self.authentication_completed()?;
@@ -264,7 +270,8 @@ mod tests {
         Real,
         CorruptMic,
         OmitMic,
-        OmitSupportedMech,
+        /// With this `negState`.
+        OmitSupportedMech(u8),
     }
 
     /// A DER element.
@@ -279,12 +286,12 @@ mod tests {
     }
 
     /// A NegTokenResp (RFC 4178) with the NTLM message in `challenge`, but no supportedMech.
-    fn without_supported_mech(challenge: &[u8]) -> Vec<u8> {
+    fn without_supported_mech(challenge: &[u8], neg_state: u8) -> Vec<u8> {
         let ntlm = challenge
             .windows(8)
             .position(|w| w == b"NTLMSSP\0")
             .unwrap();
-        let state = [0xa0, 3, 0x0a, 1, 1]; // accept-incomplete
+        let state = [0xa0, 3, 0x0a, 1, neg_state];
         let token = der(0xa2, &der(0x04, &challenge[ntlm..]));
         der(0xa1, &der(0x30, &[&state[..], &token].concat()))
     }
@@ -350,8 +357,10 @@ mod tests {
         let (status, challenge) = server_step(negotiate);
         assert_eq!(status, SecurityStatus::ContinueNeeded);
 
-        if server_token == ServerToken::OmitSupportedMech {
-            let result = client.next(&without_supported_mech(&challenge)).await;
+        if let ServerToken::OmitSupportedMech(neg_state) = server_token {
+            let result = client
+                .next(&without_supported_mech(&challenge, neg_state))
+                .await;
             assert!(
                 matches!(result, Err(Error::InvalidMessage(_))),
                 "{result:?}"
@@ -416,7 +425,11 @@ mod tests {
     /// session.
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn challenge_without_supported_mech_is_rejected() {
-        check_spnego_exchange(ServerToken::OmitSupportedMech).await;
+        const ACCEPT_COMPLETED: u8 = 0;
+        const ACCEPT_INCOMPLETE: u8 = 1;
+        for neg_state in [ACCEPT_COMPLETED, ACCEPT_INCOMPLETE] {
+            check_spnego_exchange(ServerToken::OmitSupportedMech(neg_state)).await;
+        }
     }
 
     /// #255: `USE_SESSION_KEY` makes Kerberos start with a user-to-user TGT-REQ, which a
