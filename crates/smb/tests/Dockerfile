@@ -1,14 +1,27 @@
-FROM ghcr.io/servercontainers/samba:smbd-only-latest
+# The server for the integration tests: a Samba file server that accepts NTLM,
+# Kerberos and guests, and its KDC (a Samba AD DC), in one container.
+# Test fixture only: the realm and the credentials are throwaway.
+FROM debian:trixie-slim
 
-ENV NETBIOS_DISABLE=1
-ENV AVAHI_DISABLE=1
-ENV WSDD2_DISABLE=1
-
-ENV SAMBA_GLOBAL_CONFIG_smb3_SPACE_unix_SPACE_extensions=yes
-
-# Enable only 2.0.2 - 3.1.1 dialects.
-ENV SAMBA_GLOBAL_CONFIG_server_SPACE_min_SPACE_protocol=SMB2_02
-ENV SAMBA_GLOBAL_CONFIG_server_SPACE_max_SPACE_protocol=SMB3_11
-
-RUN mkdir -p /shares/MyShare /shares/PublicShare && \
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        samba samba-ad-dc samba-ad-provision samba-vfs-modules smbclient ldb-tools && \
+    rm -rf /var/lib/apt/lists/* /etc/samba/smb.conf && \
+    mkdir -p /shares/MyShare /shares/PublicShare && \
     chmod -R 777 /shares
+
+# The realm and the domain are also in smb.conf.
+ENV REALM=SMB.TEST \
+    DOMAIN=SMBTEST \
+    SERVICE_NAME=localhost \
+    TEST_USER=LocalAdmin \
+    TEST_PASSWORD=123456 \
+    EXTRA_GLOBAL_CONFIG=
+
+COPY smb.conf /etc/samba/smb.conf
+COPY entrypoint.sh /entrypoint.sh
+ENTRYPOINT ["/bin/sh", "/entrypoint.sh"]
+
+# Healthy once a Kerberos logon to the share works.
+HEALTHCHECK --interval=2s --timeout=10s --retries=60 \
+    CMD smbclient //files.smb.test/MyShare -I 127.0.0.1 -U "$TEST_USER@$REALM%$TEST_PASSWORD" --use-kerberos=required -c ls

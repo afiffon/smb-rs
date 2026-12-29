@@ -60,7 +60,9 @@ temp-env = "0.3.5"
 # Authentication
 # Exact pin: sspi patch releases have moved its pinned RustCrypto and picky
 # dependencies (e.g. 0.23.1), so each upgrade is taken on purpose.
-sspi = { version = "=0.23.1", default-features = false }
+sspi = { version = "=0.24.0", default-features = false }
+# Same release as sspi 0.24 (`SessionKeys::session_key` and `AuthIdentity::password` are secrecy types).
+secrecy = "0.10"
 
 # Crypto
 sha2 = "0.11"

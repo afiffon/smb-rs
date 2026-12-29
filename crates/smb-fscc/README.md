@@ -1,7 +1,11 @@
-# SMB FSCC (File System Control Codes)
+# smb-fscc
 
-This crate contains SMB FSCC (File System Control Codes) implementation, that is used by SMB for file system operations.
+Part of the [`smb-rs`](https://github.com/afiffon/smb-rs) project, and used by its [`smb`](https://crates.io/crates/smb) crate.
 
-Those are mostly common windows file information structures, used for SMB get/set file info operations.
+File system structures from
+[MS-FSCC](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/efbfe127-73ad-4140-9967-ec6500e66d5e)
+(File System Control Codes), which SMB uses to:
 
-> This crate is a part of the `smb-rs` project
+- Query and set file and file system information.
+- List directories, and report changes in them.
+- Describe file attributes, access masks, and quotas.

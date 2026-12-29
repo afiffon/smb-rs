@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::{Error, msg_handler::IncomingMessage};
 
 use super::{backend_trait::MultiWorkerBackend, base::ParallelWorker};
+use crate::connection::worker::StopReason;
 
 /// A message to the send thread.
 #[derive(Debug)]
@@ -85,11 +86,16 @@ impl ThreadingBackend {
             }
         }
         log::debug!("Receive loop finished. Cleaning up.");
-        worker.stop_and_fail_waiters();
-        // The worker is stopped now, so waking the send thread ends its loop, which then
-        // shuts the connection down, as `stop` would.
-        if closed_by_server && worker.sender.send(SendLoopMessage::Stop).is_err() {
-            log::debug!("Send loop already exited; nothing to wake.");
+        worker.stop_and_fail_waiters(StopReason::ConnectionClosed);
+        if closed_by_server {
+            // The worker is stopped now, so waking the send thread ends its loop. If it is
+            // blocked in a write instead, closing the connection ends it: the loop may have
+            // ended on a security violation, with the server still connected but not
+            // reading. The async backend's token does the same.
+            if worker.sender.send(SendLoopMessage::Stop).is_err() {
+                log::debug!("Send loop already exited; nothing to wake.");
+            }
+            self.disconnect();
         }
     }
 
@@ -194,14 +200,20 @@ impl MultiWorkerBackend for ThreadingBackend {
         // The send thread may be blocked in a write (the peer stopped reading) and never see
         // the message, and the receive thread is blocked in a read. Closing the connection
         // from here ends both, without relying on either loop to make progress.
-        if let Err(e) = self.connection.shutdown() {
-            log::debug!("Failed to shut down the connection: {e}");
-        }
+        self.disconnect();
 
         // Join both threads, also when the first one panicked.
         join_all(ThreadGroupTag::WorkerThreads, [handles.0, handles.1])?;
 
         Ok(())
+    }
+
+    fn disconnect(&self) {
+        // Wakes the receive thread with a closed connection. It then ends as on a server
+        // close, and wakes the send thread.
+        if let Err(e) = self.connection.shutdown() {
+            log::debug!("Failed to shut down the connection: {e}");
+        }
     }
 
     fn wrap_msg_to_send(msg: IoVec) -> Self::SendMessage {

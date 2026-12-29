@@ -3,22 +3,24 @@
 `smb-rs` is a pure-Rust SMB2/3 client library (`smb` crate) with a CLI
 (`smb-cli`). It is a Cargo workspace (`Cargo.toml`, `resolver = "2"`, edition
 2024, `rust-version = 1.93.0`). All crates share one version (currently
-`0.13.0`, pinned with `=` in `[workspace.dependencies]`).
+`0.14.0`, pinned with `=` in `[workspace.dependencies]`).
 
 For the connection worker and transport internals, see
 [connection-worker.md](connection-worker.md).
+For authentication and session setup, see [session-setup.md](session-setup.md).
+For the message signing policy (`SigningMode`), see [signing.md](signing.md).
 
 ## Crates
 
 | Crate | Path | Responsibility |
 | --- | --- | --- |
 | `smb` | `crates/smb` | The client: `Client`, `Connection`, `Session`, `Tree`, and resources (`File`, `Directory`, `Pipe`). Also negotiation, authentication (NTLM/Kerberos via `sspi`), signing and encryption (`crypto/`), compression, credits and message ids, and the connection worker. Re-exports `smb-msg`, `smb-dtyp`, `smb-fscc`, `smb_transport as transport`, and `smb_rpc as rpc`. |
-| `smb-transport` | `crates/smb-transport` | Byte transports: TCP (445), NetBIOS over TCP (139), QUIC (443, async only), and RDMA (async only, incomplete). Defines the `SmbTransport`, `SmbTransportRead`, and `SmbTransportWrite` traits, the 4-byte SMB TCP framing header, and `IoVec`. |
+| `smb-transport` | `crates/smb-transport` | Byte transports: TCP (445), NetBIOS over TCP (139), QUIC (443, async only), and RDMA (async only; does not build, since `async-rdma` is commented out). Defines the `SmbTransport`, `SmbTransportRead`, and `SmbTransportWrite` traits, the 4-byte SMB TCP framing header, and `IoVec`. |
 | `smb-msg` | `crates/smb-msg` | SMB2 wire messages (header, negotiate, session setup, create, read/write, ioctl, notify, oplock, compressed and encrypted envelopes, and so on) as `binrw` structs. Features `client`, `server`, and `both` (default) select request/response directions. |
 | `smb-msg-derive` | `crates/smb-msg-derive` | Proc macros for `smb-msg`. |
 | `smb-fscc` | `crates/smb-fscc` | MS-FSCC structures: file, directory, and filesystem information classes, attributes, notify, quota, and POSIX info. |
 | `smb-dtyp` | `crates/smb-dtyp` | MS-DTYP common types: `Guid`, security descriptors, ACEs, access masks, `binrw` helpers. |
-| `smb-dtyp-derive` | `crates/smb-dtyp-derive` | Proc macros for `smb-dtyp` and other crates (for example `mbitfield`, which wraps `bitfield-struct`). |
+| `smb-dtyp-derive` | `crates/smb-dtyp-derive` | Proc macros for `smb-dtyp` and other crates (for example `mbitfield`, which wraps `modular-bitfield`). |
 | `smb-rpc` | `crates/smb-rpc` | MS-RPC (DCE/RPC PDUs, the NDR20 and NDR64 codec, interfaces) used over named pipes. Has an `is_sync` feature. See [rpc-ndr.md](rpc-ndr.md). |
 | `smb-rpc-derive` | `crates/smb-rpc-derive` | Proc macros for `smb-rpc`: `#[derive(Ndr)]` and `#[derive(NdrParams)]`. |
 | `smb-tests` | `crates/smb-tests` | Test-only helpers: `binrw` round-trip macros (`test_binrw!`, `test_binrw_read!`, and others) and hex helpers. It is a dev-dependency of the other crates. |
@@ -53,6 +55,10 @@ happen in `smb` (`crates/smb/src/connection/transformer.rs`).
     `smb-transport/is_sync`, and `reqwest?/blocking`.
 - Security: `sign` (`sign_gmac`, `sign_cmac`, `sign_hmac`) and `encrypt`
   (AES-CCM/GCM 128/256), both on by default.
+- `minimal-security-checks` (off by default): drop the connection only on the
+  security violations MS-SMB2 3.2.5.1.1.1 requires a disconnect for, not on
+  every one. CI's feature list does not include it. See
+  [signing.md](signing.md#6-security-violations-and-disconnect).
 - `compress` (`compress_pattern_v1`, `compress_lz4`), on by default.
 - Transports: `netbios-transport` (default), `quic`, and `rdma`. `quic` and
   `rdma` need `async`.
@@ -89,10 +95,11 @@ User-facing background is in `crates/smb/docs/threading_models.md` and
   `rpc`, `share_access`; shared helpers in `common.rs`). These run against a
   Samba server. See `crates/smb/tests/README.md`.
   - Server image: `crates/smb/tests/Dockerfile`, built and run through the
-    `tests` service in `docker-compose.yml` (ports 445 and 139, account
-    `LocalAdmin` / `123456`, shares `MyShare` and `PublicShare`).
-  - Environment: `SMB_RUST_TESTS_SERVER` (default `127.0.0.1`),
-    `SMB_RUST_TESTS_USER_NAME`, and `SMB_RUST_TESTS_PASSWORD`.
+    `tests` service in `docker-compose.yml` (ports 445 and 139, KDC on 10088,
+    account `LocalAdmin` / `123456`, shares `MyShare` and `PublicShare`). It
+    accepts NTLM, Kerberos and guests.
+  - `SMB_RUST_TESTS_AUTH` (`ntlm` or `kerberos`) selects the authentication
+    method for all of them. The other variables are in the README.
   - Tests are `#[serial]` (`serial_test`) and logged with `test-log`.
 - **Transport tests**: `crates/smb-transport/tests/quic_fingerprint.rs`
   (loopback QUIC, feature `quic`).
@@ -114,7 +121,7 @@ cargo build --no-default-features --features "multi_threaded,sign,encrypt,compre
 cargo test -p smb --no-default-features --features multi_threaded --lib
 
 # integration tests
-docker compose up -d tests
+docker compose up -d --build --wait tests
 cargo test --no-default-features --features "async,sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport" -- --nocapture
 
 # message crate in both directions (CI)
@@ -124,8 +131,8 @@ cargo test -p smb-msg --features both --no-default-features
 
 ### CI (`.github/workflows/build.yml`)
 
-- `test` job: in the `rustlang/rust:nightly` container with a Samba service
-  (`ghcr.io/afiffon/smb-tests:latest`). It runs a matrix over
+- `test` job: on an Ubuntu runner with nightly Rust, against the Samba server
+  from `docker-compose.yml`, which it builds. It runs a matrix over
   `async`, `multi_threaded`, and `single_threaded`, each with the
   workflow's `COMMON_FEATURES`
   (`sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport`; plus `quic` for async). Steps:
@@ -133,11 +140,18 @@ cargo test -p smb-msg --features both --no-default-features
   `cargo clippy ... -- -Dclippy::all` with `RUSTFLAGS=-D warnings`, then
   build, a minimal-features `cargo check -p smb --no-default-features
   --features <mode>` (builds without optional features, #205), the `smb-msg`
-  server/both tests, the full `cargo test`, and `cargo doc`.
+  server/both tests, the full `cargo test` (NTLM), the integration tests again
+  with Kerberos, and `cargo doc`.
+- `test-samba-alternative` job: the integration tests against Samba settings the
+  `test` job's server doesn't have (AES-CCM, AES-CMAC), and the multichannel
+  test. Async only: a job that varies the server doesn't vary the mode.
+- `test-windows` job: the integration tests with NTLM against the Windows
+  runner's own SMB server. Async only. It skips the Samba-only tests by name;
+  the reasons are in the workflow and in `crates/smb/tests/README.md`.
 - `build` job: Ubuntu and Windows, Rust 1.93 and stable, building all three
   modes with `COMMON_FEATURES` (no `quic`) and `Cargo.lock` removed. Rust
   comes from the runner's preinstalled rustup; CI uses no third-party
-  actions (the `test` and `publish` jobs run in Rust containers).
+  actions (the `publish` job runs in a Rust container).
 - `semver` job: runs `scripts/semver-checks.sh` (cargo-semver-checks against
   the last crates.io release, `smb` once per threading mode) with a pinned
   `cargo-semver-checks`. A matrix runs the script's four groups
@@ -156,7 +170,7 @@ cargo test -p smb-msg --features both --no-default-features
 The rules for writing code are in [../conventions.md](../conventions.md). Project facts:
 
 - `#![forbid(unsafe_code)]` in `smb` and `smb-transport`.
-- Wire structures use `binrw`. Bitfields use `bitfield-struct` (through
+- Wire structures use `binrw`. Bitfields use `modular-bitfield` (through
   `smb-dtyp`'s `mbitfield` macro). Errors use `thiserror`. Logging uses `log`.
 - Struct docs reference MS-SMB2 / MS-FSCC / MS-DTYP section numbers, not
   URLs, and reserved fields are not documented

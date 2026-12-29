@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::{
-    ConnectionConfig, Error,
+    ConnectionConfig, Error, SecurityPolicyError,
     connection::{connection_info::NegotiatedProperties, preauth_hash},
     crypto,
 };
@@ -228,9 +228,7 @@ impl DialectMethods for Smb311 {
                 ));
             }
         } else if config.encryption_mode.is_required() {
-            return Err(Error::NegotiationError(
-                "Encryption is required, but no algorithms provided by the server".into(),
-            ));
+            return Err(SecurityPolicyError::ServerCannotEncrypt.into());
         }
 
         let compression = response.get_ctx_compression_capabilities().cloned();
@@ -293,9 +291,7 @@ impl DialectMethods for Smb30X {
         }
 
         if config.encryption_mode.is_required() && !response.capabilities.encryption() {
-            return Err(Error::NegotiationError(
-                "Encryption is required, but cap not supported by the server.".into(),
-            ));
+            return Err(SecurityPolicyError::ServerCannotEncrypt.into());
         }
 
         Ok(())
@@ -355,6 +351,7 @@ mod tests {
             max_write_size: 0,
             auth_buffer: vec![],
             signing_algo: None,
+            server_requires_signing: false,
             encryption_cipher: None,
             compression: None,
             posix_version: PosixVersion::Unsupported,

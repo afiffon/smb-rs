@@ -1,9 +1,13 @@
-# SMB RPC
+# smb-rpc
 
-This crate contains MS-RPC implementation, that is used by SMB for some operations.
-Specifically, RPC is used for the NetrShareEnumAll operation, which is used to enumerate shares on the server,
-but a richer implementation for Ndr64 is found in this crate, to support possible future use cases.
+Part of the [`smb-rs`](https://github.com/afiffon/smb-rs) project, and used by its [`smb`](https://crates.io/crates/smb) crate.
 
-For now, RPC structures and functions are manually implemented - not derived from an IDL file.
+An implementation of DCE/RPC
+([MS-RPCE](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/290c38b1-92fe-4229-91e6-4fc376610c15)),
+which SMB carries over named pipes:
 
-> This crate is a part of the `smb-rs` project
+- RPC messages, such as bind, request, and response.
+- The NDR20 and NDR64 encodings, with derive macros for your own types.
+- The Server Service (`srvsvc`) call that lists the shares on a server, `NetrShareEnum`.
+
+Interfaces are written by hand, not generated from IDL files.

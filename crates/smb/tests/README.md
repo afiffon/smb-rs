@@ -2,24 +2,67 @@
 
 ## Running the tests
 
-The tests below are intended to test the library's integration with the SMB protocol,
-by starting up a samba container and running the tests against it.
-
-To start the container, run the following command:
+The tests run against a Samba server in a container, which accepts NTLM,
+Kerberos and guests. From the repository root:
 
 ```bash
-docker compose up [-d]
+docker compose up -d --build --wait tests
+cargo test -p smb
 ```
 
-Then, you can run the tests as usual, using `cargo test`.
-
 > [!IMPORTANT]
-> The tests bind to port 445 by default, so make sure it is available on your machine.
-> On many windows machines, this port is already in use by the system;
-> Modify docker-compose.yml to use a different port if necessary,
-> and use the `SMB_RUST_TESTS_SERVER=HOST:PORT` environment variable
-> to specify the new port.
-> The same goes for the IP address, if necessary.
+> The server uses ports 445 and 139 by default, so make sure they are available on
+> your machine. On many Windows machines, the system already uses them.
+> To use others, set `SMB_TESTS_PORT` and `SMB_TESTS_NETBIOS_PORT` for
+> `docker compose`, and `SMB_RUST_TESTS_SERVER=localhost:PORT` for the tests.
+> `test_basic_integration_netbios` always uses the port in `SMB_RUST_TESTS_SERVER`,
+> if there is one.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SMB_RUST_TESTS_SERVER` | `localhost` | The server, as `HOST` or `HOST:PORT` |
+| `SMB_RUST_TESTS_AUTH` | `ntlm` | The authentication method, `ntlm` or `kerberos` |
+| `SMB_RUST_TESTS_USER_NAME` | `LocalAdmin`, or `LocalAdmin@SMB.TEST` with Kerberos | |
+| `SMB_RUST_TESTS_PASSWORD` | `123456` | |
+| `SMB_RUST_TESTS_SERVER_TYPE` | (Samba) | `windows` if the server is Windows |
+
+## Kerberos
+
+All the tests can use Kerberos instead of NTLM. The container's KDC is on port 10088
+(`SMB_TESTS_KDC_PORT` for `docker compose`):
+
+```bash
+export SSPI_KDC_URL=tcp://localhost:10088
+SMB_RUST_TESTS_AUTH=kerberos cargo test -p smb --features kerberos --test '*' -- --include-ignored
+```
+
+- The tests enable one method, never both, because SSPI may fall back from Kerberos to
+  NTLM. `kerberos.rs` tests that fallback; it needs a KDC, so it is ignored by default.
+- No DNS or `krb5.conf` setup is needed: SSPI uses `SSPI_KDC_URL` instead.
+- The server must be `localhost`, the name it has a service principal for. An IP address
+  has none.
+- The server's log shows the mechanism of each logon, `[SMB2,krb5]` or
+  `[SMB2,NTLMSSP]`: `docker compose logs tests | grep AuthZ`.
+
+In the container, a Samba AD DC is only the KDC. The file server is a separate,
+standalone `smbd`, because a domain controller can't have guests, and forces NT ACLs
+over POSIX modes. See [`entrypoint.sh`](entrypoint.sh) and [`smb.conf`](smb.conf).
+
+## Other servers in CI
+
+The [workflow](../../../.github/workflows/build.yml) runs the tests above in every
+threading mode. It also runs them, in async only, against:
+
+- **Samba with other settings**: AES-128-CCM and AES-128-CMAC rather than GCM and GMAC,
+  through `SMB_TESTS_EXTRA_GLOBAL_CONFIG`, and the `test-multichannel` test.
+- **Windows Server**: the runner's own SMB server, with NTLM. These don't run there:
+
+| Not run on Windows | Reason |
+| --- | --- |
+| The `posix` feature (`posix.rs`, and the POSIX listing in `long_dir.rs`) | SMB3 POSIX extensions are Samba's |
+| `test_basic_guest` | It needs `PublicShare` and guest access, which Windows disables |
+| `test_basic_integration_netbios` | Windows doesn't listen on port 139 of the loopback address |
+| `test_shares_enum_ndr64_only_rejected_by_samba` | Windows supports NDR64 |
 
 ## POSIX extensions
 
@@ -65,8 +108,7 @@ The server needs Samba 4.22+ with `smb3 unix extensions = yes`, which is enabled
 in the test Dockerfile.
 
 ```bash
-docker compose build --pull tests
-docker compose up -d tests
+docker compose up -d --build --wait tests
 cargo test -p smb --features posix --test posix
 ```
 
@@ -75,13 +117,3 @@ file and filesystem metadata, append writes with and without POSIX, and reads
 after growth. The existing long-directory iteration test runs with both ordinary
 and POSIX information structures. They also
 support the synchronous threading models through `maybe_async`.
-
-CI enables `posix` in the existing Samba-backed test matrix and continues to use
-`ghcr.io/afiffon/smb-tests:latest`. The maintainer must rebuild and publish that
-image from the updated Dockerfile before CI can run these tests against a recent
-Samba server:
-
-```bash
-docker build --pull --platform linux/amd64 -t ghcr.io/afiffon/smb-tests:latest crates/smb/tests
-docker push ghcr.io/afiffon/smb-tests:latest
-```

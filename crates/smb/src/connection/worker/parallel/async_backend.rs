@@ -10,6 +10,7 @@ use tokio::{select, sync::oneshot};
 
 use super::backend_trait::MultiWorkerBackend;
 use super::base::ParallelWorker;
+use crate::connection::worker::StopReason;
 
 #[derive(Debug)]
 pub struct AsyncBackend {
@@ -61,7 +62,9 @@ impl AsyncBackend {
 
         // Cleanup
         log::debug!("Cleaning up worker loop.");
-        worker.stop_and_fail_waiters().await;
+        worker
+            .stop_and_fail_waiters(StopReason::ConnectionClosed)
+            .await;
     }
 
     async fn loop_send(
@@ -108,11 +111,7 @@ impl AsyncBackend {
     /// method, so it also runs where there is no runtime to await on.
     fn cancel(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        self.token.cancel();
-        // The cancelled loops close the connection too, but only once they run again.
-        if let Err(e) = self.connection.shutdown() {
-            log::debug!("Failed to shut down the connection: {e}");
-        }
+        self.disconnect();
     }
 
     /// Handles the next message in the receive loop:
@@ -237,6 +236,18 @@ impl MultiWorkerBackend for AsyncBackend {
         loop_handles.1.await?;
         Ok(())
     }
+
+    fn disconnect(&self) {
+        // Cancelling ends both loops at their next step; closing the connection also ends
+        // a read or a write pending in the OS. The cancelled loops close it too, but only
+        // once they run again. `stopped` is left as it is: unless `cancel` set it, the loops
+        // treat this like a server close.
+        self.token.cancel();
+        if let Err(e) = self.connection.shutdown() {
+            log::debug!("Failed to shut down the connection: {e}");
+        }
+    }
+
     fn wrap_msg_to_send(msg: IoVec) -> Self::SendMessage {
         msg
     }

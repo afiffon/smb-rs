@@ -1,8 +1,11 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use crate::{
-    Error, connection::connection_info::ConnectionInfo, msg_handler::ReceiveOptions,
-    session::SessionAndChannel, sync_helpers::*,
+    Error, SecurityViolation, connection::connection_info::ConnectionInfo,
+    msg_handler::ReceiveOptions, session::SessionAndChannel, sync_helpers::*,
 };
 use smb_transport::SmbTransport;
 
@@ -10,8 +13,10 @@ use maybe_async::*;
 use smb_msg::Status;
 
 use crate::{
-    connection::transformer::Transformer,
-    msg_handler::{AsyncIds, IncomingMessage, OutgoingMessage, SendMessageResult},
+    connection::{credits::Credits, transformer::Transformer},
+    msg_handler::{
+        AsyncIds, IncomingMessage, OutgoingMessage, SendMessageResult, UNSOLICITED_MESSAGE_ID,
+    },
 };
 
 /// SMB2 connection worker.
@@ -30,6 +35,29 @@ pub trait Worker: Sized + std::fmt::Debug {
 
     async fn send(&self, msg: OutgoingMessage) -> crate::Result<SendMessageResult>;
 
+    /// Drops the connection for `violation`, without waiting for the worker's loops;
+    /// [`Worker::stop`] still has to be called to release them. Pending and later calls
+    /// fail with [`Error::SecurityViolation`] carrying `violation`.
+    ///
+    /// Called only by [`Worker::security_violation`], which decides whether a violation
+    /// needs it.
+    async fn disconnect_on(&self, violation: SecurityViolation);
+
+    /// Handles a [`SecurityViolation`] found above the worker, in a session (for example an
+    /// unsigned message on a session that requires signing), and returns the error for the
+    /// caller. Drops the connection first if the violation should end it (see
+    /// `SecurityViolation::should_disconnect`).
+    ///
+    /// Violations the worker finds itself, in the transformer, don't come here: the worker
+    /// ends its connection the way a server close does, recording the violation in its
+    /// `StopState`.
+    async fn security_violation(&self, violation: SecurityViolation) -> Error {
+        if violation.should_disconnect() {
+            self.disconnect_on(violation).await;
+        }
+        violation.into()
+    }
+
     /// (Internal)
     ///
     /// This function is implemented to receive a single message from the server,
@@ -40,12 +68,21 @@ pub trait Worker: Sized + std::fmt::Debug {
     /// is received.
     /// # Returns
     /// * The message received from the server, matching the filters.
-    async fn receive_next(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage>;
+    ///
+    /// The receive methods take `&'a ReceiveOptions<'a>`, not `&ReceiveOptions<'_>`.
+    /// With two independent lifetimes, a provided method that awaits another trait method
+    /// makes rustc nightly-2026-12-18 fail to prove the caller's future `Send`
+    /// ("lifetime bound not satisfied", rust-lang/rust#100013), which breaks every
+    /// `tokio::spawn` that receives. Callers are unaffected: `ReceiveOptions` is covariant.
+    async fn receive_next<'a>(
+        &self,
+        options: &'a ReceiveOptions<'a>,
+    ) -> crate::Result<IncomingMessage>;
 
     #[cfg(feature = "async")]
-    async fn receive_next_cancellable(
+    async fn receive_next_cancellable<'a>(
         &self,
-        options: &ReceiveOptions<'_>,
+        options: &'a ReceiveOptions<'a>,
     ) -> crate::Result<IncomingMessage> {
         let Some(async_cancel) = options.async_cancel.as_ref() else {
             return self.receive_next(options).await;
@@ -63,9 +100,9 @@ pub trait Worker: Sized + std::fmt::Debug {
     }
 
     #[cfg(not(feature = "async"))]
-    async fn receive_next_cancellable(
+    async fn receive_next_cancellable<'a>(
         &self,
-        options: &ReceiveOptions<'_>,
+        options: &'a ReceiveOptions<'a>,
     ) -> crate::Result<IncomingMessage> {
         // There's no actual async cancellation, so we do our best effort.
         // If the request is already running, cancellation must be performed by sending a
@@ -83,11 +120,11 @@ pub trait Worker: Sized + std::fmt::Debug {
 
     /// Receive a message from the server.
     /// This is a user function that will wait for the message to be received.
-    async fn receive(&self, options: &ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
-        if options.msg_id == u64::MAX {
-            return Err(Error::InvalidArgument(
-                "Message ID -1 is not valid for receive()".to_string(),
-            ));
+    async fn receive<'a>(&self, options: &'a ReceiveOptions<'a>) -> crate::Result<IncomingMessage> {
+        if options.msg_id == UNSOLICITED_MESSAGE_ID {
+            return Err(Error::InvalidArgument(format!(
+                "Message ID {UNSOLICITED_MESSAGE_ID:#x} is not valid for receive()"
+            )));
         }
 
         let curr = self.receive_next(options).await?;
@@ -132,16 +169,8 @@ pub trait Worker: Sized + std::fmt::Debug {
             });
         }
 
-        // The server grants credits on the interim (STATUS_PENDING) response
-        // (MS-SMB2 3.3.4.2) and may grant none on the final one. Only the final
-        // response reaches the connection's credit accounting
-        // (`process_sequence_incoming`), so the interim grants are carried over
-        // to it; otherwise every request that goes pending leaks its credits
-        // and the connection eventually blocks forever acquiring them.
-        let mut interim_grants: u16 = curr.message.header.credit_request;
-
         loop {
-            let mut msg = self.receive_next_cancellable(options).await?;
+            let msg = self.receive_next_cancellable(options).await?;
 
             // Check if the message is async and has the same ID.
             if !msg.message.header.flags.async_command()
@@ -161,14 +190,8 @@ pub trait Worker: Sized + std::fmt::Debug {
 
             // We've got a result!
             if msg.message.header.status != Status::Pending as u32 {
-                msg.message.header.credit_request = msg
-                    .message
-                    .header
-                    .credit_request
-                    .saturating_add(interim_grants);
                 return Ok(msg);
             }
-            interim_grants = interim_grants.saturating_add(msg.message.header.credit_request);
 
             log::debug!(
                 "Received another async pending message with ID {} and status {}.",
@@ -181,8 +204,13 @@ pub trait Worker: Sized + std::fmt::Debug {
     /// Get the transformer for this worker.
     fn transformer(&self) -> &Transformer;
 
+    /// Get the connection's credits. Implementors add the credits of every response they
+    /// receive, with [`Credits::response_received`].
+    fn credits(&self) -> &Credits;
+
     #[maybe_async]
     async fn negotaite_complete(&self, neg: &ConnectionInfo) -> crate::Result<()> {
+        self.credits().negotiated(neg.negotiation.caps.large_mtu());
         self.transformer().negotiated(neg).await
     }
 
@@ -194,5 +222,106 @@ pub trait Worker: Sized + std::fmt::Debug {
     #[maybe_async]
     async fn session_ended(&self, info: &Arc<RwLock<SessionAndChannel>>) -> crate::Result<()> {
         self.transformer().session_ended(info).await
+    }
+}
+
+/// Why a worker's connection stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopReason {
+    /// The user stopped the worker ([`Worker::stop`]).
+    Requested,
+    /// The server closed the connection.
+    ConnectionClosed,
+    /// The client dropped the connection because the server broke a security rule.
+    SecurityViolation(SecurityViolation),
+}
+
+/// Whether a worker's connection has stopped, and why. The first reason wins.
+///
+/// Each worker keeps one, so that every call failing on the stopped connection reports
+/// the same error: [`Error::ConnectionStopped`], or the [`SecurityViolation`] the
+/// connection was dropped for. The worker loops still end on `ConnectionStopped`; it is
+/// replaced only where an error leaves the worker.
+#[derive(Debug)]
+pub(crate) struct StopState {
+    reason: OnceLock<StopReason>,
+    /// The connection's credits, closed when it stops: no response can bring credits any
+    /// more, so calls waiting for them, and later ones, must fail. They get the reason from
+    /// [`Self::error`].
+    credits: Arc<Semaphore>,
+}
+
+impl StopState {
+    pub(crate) fn new(credits: &Credits) -> Self {
+        Self {
+            reason: OnceLock::new(),
+            credits: credits.semaphore(),
+        }
+    }
+
+    /// Records why the connection stopped, unless it already had. Returns whether this call
+    /// recorded it.
+    pub(crate) fn stop(&self, reason: StopReason) -> bool {
+        match self.reason.set(reason) {
+            Ok(()) => {
+                // After the reason is recorded, so a failed acquire finds it.
+                self.credits.close();
+                match reason {
+                    StopReason::SecurityViolation(violation) => {
+                        log::error!("Disconnecting: {violation}")
+                    }
+                    reason => log::debug!("Connection stopped: {reason:?}"),
+                }
+                true
+            }
+            Err(later) => {
+                log::debug!(
+                    "Connection already stopped ({:?}); also: {later:?}",
+                    self.reason.get()
+                );
+                false
+            }
+        }
+    }
+
+    /// Whether the connection has stopped.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.reason.get().is_some()
+    }
+
+    /// The error for a call on the stopped connection.
+    pub(crate) fn error(&self) -> Error {
+        match self.reason.get() {
+            Some(StopReason::SecurityViolation(violation)) => Error::SecurityViolation(*violation),
+            _ => Error::ConnectionStopped,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StopReason, StopState};
+    use crate::{Error, SecurityViolation, connection::credits::Credits};
+
+    /// The first reason wins, and only a violation changes the error calls get.
+    #[test]
+    fn stop_state_keeps_the_first_reason() {
+        let violation = SecurityViolation::DecryptionFailed { session_id: 1 };
+        let state = StopState::new(&Credits::default());
+        assert!(!state.is_stopped());
+        assert!(state.stop(StopReason::SecurityViolation(violation)));
+        assert!(!state.stop(StopReason::Requested));
+        assert!(state.is_stopped());
+        assert!(matches!(state.error(), Error::SecurityViolation(v) if v == violation));
+
+        for reason in [StopReason::Requested, StopReason::ConnectionClosed] {
+            let state = StopState::new(&Credits::default());
+            assert!(state.stop(reason));
+            assert!(!state.stop(StopReason::SecurityViolation(violation)));
+            assert!(
+                matches!(state.error(), Error::ConnectionStopped),
+                "{reason:?}"
+            );
+        }
     }
 }
