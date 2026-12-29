@@ -10,7 +10,9 @@
 //! To add an implementation: write a module with an [`SspiContext`], add it to [`AnyContext`],
 //! and add its identities to [`Credentials`].
 //!
-//! `smb` re-exports what its users need. The rest may change in any release.
+//! `smb` re-exports [`Credentials`], `NativeCredentials`, [`AuthMethodsConfig`] and [`Error`],
+//! so they follow semantic versioning with it. The rest is internal and may change in any
+//! release.
 
 // Only the modules that call the system's libraries may allow it.
 #![deny(
@@ -18,6 +20,11 @@
     unsafe_op_in_unsafe_fn,
     clippy::undocumented_unsafe_blocks
 )]
+
+#[cfg(not(any(feature = "async", feature = "is_sync")))]
+compile_error!("You must enable exactly one of the following features: async, is_sync");
+#[cfg(all(feature = "async", feature = "is_sync"))]
+compile_error!("You must enable exactly one of the following features: async, is_sync");
 
 mod authenticator;
 mod context;

@@ -118,8 +118,8 @@ Credentials ──> Authenticator ──> SspiContext (trait)
 - **`Error`** is shared too. `smb` re-exports it as `AuthenticationError`.
 
 To add an implementation: write a module with an `SspiContext`, add it to `AnyContext`,
-and add its identities to `Credentials`. `check_exchanges` in the tests of
-`Authenticator` then runs the same NTLM exchanges against it.
+and add its identities to `Credentials`. If it supports NTLM, add a test that calls
+`check_exchanges`, in the tests of `Authenticator`, to run the same exchanges against it.
 
 ## 6. Rules for every implementation
 

@@ -6,8 +6,7 @@
 # Each threading mode is its own build (maybe_async gives the sync modes a
 # different API), so smb is checked once per mode, each with the widest
 # feature set that mode builds with. quic builds only with async.
-# Left out: smb-sspi (internal: it may change in any release, and smb re-exports
-# its public part), rdma (not ready), ksmbd-multichannel-compat (a server bug
+# Left out: rdma (not ready), ksmbd-multichannel-compat (a server bug
 # workaround), and the test-*/__* internals.
 #
 # Usage: ./scripts/semver-checks.sh [group]
@@ -66,6 +65,10 @@ run_group() {
         check -p smb-transport --only-explicit-features --features "is_sync,netbios-transport"
         check -p smb-rpc --default-features
         check -p smb-rpc --only-explicit-features --features "is_sync"
+
+        # TODO: once smb-sspi has a release to compare with, add
+        #   check -p smb-sspi --only-explicit-features --features "async,kerberos"
+        # The checks of smb don't cover the types that it re-exports from there.
 
         # No threading mode; smb-msg's defaults already enable all its features.
         for crate in smb-msg smb-dtyp smb-fscc; do

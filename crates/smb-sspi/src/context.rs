@@ -67,7 +67,7 @@ pub enum AnyContext {
 
 impl AnyContext {
     /// The only place that chooses the implementation. Only the build and the credentials decide.
-    pub fn new(credentials: Credentials, config: &ExchangeConfig) -> Result<Self> {
+    pub(crate) fn new(credentials: Credentials, config: &ExchangeConfig) -> Result<Self> {
         match credentials {
             #[cfg(windows)]
             Credentials::CurrentUser(native)

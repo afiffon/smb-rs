@@ -18,7 +18,7 @@ pub struct SspiRsContext {
 }
 
 impl SspiRsContext {
-    pub fn new(identity: AuthIdentity, config: &ExchangeConfig) -> Result<Self> {
+    pub(crate) fn new(identity: AuthIdentity, config: &ExchangeConfig) -> Result<Self> {
         let client_computer_name = config
             .client_name
             .clone()

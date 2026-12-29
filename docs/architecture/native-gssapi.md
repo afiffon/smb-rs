@@ -56,7 +56,7 @@ same way.
 | Heimdal | In 1.5.3, the oldest release checked | The same order. It is an error if the server promised a subkey and there is none. |
 | gss-ntlmssp | Current `main` | NTLM's exported session key. |
 
-After completion this is the key SMB needs, and `Step::key_to_derive` already takes
+After completion this is the key SMB needs, and `Step::truncate_key` already takes
 its first 16 bytes. Ask only once SPNEGO has completed. Heimdal doesn't refuse
 earlier, and would return a key that may still change.
 
@@ -160,7 +160,8 @@ failed: MIT keeps the detailed one per thread.
 - **`sspi-rs` keeps its meaning:** names and passwords go through `sspi-rs` even if the
   system has its own implementation. On Linux they always do, so it does nothing there.
   Neither feature affects the other.
-- **`kerberos` stays the Kerberos of `sspi-rs`.** `gssapi` doesn't need it.
+- **`kerberos` stays the Kerberos of `sspi-rs`.** `gssapi` doesn't need it, so
+  `AuthMethodsConfig::default` must turn Kerberos on for `gssapi` too.
 - **Load the library at run time** (`libgssapi_krb5.so.2`, then Heimdal's
   `libgssapi.so.3`). The build then needs no headers or krb5, one
   binary works with either library, and a missing one is an ordinary error. The cost

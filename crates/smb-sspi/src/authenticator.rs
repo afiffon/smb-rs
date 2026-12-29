@@ -24,7 +24,7 @@ enum State {
 }
 
 impl Authenticator {
-    /// Authenticates with the implementation that [`AnyContext::new`] chooses.
+    /// Authenticates with the implementation that [`AnyContext`] chooses.
     pub fn build(credentials: Credentials, config: &ExchangeConfig) -> Result<Self> {
         log::debug!("Authenticating user {credentials}.");
         let guest = credentials.is_guest();

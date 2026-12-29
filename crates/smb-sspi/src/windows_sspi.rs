@@ -23,7 +23,7 @@ pub struct WindowsContext {
 }
 
 impl WindowsContext {
-    pub fn new(credentials: &NativeCredentials, config: &ExchangeConfig) -> Result<Self> {
+    pub(crate) fn new(credentials: &NativeCredentials, config: &ExchangeConfig) -> Result<Self> {
         let packages = Packages::allowed_by(&config.methods)?;
         log::debug!("Authenticating with Windows' SSPI, using {packages:?}.");
         Ok(Self {
