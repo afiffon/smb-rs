@@ -8,7 +8,8 @@ client's, and decides whether the result is acceptable (section 5). It drives an
 `SspiContext`, which only runs the exchange: `SspiRsContext`, over the `sspi`
 crate, or, on Windows, `NativeContext` (section 6).
 
-See also: [signing.md](signing.md) for what a ready session signs.
+See also: [signing.md](signing.md) for what a ready session signs, and
+[native-gssapi.md](native-gssapi.md) for how a Linux backend would fit in.
 
 ## 1. One loop for every mechanism
 
@@ -133,7 +134,7 @@ Kerberos code and never calls Windows, so it can't use an identity that Windows 
 
 | Credentials | Default build on Windows | With the `sspi-rs` feature |
 | --- | --- | --- |
-| `Credentials::Windows` | `NativeContext` | `NativeContext` |
+| `Credentials::CurrentUser`, `LocalMachine` and `LogonSession` | `NativeContext` | `NativeContext` |
 | `Credentials::Password` | `NativeContext` | `SspiRsContext` |
 | A `/GUEST` user, or an NT hash as the password | `SspiRsContext`: Windows supports neither | `SspiRsContext` |
 
@@ -142,8 +143,8 @@ caller's credentials decide, never the server or a failure.
 
 The unsafe code is in `crates/smb-sspi-native`, because `smb` forbids it.
 
-- **The identity is fixed when `WindowsCredentials` is created.** Windows takes it from
-  the calling thread, so `Credentials::windows` isn't `async`. Clones share the handles, so one
+- **The identity is fixed when the `Credentials` are created.** Windows takes it from
+  the calling thread, so `Credentials::current_user` isn't `async`. Clones share the handles, so one
   object serves every channel and DFS target. It holds one handle per set of methods
   (both, Kerberos, NTLM), because `AuthMethodsConfig` is known only per connection.
 - **The first input is the token of the server's NEGOTIATE response.** The spec allows to
@@ -164,7 +165,7 @@ The unsafe code is in `crates/smb-sspi-native`, because `smb` forbids it.
   `SSPI_KDC_URL`.
 
 Not verified yet, for lack of a domain: Kerberos, computer and service accounts,
-`WindowsIdentity::LocalMachine` and `LogonSession`, delegation, and Credential Guard.
+`Credentials::local_machine` and `logon_session`, delegation, and Credential Guard.
 
 ## 7. Compression and pending responses
 

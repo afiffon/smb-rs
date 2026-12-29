@@ -196,7 +196,7 @@ impl Cli {
     pub fn credentials(&self) -> smb::Result<Credentials> {
         if self.current_user {
             #[cfg(windows)]
-            return Credentials::windows(smb::WindowsIdentity::CurrentUser);
+            return Credentials::current_user();
             #[cfg(not(windows))]
             return Err(smb::Error::UnsupportedOperation(
                 "--current-user needs Windows".into(),

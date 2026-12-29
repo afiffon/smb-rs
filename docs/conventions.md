@@ -113,9 +113,9 @@ The `smb` crate builds in exactly one of three modes: `async`,
   variant, so each site is a one-line struct literal (for example
   `Error::InvalidReadCount { read, requested }`) (#251).
 - **Adding a variant to a public error enum is a breaking change.** Note it
-  in the PR description. `TransportError` is `#[non_exhaustive]`, so adding
-  a variant to it no longer breaks callers; renaming or removing one still
-  does. Don't add a deprecated alias for a renamed variant: a shim can
+  in the PR description. `TransportError` and `smb::Error` are
+  `#[non_exhaustive]`, so adding a variant to them no longer breaks callers;
+  renaming or removing one still does. Don't add a deprecated alias for a renamed variant: a shim can
   construct the old name but cannot match on it (#212).
 
 ## Scope of a change

@@ -91,8 +91,10 @@ impl Authenticator {
         let guest = credentials.is_guest();
         let context = match credentials {
             #[cfg(windows)]
-            Credentials::Windows(credentials) => {
-                AnyContext::Native(NativeContext::new(&credentials, conn_info)?)
+            Credentials::CurrentUser(native)
+            | Credentials::LocalMachine(native)
+            | Credentials::LogonSession(native) => {
+                AnyContext::Native(NativeContext::new(&native.0, conn_info)?)
             }
             // Windows' SSPI supports neither a guest nor an NT hash.
             #[cfg(windows)]

@@ -38,11 +38,11 @@ mod state;
 
 pub use channel::*;
 pub use credentials::Credentials;
+#[cfg(windows)]
+pub use credentials::NativeCredentials;
 pub use encryptor_decryptor::{MessageDecryptor, MessageEncryptor};
 
 pub use signer::MessageSigner;
-#[cfg(windows)]
-pub use smb_sspi_native::{WindowsCredentials, WindowsIdentity};
 pub use state::{ChannelInfo, SessionInfo};
 
 use setup::*;

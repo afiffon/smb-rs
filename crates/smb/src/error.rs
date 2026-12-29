@@ -214,6 +214,7 @@ pub enum AuthenticationError {
 }
 
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum Error {
     #[error("Unexpected Message, {0}")]
     InvalidMessage(String),

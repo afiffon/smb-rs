@@ -227,7 +227,7 @@ fn implementation_is_chosen_by_credentials() {
         (password("/guest", ""), true, false),
         (password("user", &nt_hash), false, false),
         #[cfg(windows)]
-        (Credentials::windows(smb_sspi_native::WindowsIdentity::CurrentUser).unwrap(), false, true),
+        (Credentials::current_user().unwrap(), false, true),
     ];
     for (credentials, guest, native) in cases {
         let authenticator = build(&credentials, methods(false, true)).unwrap();

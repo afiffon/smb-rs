@@ -156,13 +156,13 @@ On Windows, a user name and a password log on through Windows' own SSPI, with NT
   [`ConnectionConfig::client_name`][crate::ConnectionConfig::client_name] and `SSPI_KDC_URL`, and needs the `kerberos`
   feature for Kerberos.
 
-`Credentials::windows`, which exists only on Windows, logs on without a password, always through Windows' own SSPI:
+The other `Credentials` log on without a password. So far they exist only on Windows, and always use its own SSPI:
 
-| `WindowsIdentity` | Logs on as |
+| `Credentials` | Logs on as |
 | --- | --- |
-| `CurrentUser` | The user who runs the process, or the client that the calling thread impersonates |
-| `LocalMachine` | The computer account. Only for LocalSystem, or another process with `SeTcbPrivilege` |
-| `LogonSession(luid)` | The user of another logon session. Needs `SeTcbPrivilege` too |
+| `current_user()` | The user who runs the process, or the client that the calling thread impersonates |
+| `local_machine()` | The computer account. Only for LocalSystem, or another process with `SeTcbPrivilege` |
+| `logon_session(luid)` | The user of another logon session. Needs `SeTcbPrivilege` too |
 
 ```rust,no_run
 # #[cfg(not(all(windows, feature = "async")))] fn main() {}
@@ -171,7 +171,7 @@ On Windows, a user name and a password log on through Windows' own SSPI, with NT
 # async fn main() -> smb::Result<()> {
 # let client = smb::Client::default();
 # let share = smb::UncPath::new("server")?.with_share("share")?;
-let me = smb::Credentials::windows(smb::WindowsIdentity::CurrentUser)?;
+let me = smb::Credentials::current_user()?;
 client.share_connect_with(&share, me).await?;
 # Ok(())}
 ```
