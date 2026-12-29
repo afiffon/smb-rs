@@ -253,10 +253,14 @@ The `smb` crate builds in exactly one of three modes: `async`,
   "required" is a meaningful choice (#197). Windows' own SSPI is the default on
   Windows as an exception, by the maintainer's decision (#267).
 - **Check an authentication's result in `Authenticator`, not per SSPI
-  implementation.** `smb-sspi-native` and `SspiRsContext` only run the exchange, so
+  implementation.** An `SspiContext` only runs the exchange, so
   a security rule can't hold for one and be missing in the other (#267).
-- **Unsafe code only in `smb-sspi-native`.** Each `unsafe` block there has a
-  `SAFETY` comment. `smb` and `smb-transport` forbid unsafe code (#267).
+- **Authentication code belongs in `smb-sspi`.** Every SSPI implementation, present or
+  future, is a module there behind `SspiContext`. `smb` doesn't know which one is in use
+  (#267).
+- **Unsafe code only in `smb-sspi`, in the module that calls the system's library.** Each
+  `unsafe` block there has a `SAFETY` comment. `smb` and `smb-transport` forbid unsafe
+  code (#267).
 - **Build without optional features.** Make sure the crate builds and tests
   pass with a relevant feature disabled, not only with defaults (#205). CI
   checks `smb` with only the threading mode enabled.

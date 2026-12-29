@@ -3,12 +3,10 @@
 
 use std::{ffi::c_void, ptr};
 
+use sspi::ErrorKind;
 use windows::{
     Win32::{
-        Foundation::{
-            CloseHandle, HANDLE, SEC_E_NO_CREDENTIALS, SEC_E_OK, SEC_E_UNKNOWN_CREDENTIALS,
-            SEC_I_CONTINUE_NEEDED,
-        },
+        Foundation::{CloseHandle, HANDLE, SEC_E_OK, SEC_I_CONTINUE_NEEDED},
         Security::{
             Authentication::Identity::*, Credentials::SecHandle, ImpersonateLoggedOnUser,
             LOGON32_LOGON_NEW_CREDENTIALS, LOGON32_PROVIDER_WINNT50, LogonUserW, RevertToSelf,
@@ -17,9 +15,14 @@ use windows::{
     core::{PCWSTR, w},
 };
 
+use super::{
+    WindowsContext,
+    context::SecurityContext,
+    credentials::{NativeCredentials, Packages, SspiBuffer},
+};
 use crate::{
-    Error, Packages, Result, SecurityContext, WindowsCredentials, WindowsIdentity,
-    credentials::SspiBuffer,
+    AuthMethodsConfig, Credentials, Error, ExchangeConfig, Result, SspiContext, Step,
+    authenticator::tests::{NEGOTIATE_TOKEN, config},
 };
 
 /// An address, for which Windows doesn't try Kerberos.
@@ -28,8 +31,8 @@ const SERVER: &str = "127.0.0.1";
 const REMOTE_SERVER: &str = "server.invalid";
 
 /// Windows checks a password only with the server, so this one works in an exchange.
-fn password_credentials() -> WindowsCredentials {
-    WindowsCredentials::password("smb-rs-test", Some("DOMAIN"), "password").unwrap()
+fn password_credentials() -> NativeCredentials {
+    NativeCredentials::password("smb-rs-test", Some("DOMAIN"), "password").unwrap()
 }
 
 fn position(data: &[u8], part: &[u8]) -> Option<usize> {
@@ -182,8 +185,11 @@ fn authenticate(
     Ok(authenticate)
 }
 
-fn code<T>(result: Result<T>) -> Option<i32> {
-    result.err().map(|Error { code, .. }| code as i32)
+fn kind<T>(result: Result<T>) -> Option<ErrorKind> {
+    match result {
+        Err(Error::Sspi(error)) => Some(error.error_type),
+        _ => None,
+    }
 }
 
 /// With the server's NEGOTIATE token, NTLM runs inside SPNEGO even for an IP address, and
@@ -195,13 +201,13 @@ fn ntlm_completes_with_the_servers_last_token() {
         (Packages::Ntlm, false),
         (Packages::Ntlm, true),
     ] {
-        let credentials = WindowsCredentials::new(WindowsIdentity::CurrentUser).unwrap();
+        let credentials = NativeCredentials::current_user().unwrap();
         assert!(
             credentials
                 .account_name()
                 .is_some_and(|name| !name.is_empty())
         );
-        let mut client = credentials.context(packages, SERVER).unwrap();
+        let mut client = SecurityContext::new(credentials, packages, SERVER).unwrap();
         let mut server = Acceptor::new();
         let authenticate = authenticate(&mut client, &mut server, |_| {}).unwrap();
         let (completed, mut mic) = server.accept(&authenticate);
@@ -211,15 +217,15 @@ fn ntlm_completes_with_the_servers_last_token() {
         assert_eq!(last.is_err(), corrupt);
         if let Ok(last) = last {
             assert!(last.token.is_empty());
-            let completed = last.completed.unwrap();
-            assert_eq!(completed.package, "NTLM");
-            assert_eq!(*completed.session_key, server.session_key());
+            assert_eq!(last.completed.unwrap(), "NTLM");
+            let key = Step::truncate_key(&server.session_key()).unwrap();
+            assert_eq!(last.session_key, Some(key));
         }
     }
 }
 
 /// What Windows accepts from a server that doesn't know the password. If it stops accepting a
-/// token without a MIC, `smb` doesn't need its own check any more.
+/// token without a MIC, `Authenticator` doesn't need its own check any more.
 #[test]
 fn windows_does_not_require_a_mic() {
     const ACCEPT_COMPLETED: [u8; 5] = [0xa0, 0x03, 0x0a, 0x01, 0x00];
@@ -248,9 +254,8 @@ fn windows_does_not_require_a_mic() {
     ];
     for (challenge_name, change) in challenges {
         for (token_name, last_token, accepted) in &last_tokens {
-            let mut client = password_credentials()
-                .context(Packages::All, REMOTE_SERVER)
-                .unwrap();
+            let mut client =
+                SecurityContext::new(password_credentials(), Packages::All, REMOTE_SERVER).unwrap();
             let result = authenticate(&mut client, &mut Acceptor::new(), change)
                 .and_then(|_| step(&mut client, last_token));
             let case = format!("{challenge_name}, {token_name}: {result:?}");
@@ -266,17 +271,17 @@ fn windows_does_not_require_a_mic() {
 /// Without NTLM there is no way to log on to an IP address.
 #[test]
 fn windows_does_not_offer_ntlm_when_excluded() {
-    let credentials = WindowsCredentials::new(WindowsIdentity::CurrentUser).unwrap();
-    let mut client = credentials.context(Packages::Kerberos, SERVER).unwrap();
+    let credentials = NativeCredentials::current_user().unwrap();
+    let mut client = SecurityContext::new(credentials, Packages::Kerberos, SERVER).unwrap();
     let result = client.step(&Acceptor::negotiate_token());
-    assert_eq!(code(result), Some(SEC_E_NO_CREDENTIALS.0));
+    assert_eq!(kind(result), Some(ErrorKind::NoCredentials));
 }
 
 /// The client's AUTHENTICATE message, made on another thread. `None` if Windows has no password
 /// to log on with NTLM, as may be the case for the user who runs the tests.
-fn authenticate_message(credentials: WindowsCredentials) -> Option<Vec<u8>> {
+fn authenticate_message(credentials: NativeCredentials) -> Option<Vec<u8>> {
     std::thread::spawn(move || {
-        let mut client = credentials.context(Packages::Ntlm, REMOTE_SERVER).unwrap();
+        let mut client = SecurityContext::new(credentials, Packages::Ntlm, REMOTE_SERVER).unwrap();
         authenticate(&mut client, &mut Acceptor::new(), |_| {}).ok()
     })
     .join()
@@ -296,13 +301,13 @@ fn password_logon_sends_the_user_and_the_domain() {
         ("smb-rs-test", None),
         ("smb-rs-test@example.com", None),
     ] {
-        let credentials = WindowsCredentials::password(user, domain, "password").unwrap();
+        let credentials = NativeCredentials::password(user, domain, "password").unwrap();
         let message = authenticate_message(credentials).unwrap();
         assert!(names(&message, user), "{user}");
         assert_eq!(names(&message, "DOMAIN"), domain.is_some(), "{user}");
     }
-    let no_user = WindowsCredentials::password("", None, "password");
-    assert_eq!(code(no_user), Some(SEC_E_UNKNOWN_CREDENTIALS.0));
+    let no_user = NativeCredentials::password("", None, "password");
+    assert_eq!(kind(no_user), Some(ErrorKind::UnknownCredentials));
 }
 
 /// The identity is the one of the thread that created the credentials, not of the thread that
@@ -322,7 +327,7 @@ fn identity_is_fixed_when_created() {
         )
         .unwrap();
         ImpersonateLoggedOnUser(token).unwrap();
-        let credentials = WindowsCredentials::new(WindowsIdentity::CurrentUser);
+        let credentials = NativeCredentials::current_user();
         RevertToSelf().unwrap();
         CloseHandle(token).unwrap();
         credentials.unwrap()
@@ -331,8 +336,7 @@ fn identity_is_fixed_when_created() {
         &authenticate_message(impersonated).unwrap(),
         "smb-rs-test"
     ));
-    let current =
-        authenticate_message(WindowsCredentials::new(WindowsIdentity::CurrentUser).unwrap());
+    let current = authenticate_message(NativeCredentials::current_user().unwrap());
     assert!(!current.is_some_and(|message| names(&message, "smb-rs-test")));
 }
 
@@ -340,21 +344,82 @@ fn identity_is_fixed_when_created() {
 #[test]
 fn anonymous_logon_sessions_are_rejected() {
     for luid in [0x3e5, 0x3e6] {
-        let result = WindowsCredentials::new(WindowsIdentity::LogonSession(luid));
-        assert_eq!(code(result), Some(SEC_E_NO_CREDENTIALS.0));
+        let result = NativeCredentials::logon_session(luid);
+        assert_eq!(kind(result), Some(ErrorKind::NoCredentials));
     }
 }
 
 /// The context requirements, notably that `USE_SESSION_KEY` is never one (#255).
 #[test]
 fn context_requirements() {
-    let credentials = WindowsCredentials::new(WindowsIdentity::CurrentUser).unwrap();
+    let credentials = NativeCredentials::current_user().unwrap();
     for delegation in [true, false] {
-        let credentials = credentials.clone().with_delegation(delegation);
-        let context = SecurityContext::new(credentials, Packages::All, SERVER);
+        let mut credentials = credentials.clone();
+        credentials.delegation = delegation;
+        let context = SecurityContext::new(credentials, Packages::All, SERVER).unwrap();
         let requirements = context.requirements();
         assert_eq!(requirements.contains(ISC_REQ_DELEGATE), delegation);
         assert!(requirements.contains(ISC_REQ_MUTUAL_AUTH | ISC_REQ_INTEGRITY));
         assert!(!requirements.contains(ISC_REQ_USE_SESSION_KEY));
     }
+}
+
+/// A name with a NetBIOS domain is split, because Windows takes the domain apart. A user
+/// principal name isn't.
+#[test]
+fn identity_names_the_user() {
+    for (user, expected) in [
+        ("DOMAIN\\user", "user@DOMAIN"),
+        ("user@example.com", "user@example.com"),
+    ] {
+        let Credentials::Password(identity) = Credentials::password(user, "".into()).unwrap()
+        else {
+            unreachable!()
+        };
+        let credentials = NativeCredentials::from_identity(&identity).unwrap();
+        assert_eq!(credentials.account_name(), Some(expected));
+    }
+}
+
+#[test]
+fn packages_follow_auth_methods() {
+    for (kerberos, ntlm, expected) in [
+        (true, true, Some(Packages::All)),
+        (true, false, Some(Packages::Kerberos)),
+        (false, true, Some(Packages::Ntlm)),
+        (false, false, None),
+    ] {
+        let methods = AuthMethodsConfig::default()
+            .with_kerberos(kerberos)
+            .with_ntlm(ntlm);
+        assert_eq!(Packages::allowed_by(&methods).ok(), expected);
+    }
+}
+
+/// The first input is the server's NEGOTIATE token. Without it, Windows sends NTLM outside
+/// SPNEGO for an IP address, and nothing verifies the server.
+#[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+async fn ntlm_is_sent_inside_spnego() {
+    let credentials = NativeCredentials::current_user().unwrap();
+    for (negotiate_token, in_spnego) in [(NEGOTIATE_TOKEN, true), (&[], false)] {
+        let config = ExchangeConfig {
+            negotiate_token: negotiate_token.to_vec(),
+            ..config(AuthMethodsConfig::default().with_kerberos(false))
+        };
+        let mut context = WindowsContext::new(&credentials, &config).unwrap();
+        let token = context.step(&[]).await.unwrap().token;
+        assert!(!token.is_empty());
+        assert_eq!(!token.starts_with(b"NTLMSSP\0"), in_spnego);
+    }
+}
+
+/// Nothing is sent to a server without Kerberos (here, one that is an IP address) if NTLM
+/// is disabled.
+#[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+async fn disabled_ntlm_produces_no_token() {
+    let credentials = NativeCredentials::current_user().unwrap();
+    let config = config(AuthMethodsConfig::default().with_ntlm(false));
+    let mut context = WindowsContext::new(&credentials, &config).unwrap();
+    let result = context.step(&[]).await;
+    assert!(result.is_err());
 }

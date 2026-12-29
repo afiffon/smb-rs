@@ -26,21 +26,17 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 
-mod authenticator;
 mod channel;
-mod credentials;
 mod encryptor_decryptor;
 mod setup;
 mod signer;
-#[cfg(feature = "kerberos")]
-mod sspi_network_client;
 mod state;
 
 pub use channel::*;
-pub use credentials::Credentials;
-#[cfg(windows)]
-pub use credentials::NativeCredentials;
 pub use encryptor_decryptor::{MessageDecryptor, MessageEncryptor};
+pub use smb_sspi::Credentials;
+#[cfg(windows)]
+pub use smb_sspi::NativeCredentials;
 
 pub use signer::MessageSigner;
 pub use state::{ChannelInfo, SessionInfo};

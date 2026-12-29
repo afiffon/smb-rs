@@ -16,10 +16,10 @@ MIT krb5 1.22.1, Heimdal 7.8.0, gss-ntlmssp, gssproxy and Samba. Statements mark
 | Part | Why |
 | --- | --- |
 | `SspiContext::step` | `gss_init_sec_context` also takes a token, and returns a token and "complete" or "continue". |
-| Blocking calls | It may contact a KDC, DNS or a cache daemon. `NativeContext::step` shows the pattern: move the context into `spawn_blocking`, and lose it if the step is cancelled. |
+| Blocking calls | It may contact a KDC, DNS or a cache daemon. `WindowsContext::step` shows the pattern: move the context into `spawn_blocking`, and lose it if the step is cancelled. |
 | `Send` | The context moves between threads, but only one uses it at a time. |
 | Multichannel and DFS | Each setup builds its own context from cloned credentials, for `ConnectionInfo::server_name`. An alternate channel uses the name, not the interface's address. |
-| Key only at the end | `Step::session_key` may be `None` before completion, as with `NativeContext`. MIT refuses to give a key earlier. |
+| Key only at the end | `Step::session_key` may be `None` before completion, as with `WindowsContext`. MIT refuses to give a key earlier. |
 | The rules of `Authenticator` | They work on tokens and a package name, not on SSPI types (section 4). |
 | Public enums | `Credentials`, `Error` and `AuthenticationError` are `#[non_exhaustive]`, so new variants don't break callers. |
 
@@ -77,11 +77,12 @@ Don't use `GSS_C_INQ_ODBC_SESSION_KEY`: it gives the ticket's session key.
   the end: mutual authentication for Kerberos, integrity for NTLM. gss-ntlmssp never
   reports mutual authentication, correctly.
 
-That last check is now in `smb-sspi-native` (`ContextHandle::completed`), because only
-Windows reported flags. With a second backend that does, it belongs in
-`Authenticator::check_completed`: `Step::completed` becomes a struct with the package and
-the two flags. `sspi-rs` returns no flags, so `SspiRsContext` must state them some other
-way. All of this is private to `smb`, so it can wait for the backend.
+An implementation makes that last check itself, as `ContextHandle::completed` does for
+Windows: `step` must fail if it learns that it didn't get what it asked for. With a second
+backend that reports flags, consider moving it to `Authenticator::check_completed`, with
+`Step::completed` as a struct of the package and the two flags. `sspi-rs` returns no flags,
+so `SspiRsContext` would have to state them some other way. `smb` doesn't re-export `Step`,
+so it can wait for the backend.
 
 ## 5. Credentials
 
@@ -108,8 +109,8 @@ extends the `#[cfg]` of the variants it shares, and adds its own:
 | `CredentialCache` (new) | No | A cache by name, such as `FILE:/run/service/krb5cc` |
 | `Keytab` (new) | No | A principal and the keytab that has its key |
 
-The variants hold `NativeCredentials`, which is opaque: on Linux it would wrap the new
-crate's type instead of `WindowsCredentials`. `Credentials::with_delegation` applies
+The variants hold `NativeCredentials`, which is opaque: each system's module in `smb-sspi`
+defines its own type of that name. `Credentials::with_delegation` applies
 there too.
 
 ### When the identity is fixed
@@ -144,7 +145,7 @@ each. Add a variant next to `Windows`:
 Gssapi { major: u32, minor: u32, message: String }
 ```
 
-Follow the conversion of `smb_sspi_native::Error`: a status with an obvious
+Follow `Error::windows`: a status with an obvious
 `sspi::ErrorKind`, such as no credentials, becomes `Sspi`, with both codes in its message,
 and the rest become `Gssapi`. Then one `match` works on every system.
 
@@ -165,9 +166,9 @@ failed: MIT keeps the detailed one per thread.
   binary works with either library, and a missing one is an ordinary error. The cost
   is that packagers don't see the dependency. Only about 15 functions are needed, so
   declare them by hand, and define the OIDs too rather than load them as variables.
-- **A new crate, `crates/smb-gssapi-native`,** empty except on Unix, for the unsafe
-  code. `smb-sspi-native` keeps its name: SSPI is Windows' interface. The rule in
-  [conventions.md](../conventions.md) about where unsafe code may be then names both.
+- **A new module in `crates/smb-sspi`,** next to `windows_sspi`, only on Unix and with the
+  feature. It holds the unsafe code, implements `SspiContext`, and is one more variant of
+  `AnyContext`. `smb` only forwards the feature.
 
 | Existing crate | Licence | Last release | Fit |
 | --- | --- | --- | --- |

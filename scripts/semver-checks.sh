@@ -6,7 +6,8 @@
 # Each threading mode is its own build (maybe_async gives the sync modes a
 # different API), so smb is checked once per mode, each with the widest
 # feature set that mode builds with. quic builds only with async.
-# Left out: rdma (not ready), ksmbd-multichannel-compat (a server bug
+# Left out: smb-sspi (internal: it may change in any release, and smb re-exports
+# its public part), rdma (not ready), ksmbd-multichannel-compat (a server bug
 # workaround), and the test-*/__* internals.
 #
 # Usage: ./scripts/semver-checks.sh [group]

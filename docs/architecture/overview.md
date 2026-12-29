@@ -15,7 +15,7 @@ For the message signing policy (`SigningMode`), see [signing.md](signing.md).
 
 | Crate | Path | Responsibility |
 | --- | --- | --- |
-| `smb` | `crates/smb` | The client: `Client`, `Connection`, `Session`, `Tree`, and resources (`File`, `Directory`, `Pipe`). Also negotiation, authentication (NTLM/Kerberos via `sspi`, or Windows' own SSPI), signing and encryption (`crypto/`), compression, credits and message ids, and the connection worker. Re-exports `smb-msg`, `smb-dtyp`, `smb-fscc`, `smb_transport as transport`, and `smb_rpc as rpc`. |
+| `smb` | `crates/smb` | The client: `Client`, `Connection`, `Session`, `Tree`, and resources (`File`, `Directory`, `Pipe`). Also negotiation, session setup, signing and encryption (`crypto/`), compression, credits and message ids, and the connection worker. Re-exports `smb-msg`, `smb-dtyp`, `smb-fscc`, `smb_transport as transport`, and `smb_rpc as rpc`. |
 | `smb-transport` | `crates/smb-transport` | Byte transports: TCP (445), NetBIOS over TCP (139), QUIC (443, async only), and RDMA (async only; does not build, since `async-rdma` is commented out). Defines the `SmbTransport`, `SmbTransportRead`, and `SmbTransportWrite` traits, the 4-byte SMB TCP framing header, and `IoVec`. |
 | `smb-msg` | `crates/smb-msg` | SMB2 wire messages (header, negotiate, session setup, create, read/write, ioctl, notify, oplock, compressed and encrypted envelopes, and so on) as `binrw` structs. Features `client`, `server`, and `both` (default) select request/response directions. |
 | `smb-msg-derive` | `crates/smb-msg-derive` | Proc macros for `smb-msg`. |
@@ -24,7 +24,7 @@ For the message signing policy (`SigningMode`), see [signing.md](signing.md).
 | `smb-dtyp-derive` | `crates/smb-dtyp-derive` | Proc macros for `smb-dtyp` and other crates (for example `mbitfield`, which wraps `modular-bitfield`). |
 | `smb-rpc` | `crates/smb-rpc` | MS-RPC (DCE/RPC PDUs, the NDR20 and NDR64 codec, interfaces) used over named pipes. Has an `is_sync` feature. See [rpc-ndr.md](rpc-ndr.md). |
 | `smb-rpc-derive` | `crates/smb-rpc-derive` | Proc macros for `smb-rpc`: `#[derive(Ndr)]` and `#[derive(NdrParams)]`. |
-| `smb-sspi-native` | `crates/smb-sspi-native` | Client authentication through Windows' own SSPI, for `smb`. Holds all the unsafe code; empty on other systems. See [session-setup.md](session-setup.md#6-windows-own-sspi). |
+| `smb-sspi` | `crates/smb-sspi` | Client authentication for `smb`: `Credentials`, the `Authenticator` with the security rules, and the SSPI implementations behind the `SspiContext` trait (`sspi-rs`, and Windows' own). Holds all the unsafe code. See [session-setup.md](session-setup.md#5-smb-sspi). |
 | `smb-tests` | `crates/smb-tests` | Test-only helpers: `binrw` round-trip macros (`test_binrw!`, `test_binrw_read!`, and others) and hex helpers. It is a dev-dependency of the other crates. |
 | `smb-cli` | `smb-cli` | `clap` CLI (`info`, `copy`, `watch`, `security`, and other subcommands) over `smb`. |
 
@@ -37,7 +37,7 @@ smb-cli ──> smb ──> smb-transport ──(rdma only)──> smb-msg, smb-
              │       └──────> smb-msg-derive
              ├──> smb-rpc ──> smb-dtyp
              │       └──────> smb-rpc-derive
-             ├──> smb-sspi-native (Windows only)
+             ├──> smb-sspi
              ├──> smb-fscc
              └──> smb-dtyp
 (smb-tests: dev-dependency only)
@@ -54,8 +54,8 @@ happen in `smb` (`crates/smb/src/connection/transformer.rs`).
   - `async` (default): tokio.
   - `multi_threaded`: `std::thread`. Enables `__is_sync`.
   - `single_threaded`: no background threads. Enables `__is_sync`.
-  - `__is_sync` turns on `maybe-async/is_sync`, `smb-rpc/is_sync`,
-    `smb-transport/is_sync`, and `reqwest?/blocking`.
+  - `__is_sync` turns on `maybe-async/is_sync`, and the `is_sync` feature of
+    `smb-rpc`, `smb-sspi` and `smb-transport`.
 - Security: `sign` (`sign_gmac`, `sign_cmac`, `sign_hmac`) and `encrypt`
   (AES-CCM/GCM 128/256), both on by default.
 - `minimal-security-checks` (off by default): drop the connection only on the
@@ -70,7 +70,7 @@ happen in `smb` (`crates/smb/src/connection/transformer.rs`).
 - `sspi-rs` (off by default): on Windows, log on with user names and passwords
   through `sspi-rs`. Does nothing elsewhere. Not in `COMMON_FEATURES`: Windows'
   own SSPI would then go untested. See
-  [session-setup.md](session-setup.md#6-windows-own-sspi).
+  [session-setup.md](session-setup.md#7-windows-own-sspi).
 - `std-fs-impls` (default): trait impls for `std::fs::File` / `tokio::fs::File`.
 - `posix`: SMB3 POSIX extensions and their integration tests.
 - Test gates: `test-multichannel`, `test-quic`, `test-rdma`.
@@ -155,8 +155,8 @@ cargo test -p smb-msg --features both --no-default-features
   test. Async only: a job that varies the server doesn't vary the mode.
 - `test-windows` job: the tests with NTLM on a Windows runner, against its own SMB
   server, once for each SSPI implementation: `native` runs them all, with those of
-  `smb-sspi-native`, and `sspi-rs` those of authentication, signing and encryption.
-  Async only, except the session unit tests. It skips the Samba-only tests by name;
+  `smb-sspi`, and `sspi-rs` those of authentication, signing and encryption.
+  Async only, except the unit tests of sessions and of `smb-sspi`. It skips the Samba-only tests by name;
   the reasons are in the workflow and in `crates/smb/tests/README.md`.
 - `build` job: Ubuntu and Windows, Rust 1.93 and stable, building all three
   modes with `COMMON_FEATURES` (no `quic`) and `Cargo.lock` removed. Rust

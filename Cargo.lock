@@ -2686,7 +2686,6 @@ dependencies = [
  "aes",
  "aes-gcm",
  "binrw",
- "byteorder",
  "ccm",
  "cmac",
  "crypto-common",
@@ -2702,15 +2701,13 @@ dependencies = [
  "modular-bitfield",
  "pastey",
  "rand 0.8.8",
- "reqwest",
- "secrecy",
  "serial_test",
  "sha2",
  "smb-dtyp",
  "smb-fscc",
  "smb-msg",
  "smb-rpc",
- "smb-sspi-native",
+ "smb-sspi",
  "smb-transport",
  "sspi",
  "temp-env",
@@ -2826,11 +2823,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "smb-sspi-native"
+name = "smb-sspi"
 version = "0.14.0"
 dependencies = [
+ "byteorder",
+ "futures-util",
+ "getset",
  "log",
+ "maybe-async",
+ "reqwest",
+ "secrecy",
+ "sspi",
  "thiserror",
+ "tokio",
+ "url",
  "windows",
  "zeroize",
 ]

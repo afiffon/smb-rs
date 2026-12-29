@@ -14,15 +14,13 @@ use crate::{
         worker::tests::{frame, message, response, start_worker},
     },
     dialects::DialectImpl,
-    session::authenticator::{
-        Step,
-        tests::{ScriptStep, ScriptedContext},
-    },
 };
 #[cfg(feature = "encrypt_aes128ccm")]
 use smb_msg::EncryptedMessage;
 use smb_msg::{Dialect, ErrorResponse, SessionSetupResponse};
+use smb_sspi::Step;
 use std::{
+    collections::VecDeque,
     io::{Read, Write},
     net::{SocketAddr, TcpListener},
     thread::JoinHandle,
@@ -38,6 +36,21 @@ const KEY: [u8; 16] = [0x33; 16];
 const TREE_ID_OFFSET: usize = 36;
 const MORE: Status = Status::MoreProcessingRequired;
 const SUCCESS: Status = Status::Success;
+
+/// Follows a script instead of a real mechanism.
+struct ScriptedContext(VecDeque<ScriptStep>);
+
+/// The server token that a step must be called with, and its result.
+type ScriptStep = (&'static [u8], smb_sspi::Result<Step>);
+
+#[maybe_async(AFIT)]
+impl SspiContext for ScriptedContext {
+    async fn step(&mut self, token: &[u8]) -> smb_sspi::Result<Step> {
+        let (expected, result) = self.0.pop_front().expect("the script has ended");
+        assert_eq!(token, expected, "unexpected server token");
+        result
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sign {

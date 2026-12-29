@@ -196,14 +196,16 @@ impl Cli {
     pub fn credentials(&self) -> smb::Result<Credentials> {
         if self.current_user {
             #[cfg(windows)]
-            return Credentials::current_user();
+            return Ok(Credentials::current_user()?);
             #[cfg(not(windows))]
             return Err(smb::Error::UnsupportedOperation(
                 "--current-user needs Windows".into(),
             ));
         }
         match (&self.username, &self.password) {
-            (Some(username), Some(password)) => Credentials::password(username, password.clone()),
+            (Some(username), Some(password)) => {
+                Ok(Credentials::password(username, password.clone())?)
+            }
             _ => Err(smb::Error::InvalidArgument(
                 "Both --username and --password are required.".into(),
             )),

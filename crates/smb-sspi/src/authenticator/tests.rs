@@ -1,5 +1,7 @@
 use super::*;
-use crate::connection::{ConnectionConfig, connection_info::tests::conn_info_for_test};
+#[cfg(windows)]
+use crate::{NativeCredentials, WindowsContext};
+use crate::{SspiRsContext, Step};
 use secrecy::ExposeSecret;
 use sspi::{
     BufferType, CredentialUse, DataRepresentation, Negotiate, NegotiateConfig, SecurityBuffer,
@@ -8,21 +10,21 @@ use sspi::{
 use std::collections::VecDeque;
 
 /// Follows a script instead of a real mechanism.
-pub(crate) struct ScriptedContext(pub VecDeque<ScriptStep>);
+struct ScriptedContext(VecDeque<ScriptStep>);
 
 /// The server token that a step must be called with, and its result.
-pub(crate) type ScriptStep = (&'static [u8], crate::Result<Step>);
+type ScriptStep = (&'static [u8], Result<Step>);
 
 #[maybe_async(AFIT)]
 impl SspiContext for ScriptedContext {
-    async fn step(&mut self, token: &[u8]) -> crate::Result<Step> {
+    async fn step(&mut self, token: &[u8]) -> Result<Step> {
         let (expected, result) = self.0.pop_front().expect("the script has ended");
         assert_eq!(token, expected, "unexpected server token");
         result
     }
 }
 
-const KEY: KeyToDerive = [0x33; 16];
+const KEY: SessionKey = [0x33; 16];
 const NTLM: &str = "NTLM";
 const KERBEROS: &str = "Kerberos";
 
@@ -32,7 +34,7 @@ fn methods(kerberos: bool, ntlm: bool) -> AuthMethodsConfig {
         .with_ntlm(ntlm)
 }
 
-fn step(token: &[u8], completed: Option<&str>, session_key: Option<KeyToDerive>) -> Step {
+fn step(token: &[u8], completed: Option<&str>, session_key: Option<SessionKey>) -> Step {
     Step {
         token: token.to_vec(),
         completed: completed.map(String::from),
@@ -52,10 +54,7 @@ fn scripted(
 async fn assert_ended<C: SspiContext>(mut authenticator: Authenticator<C>, case: &str) {
     let result = authenticator.next(b"").await;
     assert!(
-        matches!(
-            result,
-            Err(Error::Authentication(AuthenticationError::AlreadyEnded))
-        ),
+        matches!(result, Err(Error::AlreadyEnded)),
         "{case}: {result:?}"
     );
 }
@@ -71,13 +70,7 @@ async fn ntlm_token_is_refused_if_ntlm_is_disabled() {
         if ntlm {
             assert_eq!(result.unwrap(), token);
         } else {
-            assert!(
-                matches!(
-                    result,
-                    Err(Error::Authentication(AuthenticationError::NtlmNotAllowed))
-                ),
-                "{result:?}"
-            );
+            assert!(matches!(result, Err(Error::NtlmNotAllowed)), "{result:?}");
             assert_ended(authenticator, "NTLM is disabled").await;
         }
     }
@@ -91,9 +84,9 @@ async fn completion_rules() {
     const EMPTY_MIC: &[u8] = &[0xa1, 6, 0x30, 4, 0xa3, 2, 4, 0];
     const USER: bool = false;
     const GUEST: bool = true;
-    let no_mic = || Some(AuthenticationError::MissingServerMic);
+    let no_mic = || Some(Error::MissingServerMic);
     let not_allowed = |package: &str| {
-        Some(AuthenticationError::PackageNotAllowed {
+        Some(Error::PackageNotAllowed {
             package: package.into(),
         })
     };
@@ -124,7 +117,7 @@ async fn completion_rules() {
                 assert_eq!(token, output, "{case}");
                 assert_eq!(authenticator.session_key().unwrap(), KEY, "{case}");
             }
-            (Err(Error::Authentication(actual)), Some(expected)) => {
+            (Err(actual), Some(expected)) => {
                 assert_eq!(actual.to_string(), expected.to_string(), "{case}");
                 assert!(authenticator.session_key().is_err(), "{case}");
             }
@@ -136,7 +129,7 @@ async fn completion_rules() {
 
 #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
 async fn failed_step_ends_the_exchange() {
-    let steps = vec![(&b""[..], Err(Error::InvalidState("failed".into())))];
+    let steps = vec![(&b""[..], Err(Error::NoSessionKey))];
     let mut authenticator = scripted(steps, methods(true, true), false);
     let result = authenticator.next(b"").await;
     assert!(result.is_err());
@@ -148,7 +141,7 @@ async fn failed_step_ends_the_exchange() {
 async fn cancelled_step_ends_the_exchange() {
     struct Hangs;
     impl SspiContext for Hangs {
-        async fn step(&mut self, _: &[u8]) -> crate::Result<Step> {
+        async fn step(&mut self, _: &[u8]) -> Result<Step> {
             std::future::pending().await
         }
     }
@@ -178,31 +171,18 @@ async fn session_key_is_available_once_completed() {
     }
 }
 
-#[test]
-fn key_to_derive_is_16_bytes() {
-    let bytes = [0x11; 32];
-    let mut padded = [0; 16];
-    padded[..5].copy_from_slice(&bytes[..5]);
-    for (len, expected) in [
-        (0, None),
-        (5, Some(padded)),
-        (16, Some([0x11; 16])),
-        (32, Some([0x11; 16])),
-    ] {
-        assert_eq!(Step::key_to_derive(&bytes[..len]).ok(), expected, "{len}");
+/// For an address, which has no Kerberos service.
+pub(crate) fn config(methods: AuthMethodsConfig) -> ExchangeConfig {
+    ExchangeConfig {
+        methods,
+        server_name: "127.0.0.1".into(),
+        negotiate_token: NEGOTIATE_TOKEN.to_vec(),
+        client_name: None,
     }
 }
 
-/// For an address, which has no Kerberos service.
-pub(super) fn info(methods: AuthMethodsConfig) -> ConnectionInfo {
-    let mut info = conn_info_for_test(ConnectionConfig::default().with_auth_methods(methods));
-    info.server_name = "127.0.0.1".into();
-    info.negotiation.auth_buffer = NEGOTIATE_TOKEN.to_vec();
-    info
-}
-
 /// From a Windows server (see `smb_msg::negotiate`'s tests): it offers NTLM and NEGOEX.
-pub(super) const NEGOTIATE_TOKEN: &[u8] = &[
+pub(crate) const NEGOTIATE_TOKEN: &[u8] = &[
     0x60, 0x28, 0x6, 0x6, 0x2b, 0x6, 0x1, 0x5, 0x5, 0x2, 0xa0, 0x1e, 0x30, 0x1c, 0xa0, 0x1a, 0x30,
     0x18, 0x6, 0xa, 0x2b, 0x6, 0x1, 0x4, 0x1, 0x82, 0x37, 0x2, 0x2, 0x1e, 0x6, 0xa, 0x2b, 0x6, 0x1,
     0x4, 0x1, 0x82, 0x37, 0x2, 0x2, 0xa,
@@ -216,7 +196,7 @@ fn implementation_is_chosen_by_credentials() {
     let password = |user, password: &str| Credentials::password(user, password.into()).unwrap();
     let nt_hash = format!("{}{}", sspi::NTLM_HASH_PREFIX, "0".repeat(32));
     let build = |credentials: &Credentials, methods| {
-        Authenticator::build(credentials.clone(), &info(methods))
+        Authenticator::build(credentials.clone(), &config(methods))
     };
     #[rustfmt::skip]
     let cases = [
@@ -242,7 +222,7 @@ fn implementation_is_chosen_by_credentials() {
         assert!(
             matches!(
                 build(&credentials, methods(false, false)),
-                Err(Error::InvalidConfiguration(_))
+                Err(Error::NoMethodEnabled)
             ),
             "{credentials}"
         );
@@ -296,7 +276,7 @@ fn identity() -> sspi::AuthIdentity {
 async fn exchange<C: SspiContext>(
     client: &mut Authenticator<C>,
     server_token: ServerToken,
-) -> crate::Result<()> {
+) -> Result<()> {
     let config = NegotiateConfig::new(
         Box::new(NtlmConfig::default()),
         Some("ntlm,!kerberos,!pku2u".into()),
@@ -352,7 +332,7 @@ async fn exchange<C: SspiContext>(
     assert!(output.is_empty());
     if client.is_completed() {
         let key = server.query_context_session_key().unwrap().session_key;
-        let key = Step::key_to_derive(key.expose_secret()).unwrap();
+        let key = Step::truncate_key(key.expose_secret()).unwrap();
         assert_eq!(client.session_key().unwrap(), key);
     }
     Ok(())
@@ -360,10 +340,10 @@ async fn exchange<C: SspiContext>(
 
 /// The exchange completes only with the server's own MIC.
 #[maybe_async]
-async fn check_exchanges<C: SspiContext>(context: impl Fn(&ConnectionInfo) -> C) {
+async fn check_exchanges<C: SspiContext>(context: impl Fn(&ExchangeConfig) -> C) {
     const ACCEPT_COMPLETED: u8 = 0;
     const ACCEPT_INCOMPLETE: u8 = 1;
-    let info = info(methods(false, true));
+    let config = config(methods(false, true));
     for server_token in [
         ServerToken::Real,
         ServerToken::CorruptMic,
@@ -371,7 +351,7 @@ async fn check_exchanges<C: SspiContext>(context: impl Fn(&ConnectionInfo) -> C)
         ServerToken::OmitSupportedMech(ACCEPT_COMPLETED),
         ServerToken::OmitSupportedMech(ACCEPT_INCOMPLETE),
     ] {
-        let mut client = Authenticator::new(context(&info), methods(false, true), false);
+        let mut client = Authenticator::new(context(&config), methods(false, true), false);
         let result = exchange(&mut client, server_token).await;
         let expected = match server_token {
             ServerToken::Real => result.is_ok() && client.is_completed(),
@@ -387,12 +367,12 @@ async fn check_exchanges<C: SspiContext>(context: impl Fn(&ConnectionInfo) -> C)
 
 #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
 async fn sspi_rs_exchanges() {
-    check_exchanges(|info| SspiRsContext::new(identity(), info).unwrap()).await;
+    check_exchanges(|config| SspiRsContext::new(identity(), config).unwrap()).await;
 }
 
 #[cfg(windows)]
 #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
-async fn native_exchanges() {
-    let credentials = NativeContext::password_credentials(&identity()).unwrap();
-    check_exchanges(|info| NativeContext::new(&credentials, info).unwrap()).await;
+async fn windows_exchanges() {
+    let credentials = NativeCredentials::from_identity(&identity()).unwrap();
+    check_exchanges(|config| WindowsContext::new(&credentials, config).unwrap()).await;
 }

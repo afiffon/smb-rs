@@ -160,6 +160,9 @@ jobs:
           $features = "async,${{ env.COMMON_FEATURES }}" -replace ",posix", ""
           if ("${{ matrix.sspi }}" -eq "sspi-rs") { $features += ",sspi-rs" }
           "FEATURES=$features" >> $env:GITHUB_ENV
+          $sspi = "kerberos"
+          if ("${{ matrix.sspi }}" -eq "sspi-rs") { $sspi += ",sspi-rs" }
+          "FEATURES_SSPI=$sspi" >> $env:GITHUB_ENV
       # A local user with a random password, and the MyShare share. The runner's
       # own user can access it too, for current_user.rs. The server keeps its
       # settings. It requires signing in NEGOTIATE, although
@@ -203,9 +206,12 @@ jobs:
       - name: Current user
         if: ${{ !cancelled() && matrix.sspi == 'native' }}
         run: cargo test -p smb --no-default-features --features $env:FEATURES --test current_user -- --nocapture --include-ignored
-      - name: Tests of smb-sspi-native
+      - name: Tests of smb-sspi
+        if: ${{ !cancelled() }}
+        run: cargo test -p smb-sspi --features $env:FEATURES_SSPI
+      - name: Tests of smb-sspi in the sync modes
         if: ${{ !cancelled() && matrix.sspi == 'native' }}
-        run: cargo test -p smb-sspi-native
+        run: cargo test -p smb-sspi --no-default-features --features "is_sync,kerberos"
       - name: Session tests/multi_threaded
         if: ${{ !cancelled() && matrix.sspi == 'native' }}
         run: |
@@ -220,9 +226,9 @@ jobs:
       - name: Lint smb
         if: ${{ !cancelled() }}
         run: cargo clippy -p smb --no-default-features --features $env:FEATURES -- -Dwarnings '-Dclippy::all'
-      - name: Lint smb-sspi-native
-        if: ${{ !cancelled() && matrix.sspi == 'native' }}
-        run: cargo clippy -p smb-sspi-native --all-targets -- -Dwarnings '-Dclippy::all'
+      - name: Lint smb-sspi
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p smb-sspi --all-targets --features $env:FEATURES_SSPI -- -Dwarnings '-Dclippy::all'
 
   build:
     strategy:

@@ -75,7 +75,7 @@ mod client_impl {
     use core::pin::Pin;
 
     use super::*;
-    use futures_util::TryFutureExt;
+
     use reqwest::Client;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpStream, UdpSocket};
@@ -125,10 +125,9 @@ mod client_impl {
                 Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{:?}", e))
             })?;
 
-            stream
-                .write(data)
-                .map_err(|e| Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{:?}", e)))
-                .await?;
+            stream.write(data).await.map_err(|e| {
+                Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{:?}", e))
+            })?;
 
             let len = stream.read_u32().await.map_err(|e| {
                 Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{:?}", e))
@@ -140,8 +139,10 @@ mod client_impl {
             let got = (&mut stream)
                 .take(u64::from(len))
                 .read_to_end(&mut buf)
-                .map_err(|e| Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{:?}", e)))
-                .await?;
+                .await
+                .map_err(|e| {
+                    Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{:?}", e))
+                })?;
             Self::_check_kdc_tcp_reply(len, got)?;
 
             Ok(buf)

@@ -532,7 +532,7 @@ impl Connection {
     /// Starts a new session for the current connection, and authenticates it.
     ///
     /// ## Arguments
-    /// * `credentials` - Who to log on as: [`Credentials`], or an [`sspi::AuthIdentity`].
+    /// * `credentials` - Who to log on as: [`Credentials`], or an `sspi::AuthIdentity`.
     ///
     /// ## Returns
     /// A [`Session`] object representing the authenticated session.
@@ -1077,12 +1077,9 @@ pub(crate) mod tests {
             "127.0.0.1:445".parse().unwrap(),
             ConnectionConfig::default(),
         );
-        let identity = sspi::AuthIdentity {
-            username: sspi::Username::parse("user").unwrap(),
-            password: "password".to_string().into(),
-        };
+        let credentials = crate::Credentials::password("user", "password".into()).unwrap();
 
-        let result = conn.authenticate(identity).await;
+        let result = conn.authenticate(credentials).await;
 
         assert!(
             matches!(result, Err(Error::InvalidState(_))),

@@ -17,6 +17,7 @@ smb-dtyp = { workspace = true }
 smb-rpc = { workspace = true }
 smb-fscc = { workspace = true }
 smb-transport = { workspace = true }
+smb-sspi = { workspace = true }
 
 # Encoding/Decoding
 binrw = { workspace = true }
@@ -40,12 +41,6 @@ pastey = { workspace = true }
 getset = { workspace = true }
 
 url = { workspace = true }
-byteorder = { workspace = true, optional = true }
-
-# APIs
-sspi = { workspace = true }
-secrecy = { workspace = true }
-reqwest = { workspace = true, optional = true }
 
 # Crypto; RustCrypto provides support for RC versions only.
 hmac = { workspace = true }
@@ -61,12 +56,9 @@ aead = { workspace = true, optional = true }
 # Compression
 lz4_flex = { workspace = true, features = ["std"], optional = true }
 
-# Windows' own SSPI
-[target.'cfg(windows)'.dependencies]
-smb-sspi-native = { workspace = true }
-
 # Dev - Tests
 [dev-dependencies]
+sspi = { workspace = true }
 # `server`: tests build server responses with smb-msg's types.
 smb-msg = { workspace = true, features = ["server"] }
 test-log = { workspace = true }
@@ -94,13 +86,14 @@ async = [
     "dep:tokio-stream",
     "dep:futures-util",
     "smb-transport/async",
+    "smb-sspi/async",
 ]
 multi_threaded = ["__is_sync"]
 single_threaded = ["__is_sync"]
 __is_sync = [
     "maybe-async/is_sync",
     "smb-rpc/is_sync",
-    "reqwest?/blocking",
+    "smb-sspi/is_sync",
     "smb-transport/is_sync",
 ]
 
@@ -130,12 +123,12 @@ quic = ["smb-transport/quic"]
 rdma = ["smb-transport/rdma"]
 netbios-transport = ["smb-transport/netbios-transport"]
 
-# Kerberos requires reqwest for HTTP transport, for kerberos
-kerberos = ["reqwest", "dep:byteorder"]
+# Kerberos with sspi-rs. Windows' own SSPI doesn't need it.
+kerberos = ["smb-sspi/kerberos"]
 
 # On Windows, log on with a user name and a password through sspi-rs, as other systems do,
 # rather than through Windows' own SSPI. Does nothing elsewhere.
-sspi-rs = []
+sspi-rs = ["smb-sspi/sspi-rs"]
 
 # Implement traits for std::fs::File/tokio::fs::File
 std-fs-impls = ["tokio?/fs"]

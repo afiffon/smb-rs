@@ -1,11 +1,10 @@
 use std::{ffi::c_void, fmt, ptr, sync::Arc};
 
+use secrecy::ExposeSecret;
+use sspi::{AuthIdentity, ErrorKind, UsernameParts};
 use windows::{
     Win32::{
-        Foundation::{
-            CloseHandle, ERROR_NO_TOKEN, HANDLE, LUID, SEC_E_INVALID_PARAMETER,
-            SEC_E_NO_CREDENTIALS, SEC_E_UNKNOWN_CREDENTIALS,
-        },
+        Foundation::{CloseHandle, ERROR_NO_TOKEN, HANDLE, LUID},
         Security::{
             Authentication::Identity::{
                 AcquireCredentialsHandleW, FreeContextBuffer, FreeCredentialsHandle,
@@ -25,11 +24,11 @@ use windows::{
 };
 use zeroize::Zeroizing;
 
-use crate::{Error, Result, SecurityContext};
+use crate::{AuthMethodsConfig, Error, Result};
 
 /// The authentication packages that Windows may negotiate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Packages {
+pub(super) enum Packages {
     /// Kerberos if Windows can get a ticket, otherwise NTLM.
     All,
     Kerberos,
@@ -37,6 +36,15 @@ pub enum Packages {
 }
 
 impl Packages {
+    pub(super) fn allowed_by(methods: &AuthMethodsConfig) -> Result<Self> {
+        match (methods.kerberos, methods.ntlm) {
+            (true, true) => Ok(Self::All),
+            (true, false) => Ok(Self::Kerberos),
+            (false, true) => Ok(Self::Ntlm),
+            (false, false) => Err(Error::NoMethodEnabled),
+        }
+    }
+
     /// The `PackageList` of `SEC_WINNT_AUTH_IDENTITY_EXW`.
     fn list(self) -> &'static str {
         match self {
@@ -47,68 +55,69 @@ impl Packages {
     }
 }
 
-/// Which of Windows' own identities to log on with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum WindowsIdentity {
-    /// The calling thread's: the client it impersonates, or else the process's user.
-    /// LocalSystem and NetworkService log on as the computer account.
-    CurrentUser,
-    /// The computer account, from LocalSystem's logon session. Requires the `SeTcbPrivilege`
-    /// (`SE_TCB_NAME`), which LocalSystem has and administrators don't.
-    LocalMachine,
-    /// Another logon session, by its LUID. Requires the `SeTcbPrivilege` too.
-    LogonSession(u64),
-}
-
 /// An identity that Windows logs on with: the caller's own, another logon session's, or a
 /// user name and a password.
 ///
 /// It is fixed when this is created, whichever thread uses it later. Clones share it.
 #[derive(Clone)]
-pub struct WindowsCredentials {
+pub struct NativeCredentials {
     /// One for each of [`Packages`], because the caller only knows which it needs once it has
     /// a connection. An error is kept until its handle is needed.
     handles: Arc<[Result<CredentialsHandle>; 3]>,
     account_name: Option<String>,
+    /// Whether the server may use this identity to access other servers.
     pub(crate) delegation: bool,
 }
 
-impl WindowsCredentials {
-    /// This is not an `async` function, because Windows takes [`WindowsIdentity::CurrentUser`]
-    /// from the calling thread. If you impersonate a client, call it before any `.await`, which
-    /// may move the task to another thread. You may stop impersonating once it returns.
-    ///
-    /// Fails for an account that is anonymous on the network, such as LocalService. Without the
-    /// privilege that `identity` needs, Windows says that there are no credentials.
-    pub fn new(identity: WindowsIdentity) -> Result<Self> {
-        // From winnt.h: SYSTEM_LUID, ANONYMOUS_LOGON_LUID and LOCALSERVICE_LUID.
-        const LOCAL_SYSTEM: u64 = 0x3e7;
-        const ANONYMOUS_LOGON: u64 = 0x3e6;
-        const LOCAL_SERVICE: u64 = 0x3e5;
-        let luid = match identity {
-            WindowsIdentity::CurrentUser => None,
-            WindowsIdentity::LocalMachine => Some(LOCAL_SYSTEM),
-            WindowsIdentity::LogonSession(luid) => Some(luid),
-        };
-        let session = luid.map_or_else(Self::current_logon_session, Ok)?;
-        if [ANONYMOUS_LOGON, LOCAL_SERVICE].contains(&session) {
-            let message = format!("Logon session {session:#x} is anonymous on the network");
-            return Err(Error::new(SEC_E_NO_CREDENTIALS, message));
-        }
-        Self::acquire(luid, None)
+impl NativeCredentials {
+    /// The calling thread's identity: the client it impersonates, or else the process's user.
+    pub(crate) fn current_user() -> Result<Self> {
+        Self::_check_not_anonymous(Self::current_logon_session()?)?;
+        Self::acquire(None, None)
     }
 
-    /// For `smb`, whose `Credentials` take a password and apply its configuration.
-    ///
+    /// The computer account, from LocalSystem's logon session.
+    pub(crate) fn local_machine() -> Result<Self> {
+        /// `SYSTEM_LUID` in winnt.h.
+        const LOCAL_SYSTEM: u64 = 0x3e7;
+        Self::logon_session(LOCAL_SYSTEM)
+    }
+
+    /// Another logon session, by its LUID.
+    pub(crate) fn logon_session(luid: u64) -> Result<Self> {
+        Self::_check_not_anonymous(luid)?;
+        Self::acquire(Some(luid), None)
+    }
+
+    /// Windows would only fail during the logon.
+    fn _check_not_anonymous(session: u64) -> Result<()> {
+        // `ANONYMOUS_LOGON_LUID` and `LOCALSERVICE_LUID` in winnt.h.
+        const ANONYMOUS_LOGON: u64 = 0x3e6;
+        const LOCAL_SERVICE: u64 = 0x3e5;
+        if [ANONYMOUS_LOGON, LOCAL_SERVICE].contains(&session) {
+            let message = format!("Logon session {session:#x} is anonymous on the network");
+            return Err(Error::sspi(ErrorKind::NoCredentials, message));
+        }
+        Ok(())
+    }
+
+    /// A user name and a password. Quick: Windows contacts no server.
+    pub(crate) fn from_identity(identity: &AuthIdentity) -> Result<Self> {
+        let (user_name, domain) = match identity.username.parts() {
+            // Windows takes a user principal name whole, without a domain.
+            UsernameParts::UserPrincipalName(name) => (name.upn(), None),
+            UsernameParts::DownLevelLogonName(name) => (name.account_name(), name.netbios_domain()),
+        };
+        Self::password(user_name, domain, identity.password.expose_secret())
+    }
+
     /// `user_name` may be a user principal name (`user@domain`), without a `domain`.
     ///
     /// Windows doesn't check them until it logs on to a server. Fails if `user_name` is empty.
-    #[doc(hidden)]
-    pub fn password(user_name: &str, domain: Option<&str>, password: &str) -> Result<Self> {
+    pub(super) fn password(user_name: &str, domain: Option<&str>, password: &str) -> Result<Self> {
         if user_name.is_empty() {
-            return Err(Error::new(
-                SEC_E_UNKNOWN_CREDENTIALS,
+            return Err(Error::sspi(
+                ErrorKind::UnknownCredentials,
                 "The user name is empty",
             ));
         }
@@ -122,30 +131,12 @@ impl WindowsCredentials {
         )
     }
 
-    /// Whether the server may use this identity to access other servers. On by default,
-    /// as MS-SMB2 3.2.4.2.3 requires; Kerberos delegates only to a server that the domain
-    /// trusts for delegation.
-    pub fn with_delegation(mut self, delegation: bool) -> Self {
-        self.delegation = delegation;
-        self
-    }
-
     /// The account's name as Windows reports it, for logs.
-    pub fn account_name(&self) -> Option<&str> {
+    pub(crate) fn account_name(&self) -> Option<&str> {
         self.account_name.as_deref()
     }
 
-    /// For `smb`: starts an authentication to `cifs/<server_name>` with one of
-    /// `packages`. Each session setup needs a context of its own, and so does each channel.
-    ///
-    /// Fails if Windows couldn't acquire the credentials for `packages`.
-    #[doc(hidden)]
-    pub fn context(&self, packages: Packages, server_name: &str) -> Result<SecurityContext> {
-        self.handle(packages)?;
-        Ok(SecurityContext::new(self.clone(), packages, server_name))
-    }
-
-    pub(crate) fn handle(&self, packages: Packages) -> Result<&SecHandle> {
+    pub(super) fn handle(&self, packages: Packages) -> Result<&SecHandle> {
         match &self.handles[packages as usize] {
             Ok(handle) => Ok(&handle.0),
             Err(e) => Err(e.clone()),
@@ -204,9 +195,9 @@ impl WindowsCredentials {
     }
 }
 
-impl fmt::Debug for WindowsCredentials {
+impl fmt::Debug for NativeCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WindowsCredentials")
+        f.debug_struct("NativeCredentials")
             .field("account_name", &self.account_name)
             .field("delegation", &self.delegation)
             .finish_non_exhaustive()
@@ -226,7 +217,7 @@ fn wide(value: &str) -> Zeroizing<Vec<u16>> {
 /// only reads it.
 fn as_raw(wide: &[u16]) -> Result<(*mut u16, u32)> {
     let len = u32::try_from(wide.len() - 1)
-        .map_err(|_| Error::new(SEC_E_INVALID_PARAMETER, "A credential is too long"))?;
+        .map_err(|_| Error::sspi(ErrorKind::InvalidParameter, "A credential is too long"))?;
     Ok((wide.as_ptr().cast_mut(), len))
 }
 
@@ -319,7 +310,7 @@ impl Drop for CredentialsHandle {
 }
 
 /// Memory that SSPI allocated, or null.
-pub(crate) struct SspiBuffer(pub(crate) *mut c_void);
+pub(super) struct SspiBuffer(pub(super) *mut c_void);
 
 impl Drop for SspiBuffer {
     fn drop(&mut self) {

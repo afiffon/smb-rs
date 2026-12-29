@@ -8,6 +8,7 @@ use crate::sync_helpers::ThreadGroupTag;
 use crate::{UncPath, connection::TransformError, sync_helpers::AcquireError};
 use smb_dtyp::Guid;
 use smb_msg::{Command, Dialect, ErrorResponse, Status};
+pub use smb_sspi::Error as AuthenticationError;
 
 #[derive(Debug)]
 pub enum TimedOutTask {
@@ -183,36 +184,6 @@ pub enum BindRejection {
     GuestOrAnonymousSession,
 }
 
-/// Why the client couldn't authenticate, or refused the result.
-#[derive(Error, Debug, Clone)]
-#[non_exhaustive]
-pub enum AuthenticationError {
-    /// SSPI failed. Match on [`sspi::Error::error_type`] for the reason. Windows' SSPI uses the
-    /// same codes as `sspi-rs`.
-    #[error("{0}")]
-    Sspi(#[from] sspi::Error),
-    /// Windows failed with a less common code, which isn't converted to an [`sspi::ErrorKind`].
-    #[error("{message} ({code:#010x})")]
-    Windows {
-        /// The `HRESULT`.
-        code: u32,
-        message: String,
-    },
-    /// SSPI chose NTLM, but [`AuthMethodsConfig::ntlm`][crate::connection::AuthMethodsConfig::ntlm]
-    /// is off. Its token was not sent.
-    #[error("NTLM is disabled, but SSPI chose it")]
-    NtlmNotAllowed,
-    /// SSPI authenticated with a package that isn't enabled.
-    #[error("SSPI authenticated with {package}, which is not allowed")]
-    PackageNotAllowed { package: String },
-    /// NTLM completed without the SPNEGO MIC that proves that the server knows the password.
-    #[error("NTLM completed without the server's SPNEGO MIC, so the server is not verified")]
-    MissingServerMic,
-    /// Another step was requested after the exchange completed or failed.
-    #[error("the authentication has already completed or failed")]
-    AlreadyEnded,
-}
-
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -382,47 +353,6 @@ impl Error {
     }
 }
 
-impl From<sspi::Error> for Error {
-    fn from(error: sspi::Error) -> Self {
-        AuthenticationError::from(error).into()
-    }
-}
-
-#[cfg(windows)]
-impl From<smb_sspi_native::Error> for AuthenticationError {
-    fn from(smb_sspi_native::Error { code, message }: smb_sspi_native::Error) -> Self {
-        use sspi::ErrorKind::*;
-        /// The codes that callers are likely to act on.
-        const KINDS: [sspi::ErrorKind; 14] = [
-            NoCredentials,
-            UnknownCredentials,
-            LogonDenied,
-            TargetUnknown,
-            WrongPrincipalName,
-            TimeSkew,
-            NoAuthenticatingAuthority,
-            MessageAltered,
-            OutOfSequence,
-            InvalidToken,
-            InvalidParameter,
-            MutualAuthFailed,
-            UnsupportedFunction,
-            InternalError,
-        ];
-        match KINDS.into_iter().find(|&kind| u32::from(kind) == code) {
-            Some(kind) => Self::Sspi(sspi::Error::new(kind, message)),
-            None => Self::Windows { code, message },
-        }
-    }
-}
-
-#[cfg(windows)]
-impl From<smb_sspi_native::Error> for Error {
-    fn from(error: smb_sspi_native::Error) -> Self {
-        AuthenticationError::from(error).into()
-    }
-}
-
 /// The one place transport errors become [`enum@Error`]s, so callers match on the same
 /// variants whatever the transport or threading model.
 impl From<TransportError> for Error {
@@ -566,26 +496,6 @@ mod tests {
         assert!(matches!(
             Error::from(TransportError::InvalidMessage),
             Error::TransportError(TransportError::InvalidMessage)
-        ));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_errors_keep_their_code() {
-        let convert = |code| {
-            let message = String::from("message");
-            AuthenticationError::from(smb_sspi_native::Error { code, message })
-        };
-        assert!(matches!(
-            convert(0x8009_030e),
-            AuthenticationError::Sspi(e) if e.error_type == sspi::ErrorKind::NoCredentials
-        ));
-        assert!(matches!(
-            convert(0x8007_0522),
-            AuthenticationError::Windows {
-                code: 0x8007_0522,
-                ..
-            }
         ));
     }
 

@@ -1,15 +1,17 @@
 use std::fmt;
 
-#[cfg(windows)]
-use smb_sspi_native::{WindowsCredentials, WindowsIdentity};
 use sspi::AuthIdentity;
+
+#[cfg(windows)]
+use crate::NativeCredentials;
+use crate::Result;
 
 /// Who to log on as.
 ///
 /// Only [`Credentials::Password`] exists in every build. The others are identities that the
 /// system already has, and exist only where the build can log on with them.
 ///
-/// Use one [`Client`][crate::Client] per identity. A client reuses its connections and shares
+/// Use one `Client` per identity. A client reuses its connections and shares
 /// by address and path, whatever the credentials are, so a service that acts for several users
 /// must not share a client between them.
 #[derive(Debug, Clone)]
@@ -28,15 +30,9 @@ pub enum Credentials {
     LogonSession(NativeCredentials),
 }
 
-/// An identity that the system already has, fixed when the [`Credentials`] were created.
-/// Clones share it.
-#[cfg(windows)]
-#[derive(Debug, Clone)]
-pub struct NativeCredentials(pub(crate) WindowsCredentials);
-
 impl Credentials {
     /// A user name, which may be `user`, `DOMAIN\user` or `user@domain`, and a password.
-    pub fn password(user_name: &str, password: String) -> crate::Result<Self> {
+    pub fn password(user_name: &str, password: String) -> Result<Self> {
         Ok(Self::Password(AuthIdentity {
             username: sspi::Username::parse(user_name).map_err(sspi::Error::from)?,
             password: password.into(),
@@ -52,28 +48,22 @@ impl Credentials {
     ///
     /// Fails for an account that is anonymous on the network, such as LocalService.
     #[cfg(windows)]
-    pub fn current_user() -> crate::Result<Self> {
-        Ok(Self::CurrentUser(NativeCredentials::new(
-            WindowsIdentity::CurrentUser,
-        )?))
+    pub fn current_user() -> Result<Self> {
+        Ok(Self::CurrentUser(NativeCredentials::current_user()?))
     }
 
     /// The computer account. Requires the `SeTcbPrivilege`, which LocalSystem has and
     /// administrators don't. Without it, Windows says that there are no credentials.
     #[cfg(windows)]
-    pub fn local_machine() -> crate::Result<Self> {
-        Ok(Self::LocalMachine(NativeCredentials::new(
-            WindowsIdentity::LocalMachine,
-        )?))
+    pub fn local_machine() -> Result<Self> {
+        Ok(Self::LocalMachine(NativeCredentials::local_machine()?))
     }
 
     /// The user of another logon session, by its LUID. Requires the `SeTcbPrivilege`, like
     /// [`Credentials::local_machine`]. Exists only on Windows.
     #[cfg(windows)]
-    pub fn logon_session(luid: u64) -> crate::Result<Self> {
-        Ok(Self::LogonSession(NativeCredentials::new(
-            WindowsIdentity::LogonSession(luid),
-        )?))
+    pub fn logon_session(luid: u64) -> Result<Self> {
+        Ok(Self::LogonSession(NativeCredentials::logon_session(luid)?))
     }
 
     /// Whether the server may use this identity to access other servers. On by default,
@@ -82,15 +72,16 @@ impl Credentials {
     ///
     /// Fails for [`Credentials::Password`], which doesn't support it.
     #[cfg(windows)]
-    pub fn with_delegation(mut self, delegation: bool) -> crate::Result<Self> {
+    pub fn with_delegation(mut self, delegation: bool) -> Result<Self> {
         match &mut self {
             Self::Password(_) => {
-                return Err(crate::Error::UnsupportedOperation(
-                    "Delegation can't be set for a user name and a password.".into(),
+                return Err(crate::Error::sspi(
+                    sspi::ErrorKind::UnsupportedFunction,
+                    "Delegation can't be set for a user name and a password.",
                 ));
             }
             Self::CurrentUser(native) | Self::LocalMachine(native) | Self::LogonSession(native) => {
-                native.0 = native.0.clone().with_delegation(delegation);
+                native.delegation = delegation;
             }
         }
         Ok(self)
@@ -103,13 +94,6 @@ impl Credentials {
     }
 }
 
-#[cfg(windows)]
-impl NativeCredentials {
-    fn new(identity: WindowsIdentity) -> crate::Result<Self> {
-        Ok(Self(WindowsCredentials::new(identity)?))
-    }
-}
-
 /// The account's name, for logs.
 impl fmt::Display for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -117,7 +101,7 @@ impl fmt::Display for Credentials {
             Self::Password(identity) => f.write_str(identity.username.inner()),
             #[cfg(windows)]
             Self::CurrentUser(native) | Self::LocalMachine(native) | Self::LogonSession(native) => {
-                f.write_str(native.0.account_name().unwrap_or("<unknown account>"))
+                f.write_str(native.account_name().unwrap_or("<unknown account>"))
             }
         }
     }

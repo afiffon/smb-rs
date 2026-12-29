@@ -1,8 +1,4 @@
-use super::{SspiContext, Step};
-use crate::{
-    Error,
-    connection::{AuthMethodsConfig, connection_info::ConnectionInfo},
-};
+use crate::{AuthMethodsConfig, Error, ExchangeConfig, Result, SspiContext, Step};
 use maybe_async::maybe_async;
 use secrecy::ExposeSecret;
 use sspi::{
@@ -11,23 +7,25 @@ use sspi::{
     SecurityStatus, Sspi, SspiImpl, ntlm::NtlmConfig,
 };
 
+#[cfg(feature = "kerberos")]
+mod network_client;
+
 /// NTLM or Kerberos, negotiated through SPNEGO, using [`sspi`].
-pub(crate) struct SspiRsContext {
+pub struct SspiRsContext {
     target_name: String,
     ssp: Negotiate,
     cred_handle: AcquireCredentialsHandleResult<Option<CredentialsBuffers>>,
 }
 
 impl SspiRsContext {
-    pub fn new(identity: AuthIdentity, conn_info: &ConnectionInfo) -> crate::Result<Self> {
-        let client_computer_name = conn_info
-            .config
+    pub fn new(identity: AuthIdentity, config: &ExchangeConfig) -> Result<Self> {
+        let client_computer_name = config
             .client_name
             .clone()
             .unwrap_or_else(|| "smb-rs".into());
         let mut ssp = Negotiate::new_client(NegotiateConfig::new(
             Box::new(NtlmConfig::default()),
-            Some(Self::package_list(&conn_info.config.auth_methods)?),
+            Some(Self::package_list(&config.methods)?),
             client_computer_name,
         ))?;
         let cred_handle = ssp
@@ -36,7 +34,7 @@ impl SspiRsContext {
             .with_auth_data(&sspi::Credentials::AuthIdentity(identity))
             .execute(&mut ssp)?;
         Ok(Self {
-            target_name: format!("cifs/{}", conn_info.server_name),
+            target_name: format!("cifs/{}", config.server_name),
             ssp,
             cred_handle,
         })
@@ -44,19 +42,17 @@ impl SspiRsContext {
 
     /// Whether the password is an NT hash, which only `sspi-rs` can log on with.
     #[cfg(windows)]
-    pub fn is_nt_hash(identity: &AuthIdentity) -> bool {
+    pub(crate) fn is_nt_hash(identity: &AuthIdentity) -> bool {
         identity
             .password
             .expose_secret()
             .starts_with(sspi::NTLM_HASH_PREFIX)
     }
 
-    fn package_list(methods: &AuthMethodsConfig) -> crate::Result<String> {
+    fn package_list(methods: &AuthMethodsConfig) -> Result<String> {
         let kerberos = methods.kerberos && cfg!(feature = "kerberos");
         if !kerberos && !methods.ntlm {
-            return Err(Error::InvalidConfiguration(
-                "No authentication method is enabled. Kerberos with sspi-rs needs the `kerberos` feature.".into(),
-            ));
+            return Err(Error::NoMethodEnabled);
         }
         let ntlm = if methods.ntlm { "ntlm" } else { "!ntlm" };
         let kerberos = if kerberos { "kerberos" } else { "!kerberos" };
@@ -79,7 +75,7 @@ impl SspiRsContext {
     #[cfg(all(feature = "kerberos", feature = "async"))]
     async fn _resolve_with_async_client(
         generator: &mut sspi::generator::GeneratorInitSecurityContext<'_>, // Generator returned from `sspi-rs`.
-        network_client: &mut crate::session::sspi_network_client::ReqwestNetworkClient, // Your custom network client.
+        network_client: &mut network_client::ReqwestNetworkClient, // Your custom network client.
     ) -> sspi::Result<sspi::InitializeSecurityContextResult> {
         let mut state = generator.start();
 
@@ -99,7 +95,7 @@ impl SspiRsContext {
 
 #[maybe_async(AFIT)]
 impl SspiContext for SspiRsContext {
-    async fn step(&mut self, token: &[u8]) -> crate::Result<Step> {
+    async fn step(&mut self, token: &[u8]) -> Result<Step> {
         let mut input = [SecurityBuffer::new(token.to_vec(), BufferType::Token)];
         let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
         let mut builder = self
@@ -123,7 +119,7 @@ impl SspiContext for SspiRsContext {
             // an implementation of the async one had to be added in this module.
             #[cfg(feature = "kerberos")]
             {
-                use crate::session::sspi_network_client::ReqwestNetworkClient;
+                use network_client::ReqwestNetworkClient;
                 #[cfg(feature = "async")]
                 {
                     Self::_resolve_with_async_client(
@@ -149,13 +145,14 @@ impl SspiContext for SspiRsContext {
             SecurityStatus::ContinueNeeded => None,
             SecurityStatus::Ok => Some(package.to_string()),
             status => {
-                return Err(Error::InvalidState(format!(
-                    "Unexpected SSPI authentication status: {status:?}."
-                )));
+                return Err(Error::sspi(
+                    ErrorKind::InternalError,
+                    format!("Unexpected SSPI authentication status: {status:?}."),
+                ));
             }
         };
         let session_key = match self.ssp.query_context_session_key() {
-            Ok(keys) => Some(Step::key_to_derive(keys.session_key.expose_secret())?),
+            Ok(keys) => Some(Step::truncate_key(keys.session_key.expose_secret())?),
             Err(error) if error.error_type == ErrorKind::OutOfSequence => None,
             Err(error) => return Err(error.into()),
         };

@@ -1,11 +1,9 @@
 use std::ptr;
 
+use sspi::ErrorKind;
 use windows::{
     Win32::{
-        Foundation::{
-            SEC_E_INTERNAL_ERROR, SEC_E_INVALID_TOKEN, SEC_E_MUTUAL_AUTH_FAILED, SEC_E_OK,
-            SEC_I_CONTINUE_NEEDED,
-        },
+        Foundation::{SEC_E_OK, SEC_I_CONTINUE_NEEDED},
         Security::{
             Authentication::Identity::{
                 DeleteSecurityContext, ISC_REQ_ALLOCATE_MEMORY, ISC_REQ_DELEGATE, ISC_REQ_FLAGS,
@@ -20,51 +18,37 @@ use windows::{
     },
     core::PCWSTR,
 };
-use zeroize::Zeroizing;
 
-use crate::{Error, Packages, Result, WindowsCredentials, credentials::SspiBuffer};
+use super::credentials::{NativeCredentials, Packages, SspiBuffer};
+use crate::{Error, Result, SessionKey, Step};
 
 /// One authentication exchange with a server.
 ///
 /// It may move between threads. Windows doesn't allow two threads to use a context at once,
 /// so only [`Self::step`], which borrows it mutably, passes its handle to Windows.
-pub struct SecurityContext {
+pub(super) struct SecurityContext {
     /// Before `credentials`, to be dropped first: Windows uses them for this context.
     handle: Option<ContextHandle>,
-    credentials: WindowsCredentials,
+    credentials: NativeCredentials,
     packages: Packages,
     /// The NUL-terminated service principal name.
     target: Vec<u16>,
 }
 
-/// The result of one [`SecurityContext::step`].
-pub struct Step {
-    /// The next token for the server, or empty.
-    pub token: Vec<u8>,
-    /// Set if this step completed the exchange.
-    pub completed: Option<Completed>,
-}
-
-/// How an exchange completed.
-pub struct Completed {
-    /// The package that authenticated, such as `NTLM` or `Kerberos`.
-    pub package: String,
-    /// The whole session key. Not empty.
-    pub session_key: Zeroizing<Vec<u8>>,
-}
-
 impl SecurityContext {
-    pub(crate) fn new(
-        credentials: WindowsCredentials,
+    /// Fails if Windows couldn't acquire the credentials for `packages`.
+    pub(super) fn new(
+        credentials: NativeCredentials,
         packages: Packages,
         server_name: &str,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        credentials.handle(packages)?;
+        Ok(Self {
             handle: None,
             credentials,
             packages,
             target: format!("cifs/{server_name}\0").encode_utf16().collect(),
-        }
+        })
     }
 
     /// Processes the server's token, and returns the next one to send.
@@ -78,10 +62,11 @@ impl SecurityContext {
     /// Windows may still complete the exchange.
     ///
     /// Blocks: Windows may contact a domain controller.
-    pub fn step(&mut self, token: &[u8]) -> Result<Step> {
+    pub(super) fn step(&mut self, token: &[u8]) -> Result<Step> {
         let mut input = SecBuffer {
-            cbBuffer: u32::try_from(token.len())
-                .map_err(|_| Error::new(SEC_E_INVALID_TOKEN, "The server's token is too long"))?,
+            cbBuffer: u32::try_from(token.len()).map_err(|_| {
+                Error::sspi(ErrorKind::InvalidToken, "The server's token is too long")
+            })?,
             BufferType: SECBUFFER_TOKEN,
             // Windows only reads the input token.
             pvBuffer: token.as_ptr().cast_mut().cast(),
@@ -143,22 +128,29 @@ impl SecurityContext {
             }
             .to_vec()
         };
-        let completed = match status {
-            SEC_E_OK => Some(handle.completed(attributes)?),
-            SEC_I_CONTINUE_NEEDED => None,
+        let (completed, session_key) = match status {
+            SEC_E_OK => (
+                Some(handle.completed(attributes)?),
+                Some(handle.session_key()?),
+            ),
+            SEC_I_CONTINUE_NEEDED => (None, None),
             // The COMPLETE_NEEDED statuses are for DCE and Digest, not Negotiate.
             status => {
                 let message = format!("Unexpected InitializeSecurityContext status {status:?}");
-                return Err(Error::new(SEC_E_INTERNAL_ERROR, message));
+                return Err(Error::sspi(ErrorKind::InternalError, message));
             }
         };
-        Ok(Step { token, completed })
+        Ok(Step {
+            token,
+            completed,
+            session_key,
+        })
     }
 
     /// What MS-SMB2 3.2.4.2.3 requires, and integrity.
     ///
     /// Never `ISC_REQ_USE_SESSION_KEY`: it asks for Kerberos user-to-user authentication (#255).
-    pub(crate) fn requirements(&self) -> ISC_REQ_FLAGS {
+    pub(super) fn requirements(&self) -> ISC_REQ_FLAGS {
         let requirements = ISC_REQ_MUTUAL_AUTH
             | ISC_REQ_FRAGMENT_TO_FIT
             | ISC_REQ_INTEGRITY
@@ -174,9 +166,10 @@ impl SecurityContext {
 struct ContextHandle(SecHandle);
 
 impl ContextHandle {
-    /// Fails if Windows didn't grant what was requested, which the `ISC_REQ_*` flags alone
-    /// don't guarantee. `attributes` are the context's `ISC_RET_*` flags.
-    fn completed(&self, attributes: u32) -> Result<Completed> {
+    /// The package that authenticated. Fails if Windows didn't grant what was requested, which
+    /// the `ISC_REQ_*` flags alone don't guarantee. `attributes` are the context's `ISC_RET_*`
+    /// flags.
+    fn completed(&self, attributes: u32) -> Result<String> {
         let package = self.package()?;
         // Windows reports mutual authentication for NTLM whatever the server proved. NTLM's MIC
         // proves nothing without integrity.
@@ -187,31 +180,25 @@ impl ContextHandle {
         };
         if attributes & required == 0 {
             let message = format!("{package} completed without authenticating the server");
-            return Err(Error::new(SEC_E_MUTUAL_AUTH_FAILED, message));
+            return Err(Error::sspi(ErrorKind::MutualAuthFailed, message));
         }
-        Ok(Completed {
-            package,
-            session_key: self.session_key()?,
-        })
+        Ok(package)
     }
 
-    fn session_key(&self) -> Result<Zeroizing<Vec<u8>>> {
+    fn session_key(&self) -> Result<SessionKey> {
         let mut key = SecPkgContext_SessionKey::default();
         // SAFETY: `key` is the attribute's documented type.
         let result = unsafe { self.query(SECPKG_ATTR_SESSION_KEY, &mut key) };
         let _free = SspiBuffer(key.SessionKey.cast());
         result?;
         if key.SessionKey.is_null() || key.SessionKeyLength == 0 {
-            return Err(Error::new(
-                SEC_E_INTERNAL_ERROR,
-                "Windows has no session key",
-            ));
+            return Err(Error::NoSessionKey);
         }
         // SAFETY: Windows allocated and wrote `SessionKeyLength` bytes there, which `_free`
         // keeps until the end.
         let key =
             unsafe { std::slice::from_raw_parts(key.SessionKey, key.SessionKeyLength as usize) };
-        Ok(Zeroizing::new(key.to_vec()))
+        Step::truncate_key(key)
     }
 
     fn package(&self) -> Result<String> {
@@ -227,7 +214,10 @@ impl ContextHandle {
             PCWSTR(unsafe { (*info.PackageInfo).Name })
         };
         if name.is_null() {
-            return Err(Error::new(SEC_E_INTERNAL_ERROR, "Windows names no package"));
+            return Err(Error::sspi(
+                ErrorKind::InternalError,
+                "Windows names no package",
+            ));
         }
         // SAFETY: the package's name is NUL-terminated, and in the same allocation.
         Ok(String::from_utf16_lossy(unsafe { name.as_wide() }))

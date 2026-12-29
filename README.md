@@ -86,7 +86,7 @@ Most users only need `smb`, which re-exports the types they need from the others
 | [`smb-dtyp`](https://github.com/afiffon/smb-rs/tree/main/crates/smb-dtyp) | Common Windows data types (MS-DTYP) |
 | [`smb-rpc`](https://github.com/afiffon/smb-rs/tree/main/crates/smb-rpc) | RPC over SMB named pipes (MS-RPCE) |
 
-`smb-msg-derive`, `smb-dtyp-derive`, `smb-rpc-derive`, `smb-sspi-native`, and `smb-tests` support these crates internally.
+`smb-msg-derive`, `smb-dtyp-derive`, `smb-rpc-derive`, `smb-sspi`, and `smb-tests` support these crates internally.
 
 ## Development
 

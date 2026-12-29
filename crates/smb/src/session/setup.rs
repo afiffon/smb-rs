@@ -1,9 +1,9 @@
 use crate::connection::{SigningMode, worker::WorkerImpl};
-use crate::session::authenticator::{AnyContext, Authenticator, SspiContext};
 
 use super::*;
 use binrw::BinRead;
 use smb_msg::Header;
+use smb_sspi::{AnyContext, Authenticator, ExchangeConfig, SspiContext};
 use std::io::Cursor;
 
 /// Session setup processor.
@@ -52,7 +52,13 @@ where
         primary_session: Option<&Arc<RwLock<SessionAndChannel>>>,
     ) -> crate::Result<Self> {
         Self::_check_signing(conn_info)?;
-        let authenticator = Authenticator::build(credentials, conn_info)?;
+        let config = ExchangeConfig {
+            methods: conn_info.config.auth_methods.clone(),
+            server_name: conn_info.server_name.clone(),
+            negotiate_token: conn_info.negotiation.auth_buffer.clone(),
+            client_name: conn_info.config.client_name.clone(),
+        };
+        let authenticator = Authenticator::build(credentials, &config)?;
         Self::with_authenticator(
             authenticator,
             upstream,
@@ -428,7 +434,7 @@ where
     }
 
     fn session_key(&self) -> crate::Result<KeyToDerive> {
-        self.authenticator.session_key()
+        Ok(self.authenticator.session_key()?)
     }
 
     fn preauth_hash_value(&self) -> Option<PreauthHashValue> {
