@@ -7,7 +7,8 @@
 
 For the connection worker and transport internals, see
 [connection-worker.md](connection-worker.md).
-For authentication and session setup, see [session-setup.md](session-setup.md).
+For authentication and session setup, see [session-setup.md](session-setup.md), and
+[native-gssapi.md](native-gssapi.md) for a possible Linux backend.
 For the message signing policy (`SigningMode`), see [signing.md](signing.md).
 
 ## Crates
