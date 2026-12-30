@@ -19,13 +19,6 @@ pub enum Error {
         "no authentication method is enabled (Kerberos with sspi-rs needs the `kerberos` feature)"
     )]
     NoMethodEnabled,
-    /// SSPI chose NTLM, but [`AuthMethodsConfig::ntlm`][crate::AuthMethodsConfig::ntlm] is off.
-    /// Its token was not sent.
-    #[error("NTLM is disabled, but SSPI chose it")]
-    NtlmNotAllowed,
-    /// SSPI authenticated with a package that isn't enabled.
-    #[error("SSPI authenticated with {package}, which is not allowed")]
-    PackageNotAllowed { package: String },
     /// NTLM completed without the SPNEGO MIC that proves that the server knows the password.
     #[error("NTLM completed without the server's SPNEGO MIC, so the server is not verified")]
     MissingServerMic,

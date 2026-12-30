@@ -7,7 +7,7 @@ use crate::connection::{transformer::tests::server_encrypt, worker::tests::echo}
 use crate::{
     AuthenticationError,
     connection::{
-        AuthMethodsConfig, ConnectionConfig,
+        ConnectionConfig,
         connection_info::tests::conn_info_for_test,
         tests::handler_for_test,
         transformer::tests::{has_session, session_with_channel},
@@ -18,7 +18,7 @@ use crate::{
 #[cfg(feature = "encrypt_aes128ccm")]
 use smb_msg::EncryptedMessage;
 use smb_msg::{Dialect, ErrorResponse, SessionSetupResponse};
-use smb_sspi::Step;
+use smb_sspi::{Package, SessionKey, Step};
 use std::{
     collections::VecDeque,
     io::{Read, Write},
@@ -92,15 +92,14 @@ fn step(
 ) -> ScriptStep {
     let step = Step {
         token: output.to_vec(),
-        completed: completed.then(|| "Kerberos".into()),
-        session_key: key,
+        completed: completed.then_some(Package::Kerberos),
+        session_key: key.map(|key| SessionKey::new(&key).unwrap()),
     };
     (input, Ok(step))
 }
 
 fn scripted(steps: Vec<ScriptStep>) -> Authenticator<ScriptedContext> {
-    let methods = AuthMethodsConfig::default().with_kerberos(true);
-    Authenticator::new(ScriptedContext(steps.into()), methods, false)
+    Authenticator::new(ScriptedContext(steps.into()), false)
 }
 
 /// SMB 3.0.2 derives its keys without the preauthentication hash, 3.1.1 with it.
@@ -490,7 +489,7 @@ async fn unsigned_guest_success_by_signing_mode() {
 async fn guest_flag_does_not_replace_the_servers_mic() {
     let mut steps = two_rounds();
     let (_, last) = steps.last_mut().unwrap();
-    last.as_mut().unwrap().completed = Some("NTLM".into());
+    last.as_mut().unwrap().completed = Some(Package::Ntlm);
     let guest = Reply {
         flags: SessionFlags::new().with_is_guest(true),
         ..reply(SUCCESS, b"mic", No)

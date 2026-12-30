@@ -102,7 +102,7 @@ the ready primary session:
 
 ```text
 Credentials ──> Authenticator ──> SspiContext (trait)
-                 the rules         ├── SspiRsContext    sspi-rs
+                 the MIC rule      ├── SspiRsContext    sspi-rs
                  the state         ├── WindowsContext   Windows' own SSPI
                  the session key   └── (GSSAPI, see native-gssapi.md)
 ```
@@ -110,25 +110,35 @@ Credentials ──> Authenticator ──> SspiContext (trait)
 - **`SspiContext` is the one interface of every implementation.** Its only method,
   `step`, takes the server's token and returns a `Step`: the next token, the package
   if the exchange completed, and the session key if there is one.
-- **`Authenticator` drives any of them** and decides whether the result is acceptable
+- **`Authenticator` drives any of them,** and adds what SSPI leaves to its caller
   (section 6).
+- **`PackageList`** turns `AuthMethodsConfig` into the list of allowed packages that every
+  SSPI takes. SSPI enforces it.
 - **`AnyContext::new` is the only place that chooses one** (section 7).
 - **`ExchangeConfig`** is all it knows of the connection. The crate depends on no other
   crate of this workspace.
 - **`Error`** is shared too. `smb` re-exports it as `AuthenticationError`.
 
 To add an implementation: write a module with an `SspiContext`, add it to `AnyContext`,
-and add its identities to `Credentials`. If it supports NTLM, add a test that calls
-`check_exchanges`, in the tests of `Authenticator`, to run the same exchanges against it.
+and add its identities to `Credentials`. Keep the calls to a system library in a `native`
+module of thin, safe wrappers, and the logic outside it. Then call each `check_*` function
+of `smb-sspi`'s `tests.rs` for it, to run the same exchanges against it.
 
-## 6. Rules for every implementation
+## 6. Who checks what
 
-`Authenticator` checks each step before it returns a token. A refusal, an error
-or a cancelled step ends the exchange, because SSPI could still complete it in
-another step.
+A refusal, an error or a cancelled step ends the exchange, because SSPI could still
+complete it in another step.
 
-- **No NTLM message if NTLM is disabled,** whatever SSPI chose.
-- **Only NTLM or Kerberos, and only if enabled.** PKU2U is excluded.
+**SSPI** decides which packages it uses:
+
+- **Only NTLM and Kerberos, and only if enabled.** The list names the allowed packages
+  (`kerberos,ntlm`, `kerberos` or `ntlm`), so PKU2U and NEGOEX are out too. If NTLM is not
+  in it, neither implementation sends an NTLM message, whatever the server's name is or
+  what it offers (`check_disabled_ntlm`). Windows ignores a name it doesn't know, and with
+  no other name in the list allows everything, so spell them right.
+
+**`Authenticator`** adds the one check that no SSPI makes in every case:
+
 - **NTLM completes only with the server's SPNEGO MIC** (RFC 4178 section 5;
   MS-SPNG 3.1.5.1 and Appendix A note 8). The MIC proves that the server knows
   the password, which matters most for a guest session, whose final response has
@@ -136,10 +146,12 @@ another step.
   Windows never does, and `sspi-rs` doesn't if the server's challenge has no
   `supportedMech`. Only the `/GUEST` user is exempt. The server's guest flag
   exempts nobody.
-- **The key** is the first 16 bytes, padded with zeros. An empty one is an error.
 
-An implementation checks one thing itself, because only it knows: if it asked for
-integrity or mutual authentication and learns that it didn't get it, `step` fails.
+**An implementation** checks what only it knows: if it asked for integrity or mutual
+authentication and learns that it didn't get it, `step` fails.
+
+**`smb`** derives its keys. `SessionKey` is the whole key, whatever its length, and never
+empty. SMB uses its first 16 bytes, padded with zeros (MS-SMB2 3.2.5.3.1).
 
 The context requirements must not contain `USE_SESSION_KEY`. It asks Kerberos for
 user-to-user authentication: the first token is a TGT-REQ rather than an AP-REQ.
@@ -164,7 +176,8 @@ Kerberos code and never calls Windows, so it can't use an identity that Windows 
 
 Only the build and the caller's credentials decide, never the server or a failure.
 
-The unsafe code is in the module `windows_sspi`. `smb-sspi` denies it elsewhere, and `smb`
+The unsafe code is in the module `windows_sspi::native`: one safe type for each kind of
+handle or memory, without decisions. `smb-sspi` denies unsafe code elsewhere, and `smb`
 forbids it.
 
 - **The identity is fixed when the `Credentials` are created.** Windows takes it from
@@ -206,7 +219,7 @@ that follows a script. They need no KDC. The integration tests in
 `crates/smb/tests` run with NTLM or with Kerberos, never with both enabled; CI
 does both. See `crates/smb/tests/README.md`.
 
-`smb-sspi`'s tests cover the rules of section 6 with such a script, and with real NTLM
-exchanges of each implementation against the server of `sspi-rs`. On Windows, they also run
-whole exchanges with Windows' own acceptor. `current_user.rs`
+`smb-sspi`'s `tests.rs` runs the same real exchanges with each implementation, against the
+server of `sspi-rs`. `windows_sspi/tests.rs` has what is special about Windows, with its own
+acceptor. The tests of one type are in that type's file. `current_user.rs`
 logs on to a real Windows server, so it is ignored by default.

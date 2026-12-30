@@ -20,7 +20,7 @@ MIT krb5 1.22.1, Heimdal 7.8.0, gss-ntlmssp, gssproxy and Samba. Statements mark
 | `Send` | The context moves between threads, but only one uses it at a time. |
 | Multichannel and DFS | Each setup builds its own context from cloned credentials, for `ConnectionInfo::server_name`. An alternate channel uses the name, not the interface's address. |
 | Key only at the end | `Step::session_key` may be `None` before completion, as with `WindowsContext`. MIT refuses to give a key earlier. |
-| The rules of `Authenticator` | They work on tokens and a package name, not on SSPI types (section 4). |
+| `Authenticator` | It works on tokens and a `Package`, not on SSPI types (section 4). |
 | Public enums | `Credentials`, `Error` and `AuthenticationError` are `#[non_exhaustive]`, so new variants don't break callers. |
 
 If a step returns a last token as it completes, `Step` can carry it. GSSAPI may also
@@ -33,7 +33,8 @@ return an error token when it fails; dropping it, as `step` does, is fine for SM
   its Kerberos code, which fails if the first call has a token. So drop it, as `SspiRsContext` does.
 - **Always use the SPNEGO mechanism**, with `gss_set_neg_mechs` for the methods that
   `AuthMethodsConfig` allows. MIT has it since 1.8, Heimdal only after 7.8. Without it,
-  `Authenticator` still refuses an NTLM token.
+  the backend must offer Kerberos alone if NTLM is disabled: `Authenticator` leaves that to
+  the implementation.
 - **Flags:** mutual authentication, integrity, and `GSS_C_DELEG_POLICY_FLAG`.
   **Never `GSS_C_DELEG_FLAG`:** by default, MIT then forwards the user's ticket-granting
   ticket to any server, even if the domain doesn't trust it for delegation. Windows'
@@ -56,20 +57,20 @@ same way.
 | Heimdal | In 1.5.3, the oldest release checked | The same order. It is an error if the server promised a subkey and there is none. |
 | gss-ntlmssp | Current `main` | NTLM's exported session key. |
 
-After completion this is the key SMB needs, and `Step::truncate_key` already takes
-its first 16 bytes. Ask only once SPNEGO has completed. Heimdal doesn't refuse
+After completion this is the key SMB needs. `SessionKey` takes it whole.
+Ask only once SPNEGO has completed. Heimdal doesn't refuse
 earlier, and would return a key that may still change.
 
 Don't use `GSS_C_INQ_ODBC_SESSION_KEY`: it gives the ticket's session key.
 
 ## 4. The shared rules
 
-- **Package names.** The backend maps the mechanism that authenticated to `Kerberos` or
-  `NTLM`, and any other one to its dotted OID, which `check_completed` refuses. MIT
+- **Package names.** The backend maps the mechanism that authenticated to
+  `Package::Kerberos` or `Package::Ntlm`, and fails for any other one. MIT
   treats Microsoft's old Kerberos OID as Kerberos, and so should the mapping.
 - **The server's MIC for NTLM.** The rule stays necessary. MIT requires the MIC only
   if the server or the mechanism asks for one, and Heimdal doesn't verify one when it
-  still has a token to send. `check_completed` refuses both cases.
+  still has a token to send. `Authenticator` refuses both cases.
 - **NTLM is there only if gss-ntlmssp is installed** and has credentials for the user.
   MIT tries the next mechanism if the first one fails at the start, so Kerberos may fall
   back to NTLM, as on Windows.
@@ -77,9 +78,9 @@ Don't use `GSS_C_INQ_ODBC_SESSION_KEY`: it gives the ticket's session key.
   the end: mutual authentication for Kerberos, integrity for NTLM. gss-ntlmssp never
   reports mutual authentication, correctly.
 
-An implementation makes that last check itself, as `ContextHandle::completed` does for
+An implementation makes that last check itself, as `SecurityContext` does for
 Windows: `step` must fail if it learns that it didn't get what it asked for. With a second
-backend that reports flags, consider moving it to `Authenticator::check_completed`, with
+backend that reports flags, consider moving it to `Authenticator`, with
 `Step::completed` as a struct of the package and the two flags. `sspi-rs` returns no flags,
 so `SspiRsContext` would have to state them some other way. `smb` doesn't re-export `Step`,
 so it can wait for the backend.
@@ -168,7 +169,8 @@ failed: MIT keeps the detailed one per thread.
   is that packagers don't see the dependency. Only about 15 functions are needed, so
   declare them by hand, and define the OIDs too rather than load them as variables.
 - **A new module in `crates/smb-sspi`,** next to `windows_sspi`, only on Unix and with the
-  feature. It holds the unsafe code, implements `SspiContext`, and is one more variant of
+  feature. Its `native` module holds the unsafe code. It implements `SspiContext`, and is
+  one more variant of
   `AnyContext`. `smb` only forwards the feature.
 
 | Existing crate | Licence | Last release | Fit |

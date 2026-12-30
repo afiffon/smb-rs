@@ -153,6 +153,11 @@ The `smb` crate builds in exactly one of three modes: `async`,
   #199). The helper is a method of the type it serves (see *No floating
   functions*), and it does not exist only to build an error (see *Return
   errors where they happen*).
+- **Give each struct its own file,** named after it, unless it only serves the one next to it
+  (#269).
+- **A directory has at least two modules.** Don't create one for a single file, notably a
+  single file of tests: `x/tests.rs` belongs in `x.rs`, unless `x/` also has parts of `x`
+  itself (#269).
 - **No floating functions.** A helper that serves one type is a private
   method or associated function of that type. If it has a single caller,
   inline it instead. Module-level free functions are only for what must be
@@ -252,15 +257,17 @@ The `smb` crate builds in exactly one of three modes: `async`,
   Prefer a mode enum (`Disabled`, `Enabled`, `Required`) over a boolean when
   "required" is a meaningful choice (#197). Windows' own SSPI is the default on
   Windows as an exception, by the maintainer's decision (#267).
-- **Check an authentication's result in `Authenticator`, not per SSPI
-  implementation.** An `SspiContext` only runs the exchange, so
-  a security rule can't hold for one and be missing in the other (#267).
+- **Let SSPI enforce what it can, and check the rest once.** Prefer an option of SSPI, with
+  a test that every implementation honours it, to our own check. What SSPI leaves to its
+  caller is checked in `Authenticator`, so that it can't hold for one implementation and be
+  missing in another (#267, #269).
 - **Authentication code belongs in `smb-sspi`.** Every SSPI implementation, present or
   future, is a module there behind `SspiContext`. `smb` doesn't know which one is in use
   (#267).
-- **Unsafe code only in `smb-sspi`, in the module that calls the system's library.** Each
-  `unsafe` block there has a `SAFETY` comment. `smb` and `smb-transport` forbid unsafe
-  code (#267).
+- **Unsafe code only in a `native` module of `smb-sspi`.** It wraps each kind of handle or
+  memory of a system library in a type that is safe to use, and leaves decisions to safe
+  code. Each `unsafe` block has a `SAFETY` comment. `smb` and `smb-transport` forbid unsafe
+  code (#267, #269).
 - **Build without optional features.** Make sure the crate builds and tests
   pass with a relevant feature disabled, not only with defaults (#205). CI
   checks `smb` with only the threading mode enabled.
@@ -363,6 +370,9 @@ The `smb` crate builds in exactly one of three modes: `async`,
   constructors for private types, in the module's `#[cfg(test)] mod tests`.
   Make the module `pub(crate)` if another module's tests need them. Example:
   `parallel/base.rs`'s `tests::worker_for_test` (#212).
+- **Put tests next to what they test.** Tests of one type go at the end of its file. Tests of
+  several types go in the `tests.rs` of the module that has them all. Tests of the public API
+  go in the crate's `tests/` (#269).
 - **Inject a test double, don't hook production code.** When a test must
   replace a dependency (for example SSPI, which needs a KDC), put the
   dependency behind a trait, and implement the double in the test module. No

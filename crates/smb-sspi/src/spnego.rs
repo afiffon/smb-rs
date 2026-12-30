@@ -3,13 +3,13 @@
 /// Whether `token` is a `NegTokenResp` with a `mechListMIC` that isn't empty, which NTLM needs
 /// (RFC 4178 section 5; MS-SPNG 3.1.5.1 and Appendix A note 8).
 ///
-/// Windows verifies a MIC that is there, but none of its options requires one, or reports that
-/// it is missing.
+/// SSPI verifies a MIC that is there, but completes without one: Windows always, and `sspi-rs` if
+/// the server's challenge has no `supportedMech`.
 ///
 /// Anything unexpected counts as no MIC, so that a token that SSPI reads in another way isn't
 /// trusted: fields out of order, data after the end, or 128 bytes or more, which the last token
 /// of NTLM never has.
-pub(super) fn has_mech_list_mic(token: &[u8]) -> bool {
+pub(crate) fn has_mech_list_mic(token: &[u8]) -> bool {
     const NEG_TOKEN_RESP: u8 = 0xa1;
     const SEQUENCE: u8 = 0x30;
     const OCTET_STRING: u8 = 0x04;
