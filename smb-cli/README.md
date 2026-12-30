@@ -18,14 +18,6 @@ cargo run -- -u USERNAME -p PASSWORD info '\\server\share\dir'
 cargo run -- -u USERNAME -p PASSWORD copy '\\server\share\file.txt' file.txt
 ```
 
-On Windows, `--current-user` logs on as the user who runs the command, instead of `-u` and `-p`:
-
-```sh
-cargo run -- --current-user info '\\server\share\dir'
-```
-
-User names and passwords also go through Windows' own SSPI there. To use `sspi-rs`, build with `--features sspi-rs`.
-
 | Command | What it does |
 | --- | --- |
 | `info` | Shows information about a server, share, directory, or file |
