@@ -64,9 +64,8 @@ threading mode. It also runs them, in async only, against:
 
 - **Samba with other settings**: AES-128-CCM and AES-128-CMAC rather than GCM and GMAC,
   through `SMB_TESTS_EXTRA_GLOBAL_CONFIG`, and the `test-multichannel` test.
-- **Windows Server**: the runner's own SMB server, with NTLM. All of them with Windows' own
-  SSPI, and those of authentication, signing and encryption also with `sspi-rs`. These don't
-  run there:
+- **Windows Server**: the runner's own SMB server, with NTLM. In every threading mode with Windows' own
+  SSPI, and in `async` also with `sspi-rs`. These don't run there:
 
 | Not run on Windows | Reason |
 | --- | --- |

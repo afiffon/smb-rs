@@ -26,20 +26,34 @@ env:
   COMMON_FEATURES: "sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport"
 
 jobs:
-  # Everything, per threading mode, against Samba: once with NTLM and once with
-  # Kerberos. The server is the one in docker-compose.yml, built here.
+  # Everything, per threading mode and server:
+  # - samba: with NTLM and with Kerberos. The server is the one in
+  #   docker-compose.yml, built here.
+  # - windows: the runner's own server, with NTLM, through Windows' own SSPI.
+  #   In async, also through sspi-rs.
   test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ${{ matrix.server == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
+    timeout-minutes: ${{ matrix.server == 'windows' && 45 || 20 }}
     strategy:
       fail-fast: false
       matrix:
         compile_features: [async, multi_threaded, single_threaded]
+        server: [samba, windows]
+        # An axis, because `include` adds a job only if it changes a value.
+        extra_features: [""]
+        include:
+          - compile_features: async
+            server: windows
+            extra_features: ",sspi-rs"
 
     env:
-      SSPI_KDC_URL: tcp://localhost:10088
       RUST_LOG: debug
       RUSTFLAGS: "-D warnings"
+
+    # The same shell on both systems. It also fails at the first failed command.
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - uses: actions/checkout@v4
@@ -50,11 +64,53 @@ jobs:
           rustup default nightly
       # Waits for the health check: a Kerberos logon to the share.
       - name: Start the Samba server
-        run: docker compose up -d --build --wait tests
-      - name: Prepare async tests
-        if: ${{ matrix.compile_features == 'async' }}
+        if: ${{ matrix.server == 'samba' }}
         run: |
-          echo "COMMON_FEATURES=${COMMON_FEATURES},quic" >> "${GITHUB_ENV}"
+          docker compose up -d --build --wait tests
+          echo "SSPI_KDC_URL=tcp://localhost:10088" >> "${GITHUB_ENV}"
+      # A local user with a random password, and the MyShare share. The runner's
+      # own user can access it too, for current_user.rs. The server keeps its
+      # settings. It requires signing in NEGOTIATE, although
+      # Get-SmbServerConfiguration says otherwise and setting it has no effect;
+      # test_basic_signing_modes expects that.
+      - name: Create the user and the share
+        if: ${{ matrix.server == 'windows' }}
+        shell: pwsh
+        env:
+          SMB_RUST_TESTS_USER_NAME: smbtest
+        run: |
+          $password = "Aa1!" + [guid]::NewGuid()
+          echo "::add-mask::$password"
+          "SMB_RUST_TESTS_PASSWORD=$password" >> $env:GITHUB_ENV
+          $user = $env:SMB_RUST_TESTS_USER_NAME
+          New-LocalUser -Name $user -Password (ConvertTo-SecureString $password -AsPlainText -Force)
+
+          New-Item -ItemType Directory -Path C:\shares\MyShare
+          icacls C:\shares\MyShare /grant "${user}:(OI)(CI)F" "${env:USERNAME}:(OI)(CI)F"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-SmbShare -Name MyShare -Path C:\shares\MyShare -FullAccess $user, $env:USERNAME
+          "SMB_RUST_TESTS_SERVER=127.0.0.1" >> $env:GITHUB_ENV
+          "SMB_RUST_TESTS_SERVER_TYPE=windows" >> $env:GITHUB_ENV
+          "SMB_RUST_TESTS_USER_NAME=$user" >> $env:GITHUB_ENV
+      # What doesn't apply to a Windows server:
+      # - posix: Samba's SMB3 POSIX extensions. Without the feature, posix.rs
+      #   is empty and long_dir.rs lists an ordinary directory.
+      # - test_basic_guest: needs PublicShare and guest access, which Windows
+      #   disables. exchange_tests cover accepted guest sessions there.
+      # - test_basic_integration_netbios: Windows doesn't listen on port 139 of
+      #   the loopback address.
+      # - test_shares_enum_ndr64_only_rejected_by_samba: Windows supports NDR64.
+      - name: Choose the features and the tests
+        run: |
+          if [ "${{ matrix.server }}" = samba ] && [ "${{ matrix.compile_features }}" = async ]; then
+            COMMON_FEATURES+=",quic"
+          fi
+          if [ "${{ matrix.server }}" = windows ]; then
+            COMMON_FEATURES="${COMMON_FEATURES/,posix/}"
+            echo "TEST_ARGS=--skip test_basic_guest --skip test_basic_integration_netbios --skip test_shares_enum_ndr64_only_rejected_by_samba" >> "${GITHUB_ENV}"
+          fi
+          echo "COMMON_FEATURES=${COMMON_FEATURES}${{ matrix.extra_features }}" >> "${GITHUB_ENV}"
       - name: Format/${{ matrix.compile_features }}
         run: |
           cargo fmt --verbose --check
@@ -75,19 +131,25 @@ jobs:
           cargo test -p smb-msg --features both --no-default-features -- --nocapture
 
           # Full client tests with all features
-          cargo test --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" -- --nocapture
+          cargo test --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" -- --nocapture ${TEST_ARGS}
       # --include-ignored: the tests that need a KDC.
       - name: Integration tests with Kerberos/${{ matrix.compile_features }}
+        if: ${{ matrix.server == 'samba' }}
         env:
           SMB_RUST_TESTS_AUTH: kerberos
         run: |
           cargo test -p smb --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" --test "*" -- --nocapture --include-ignored
+      # Logs on as the runner's own user.
+      - name: Current user/${{ matrix.compile_features }}
+        if: ${{ matrix.server == 'windows' }}
+        run: |
+          cargo test -p smb --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" --test current_user -- --nocapture --include-ignored
       - name: Doc/${{ matrix.compile_features }}
         run: |
           cargo doc --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" --no-deps
       # Lists every logon with its mechanism, [SMB2,krb5] or [SMB2,NTLMSSP].
       - name: Samba log
-        if: ${{ always() }}
+        if: ${{ always() && matrix.server == 'samba' }}
         run: docker compose logs tests
 
   # The configurations the test job's server doesn't cover, in async only: the
@@ -129,106 +191,6 @@ jobs:
       - name: Samba log
         if: ${{ always() }}
         run: docker compose logs tests
-
-  # Both SSPI implementations on Windows, with NTLM, against the runner's own
-  # SMB server. In async only, as in test-samba-alternative, except the session
-  # tests. `native` (Windows' own SSPI, the default) runs every test; `sspi-rs`
-  # runs those of authentication, signing and encryption.
-  test-windows:
-    runs-on: windows-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        sspi: [native, sspi-rs]
-    env:
-      SMB_RUST_TESTS_SERVER: 127.0.0.1
-      SMB_RUST_TESTS_SERVER_TYPE: windows
-      SMB_RUST_TESTS_USER_NAME: smbtest
-      RUST_LOG: debug
-
-    steps:
-      - uses: actions/checkout@v4
-      - name: Set up Rust
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup component add clippy
-      # Without posix (see below), and with the feature that selects sspi-rs.
-      - name: Choose the features
-        run: |
-          $features = "async,${{ env.COMMON_FEATURES }}" -replace ",posix", ""
-          if ("${{ matrix.sspi }}" -eq "sspi-rs") { $features += ",sspi-rs" }
-          "FEATURES=$features" >> $env:GITHUB_ENV
-          $sspi = "kerberos"
-          if ("${{ matrix.sspi }}" -eq "sspi-rs") { $sspi += ",sspi-rs" }
-          "FEATURES_SSPI=$sspi" >> $env:GITHUB_ENV
-      # A local user with a random password, and the MyShare share. The runner's
-      # own user can access it too, for current_user.rs. The server keeps its
-      # settings. It requires signing in NEGOTIATE, although
-      # Get-SmbServerConfiguration says otherwise and setting it has no effect;
-      # test_basic_signing_modes expects that.
-      - name: Create the user and the share
-        run: |
-          $password = "Aa1!" + [guid]::NewGuid()
-          echo "::add-mask::$password"
-          "SMB_RUST_TESTS_PASSWORD=$password" >> $env:GITHUB_ENV
-          $user = $env:SMB_RUST_TESTS_USER_NAME
-          New-LocalUser -Name $user -Password (ConvertTo-SecureString $password -AsPlainText -Force)
-
-          New-Item -ItemType Directory -Path C:\shares\MyShare
-          icacls C:\shares\MyShare /grant "${user}:(OI)(CI)F" "${env:USERNAME}:(OI)(CI)F"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          New-SmbShare -Name MyShare -Path C:\shares\MyShare -FullAccess $user, $env:USERNAME
-      # What doesn't apply to a Windows server:
-      # - posix: Samba's SMB3 POSIX extensions. Without the feature, posix.rs
-      #   is empty and long_dir.rs lists an ordinary directory.
-      # - test_basic_guest: needs PublicShare and guest access, which Windows
-      #   disables.
-      # - test_basic_integration_netbios: Windows doesn't listen on port 139 of
-      #   the loopback address.
-      # - test_shares_enum_ndr64_only_rejected_by_samba: Windows supports NDR64.
-      #
-      # exchange_tests cover accepted guest sessions here (in the unit tests),
-      # with a server of their own.
-      #
-      # One cargo command per step: a pwsh step fails only if its last one does.
-      - name: Integration tests
-        if: ${{ matrix.sspi == 'native' }}
-        run: cargo test -p smb --no-default-features --features $env:FEATURES --test "*" --no-fail-fast -- --nocapture --skip test_basic_guest --skip test_basic_integration_netbios --skip test_shares_enum_ndr64_only_rejected_by_samba
-      - name: Integration tests of authentication, signing and encryption
-        if: ${{ matrix.sspi == 'sspi-rs' }}
-        run: cargo test -p smb --no-default-features --features $env:FEATURES --test basic --test dialects --test security --no-fail-fast -- --nocapture --skip test_basic_guest --skip test_basic_integration_netbios
-      - name: Unit tests
-        if: ${{ !cancelled() }}
-        run: cargo test -p smb --no-default-features --features $env:FEATURES --lib
-      - name: Current user
-        if: ${{ !cancelled() && matrix.sspi == 'native' }}
-        run: cargo test -p smb --no-default-features --features $env:FEATURES --test current_user -- --nocapture --include-ignored
-      - name: Tests of smb-sspi
-        if: ${{ !cancelled() }}
-        run: cargo test -p smb-sspi --features $env:FEATURES_SSPI
-      - name: Tests of smb-sspi in the sync modes
-        if: ${{ !cancelled() && matrix.sspi == 'native' }}
-        run: cargo test -p smb-sspi --no-default-features --features "is_sync,kerberos"
-      - name: Session tests/multi_threaded
-        if: ${{ !cancelled() && matrix.sspi == 'native' }}
-        run: |
-          cargo test -p smb --no-default-features --features "multi_threaded,sign,encrypt" --lib session::
-      - name: Session tests/single_threaded
-        if: ${{ !cancelled() && matrix.sspi == 'native' }}
-        run: |
-          cargo test -p smb --no-default-features --features "single_threaded,sign,encrypt" --lib session::
-      # The test job lints on Linux, where the Windows-only code, notably its
-      # unsafe blocks, isn't compiled.
-      # The quotes keep pwsh from splitting the argument at the colons.
-      - name: Lint smb
-        if: ${{ !cancelled() }}
-        run: cargo clippy -p smb --no-default-features --features $env:FEATURES -- -Dwarnings '-Dclippy::all'
-      - name: Lint smb-sspi
-        if: ${{ !cancelled() }}
-        run: cargo clippy -p smb-sspi --all-targets --features $env:FEATURES_SSPI -- -Dwarnings '-Dclippy::all'
 
   build:
     strategy:

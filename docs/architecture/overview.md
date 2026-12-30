@@ -24,7 +24,7 @@ For the message signing policy (`SigningMode`), see [signing.md](signing.md).
 | `smb-dtyp-derive` | `crates/smb-dtyp-derive` | Proc macros for `smb-dtyp` and other crates (for example `mbitfield`, which wraps `modular-bitfield`). |
 | `smb-rpc` | `crates/smb-rpc` | MS-RPC (DCE/RPC PDUs, the NDR20 and NDR64 codec, interfaces) used over named pipes. Has an `is_sync` feature. See [rpc-ndr.md](rpc-ndr.md). |
 | `smb-rpc-derive` | `crates/smb-rpc-derive` | Proc macros for `smb-rpc`: `#[derive(Ndr)]` and `#[derive(NdrParams)]`. |
-| `smb-sspi` | `crates/smb-sspi` | Client authentication for `smb`: `Credentials`, the `Authenticator` with the security rules, and the SSPI implementations behind the `SspiContext` trait (`sspi-rs`, and Windows' own). Holds all the unsafe code. See [session-setup.md](session-setup.md#5-smb-sspi). |
+| `smb-sspi` | `crates/smb-sspi` | Client authentication for `smb`: `Credentials`, the `Authenticator`, and the SSPI implementations behind the `SspiContext` trait (`sspi-rs`, and Windows' own). Holds all the unsafe code. See [session-setup.md](session-setup.md#5-smb-sspi). |
 | `smb-tests` | `crates/smb-tests` | Test-only helpers: `binrw` round-trip macros (`test_binrw!`, `test_binrw_read!`, and others) and hex helpers. It is a dev-dependency of the other crates. |
 | `smb-cli` | `smb-cli` | `clap` CLI (`info`, `copy`, `watch`, `security`, and other subcommands) over `smb`. |
 
@@ -65,11 +65,20 @@ happen in `smb` (`crates/smb/src/connection/transformer.rs`).
 - `compress` (`compress_pattern_v1`, `compress_lz4`), on by default.
 - Transports: `netbios-transport` (default), `quic`, and `rdma`. `quic` and
   `rdma` need `async`.
-- `kerberos`: Kerberos with `sspi-rs`. Pulls in `reqwest` for the KDC transport.
-  Windows' own SSPI, the default there, needs no feature.
-- `sspi-rs` (off by default): on Windows, log on with user names and passwords
-  through `sspi-rs`. Does nothing elsewhere. Not in `COMMON_FEATURES`: Windows'
-  own SSPI would then go untested. See
+- `kerberos` and `sspi-rs` (off by default) decide how to log on with a user name and a
+  password. Nothing is chosen at run time, except that `sspi-rs` always takes `/GUEST` and
+  NT hashes, which Windows' SSPI doesn't support:
+
+  | Features | On Windows | Elsewhere |
+  | --- | --- | --- |
+  | Neither | Windows' SSPI: Kerberos and NTLM | `sspi-rs`: NTLM only |
+  | `kerberos` | The same | `sspi-rs`: Kerberos and NTLM |
+  | `sspi-rs` | `sspi-rs`: NTLM only | No effect |
+  | Both | `sspi-rs`: Kerberos and NTLM | As with `kerberos` |
+
+  `kerberos` pulls in `reqwest` for the KDC transport of `sspi-rs`. Identities that Windows
+  already has, such as the current user, always use its own SSPI. `sspi-rs` is not in
+  `COMMON_FEATURES`: Windows' own SSPI would then go untested. See
   [session-setup.md](session-setup.md#7-windows-own-sspi).
 - `std-fs-impls` (default): trait impls for `std::fs::File` / `tokio::fs::File`.
 - `posix`: SMB3 POSIX extensions and their integration tests.
@@ -139,25 +148,24 @@ cargo test -p smb-msg --features both --no-default-features
 
 ### CI (`.github/workflows/build.yml`)
 
-- `test` job: on an Ubuntu runner with nightly Rust, against the Samba server
-  from `docker-compose.yml`, which it builds. It runs a matrix over
-  `async`, `multi_threaded`, and `single_threaded`, each with the
-  workflow's `COMMON_FEATURES`
-  (`sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport`; plus `quic` for async). Steps:
+- `test` job: a matrix of `async`, `multi_threaded` and `single_threaded`, and of two
+  servers, with nightly Rust. `samba` runs on Ubuntu, against the server from
+  `docker-compose.yml`, which it builds. `windows` runs on a Windows runner, against its own
+  SMB server, through Windows' own SSPI; one more async job uses the `sspi-rs` feature. Every
+  job runs the same steps with the workflow's `COMMON_FEATURES`
+  (`sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport`),
+  plus `quic` for async with Samba, and without `posix` on Windows. The tests that don't apply
+  to Windows are skipped by name; the reasons are in the workflow and in
+  `crates/smb/tests/README.md`. Steps:
   `cargo fmt --check`, then
   `cargo clippy ... -- -Dclippy::all` with `RUSTFLAGS=-D warnings`, then
   build, a minimal-features `cargo check -p smb --no-default-features
   --features <mode>` (builds without optional features, #205), the `smb-msg`
   server/both tests, the full `cargo test` (NTLM), the integration tests again
-  with Kerberos, and `cargo doc`.
+  with Kerberos (Samba) or `current_user.rs` (Windows), and `cargo doc`.
 - `test-samba-alternative` job: the integration tests against Samba settings the
   `test` job's server doesn't have (AES-CCM, AES-CMAC), and the multichannel
   test. Async only: a job that varies the server doesn't vary the mode.
-- `test-windows` job: the tests with NTLM on a Windows runner, against its own SMB
-  server, once for each SSPI implementation: `native` runs them all, with those of
-  `smb-sspi`, and `sspi-rs` those of authentication, signing and encryption.
-  Async only, except the unit tests of sessions and of `smb-sspi`. It skips the Samba-only tests by name;
-  the reasons are in the workflow and in `crates/smb/tests/README.md`.
 - `build` job: Ubuntu and Windows, Rust 1.93 and stable, building all three
   modes with `COMMON_FEATURES` (no `quic`) and `Cargo.lock` removed. Rust
   comes from the runner's preinstalled rustup; CI uses no third-party
