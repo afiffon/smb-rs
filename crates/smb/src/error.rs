@@ -7,7 +7,7 @@ use thiserror::Error;
 use crate::sync_helpers::ThreadGroupTag;
 use crate::{UncPath, connection::TransformError, sync_helpers::AcquireError};
 use smb_dtyp::Guid;
-use smb_msg::{Command, Dialect, ErrorResponse, Status};
+use smb_msg::{Command, Dialect, ErrorResponse, NegotiateSecurityMode, Status};
 
 #[derive(Debug)]
 pub enum TimedOutTask {
@@ -55,10 +55,30 @@ pub enum SecurityViolation {
     UnexpectedSessionSetupResponse,
     /// The server's signed FSCTL_VALIDATE_NEGOTIATE_INFO response doesn't match the
     /// NEGOTIATE response the client received (MS-SMB2 3.2.5.14.12): the negotiation was
-    /// changed on the way, for example to a lower dialect. `field` names the first value that
-    /// differs: `Capabilities`, `ServerGuid`, `SecurityMode` or `Dialect`.
-    #[error("the server's validation of the negotiation doesn't match it: {field} differs")]
-    NegotiateValidationMismatch { field: &'static str },
+    /// changed on the way, for example to a lower dialect.
+    #[error("the server's validation of the negotiation doesn't match it: {0}")]
+    NegotiateValidationMismatch(NegotiateMismatch),
+}
+
+/// The first value of an FSCTL_VALIDATE_NEGOTIATE_INFO response that differs from the
+/// server's NEGOTIATE response (MS-SMB2 3.2.5.14.12): `negotiated` is the NEGOTIATE
+/// response's value, `validated` the FSCTL response's.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NegotiateMismatch {
+    #[error("Capabilities {validated:#x} differ from the negotiated {negotiated:#x}")]
+    Capabilities { negotiated: u32, validated: u32 },
+    #[error("ServerGuid {validated} differs from the negotiated {negotiated}")]
+    ServerGuid { negotiated: Guid, validated: Guid },
+    #[error("SecurityMode {validated:?} differs from the negotiated {negotiated:?}")]
+    SecurityMode {
+        negotiated: NegotiateSecurityMode,
+        validated: NegotiateSecurityMode,
+    },
+    #[error("Dialect {validated:?} differs from the negotiated {negotiated:?}")]
+    Dialect {
+        negotiated: Dialect,
+        validated: Dialect,
+    },
 }
 
 impl SecurityViolation {

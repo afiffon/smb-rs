@@ -19,7 +19,7 @@ use smb_msg::{
 };
 
 use crate::{
-    Error, Resource, SecurityPolicyError, SecurityViolation,
+    Error, NegotiateMismatch, Resource, SecurityPolicyError, SecurityViolation,
     msg_handler::{HandlerReference, MessageHandler},
     session::{SessionInfo, SessionMessageHandler},
 };
@@ -58,6 +58,10 @@ impl Tree {
             && !session.should_encrypt()?
             && !session.is_guest_or_null()?)
     }
+
+    /// STATUS_FILE_CLOSED (MS-ERREF 2.3.1), which older servers return for
+    /// FSCTL_VALIDATE_NEGOTIATE_INFO (MS-SMB2 3.2.5.14.12). [`Status`] has no variant for it.
+    const STATUS_FILE_CLOSED: u32 = 0xC000_0128;
 
     /// MS-SMB2 3.2.5.5: after a TREE_CONNECT on a session that is not guest or anonymous,
     /// the client validates the negotiation with FSCTL_VALIDATE_NEGOTIATE_INFO, unless the
@@ -178,7 +182,7 @@ impl Tree {
         };
 
         if must_validate {
-            t.validate_negotiate(upstream).await?;
+            t._validate_negotiate(upstream).await?;
         }
 
         Ok(t)
@@ -193,13 +197,11 @@ impl Tree {
     /// connection. A server that doesn't implement the FSCTL may answer with an error (for
     /// example older servers, and servers on SMB 2.x); a signed one is authentic, so it is
     /// accepted.
-    async fn validate_negotiate(&self, upstream: &Upstream) -> crate::Result<()> {
-        /// STATUS_FILE_CLOSED, which older servers return for this FSCTL.
-        const STATUS_FILE_CLOSED: u32 = 0xC000_0128;
+    async fn _validate_negotiate(&self, upstream: &Upstream) -> crate::Result<()> {
         const NOT_IMPLEMENTED_STATUSES: [u32; 3] = [
             Status::NotSupported as u32,
             Status::InvalidDeviceRequest0 as u32,
-            STATUS_FILE_CLOSED,
+            Tree::STATUS_FILE_CLOSED,
         ];
         // MS-SMB2 2.2.32.6: the response is 24 bytes.
         const RESPONSE_SIZE: u32 = 24;
@@ -243,26 +245,34 @@ impl Tree {
             .parse_fsctl::<ValidateNegotiateInfoResponse>()?;
 
         let negotiation = &conn_info.negotiation;
-        let field = if validated.capabilities != u32::from_le_bytes(negotiation.caps.into_bytes()) {
-            Some("Capabilities")
-        } else if validated.guid != negotiation.server_guid {
-            Some("ServerGuid")
-        } else if validated.security_mode != negotiation.server_security_mode {
-            Some("SecurityMode")
-        } else if validated.dialect != negotiation.dialect_rev {
-            Some("Dialect")
-        } else {
-            None
-        };
-        match field {
-            Some(field) => Err(upstream
-                .report_violation(SecurityViolation::NegotiateValidationMismatch { field })
-                .await),
-            None => {
-                log::debug!("Negotiation validated.");
-                Ok(())
+        let negotiated_caps = u32::from_le_bytes(negotiation.caps.into_bytes());
+        let mismatch = if validated.capabilities != negotiated_caps {
+            NegotiateMismatch::Capabilities {
+                negotiated: negotiated_caps,
+                validated: validated.capabilities,
             }
-        }
+        } else if validated.guid != negotiation.server_guid {
+            NegotiateMismatch::ServerGuid {
+                negotiated: negotiation.server_guid,
+                validated: validated.guid,
+            }
+        } else if validated.security_mode != negotiation.server_security_mode {
+            NegotiateMismatch::SecurityMode {
+                negotiated: negotiation.server_security_mode,
+                validated: validated.security_mode,
+            }
+        } else if validated.dialect != negotiation.dialect_rev {
+            NegotiateMismatch::Dialect {
+                negotiated: negotiation.dialect_rev,
+                validated: validated.dialect,
+            }
+        } else {
+            log::debug!("Negotiation validated.");
+            return Ok(());
+        };
+        Err(upstream
+            .report_violation(SecurityViolation::NegotiateValidationMismatch(mismatch))
+            .await)
     }
 
     /// Creates a resource (file, directory, pipe, or printer) on the remote server by it's name.
@@ -638,8 +648,8 @@ pub(crate) mod tests {
     enum Validation {
         /// The values of the negotiation in [`conn_info`] on SMB 3.0.2.
         Match,
-        /// [`Validation::Match`], with this field changed.
-        Wrong(&'static str),
+        /// [`Validation::Match`], with the field of this mismatch set to its `validated` value.
+        Wrong(crate::NegotiateMismatch),
         /// An error response with this status.
         Status(u32),
     }
@@ -650,12 +660,12 @@ pub(crate) mod tests {
     /// The bytes of `answer` to the request with `message_id`, signed with `signer` if it
     /// says so.
     fn answer(answer: Answer, message_id: u64, signer: &crate::session::MessageSigner) -> Vec<u8> {
+        use crate::NegotiateMismatch;
         use crate::connection::worker::tests::{message, response};
         use smb_dtyp::Guid;
         use smb_msg::{
-            Command, ErrorResponse, FileId, FsctlCodes, GlobalCapabilities, IoctlResponse,
-            NegotiateSecurityMode, ResponseContent, TreeCapabilities, TreeConnectResponse,
-            ValidateNegotiateInfoResponse,
+            Command, ErrorResponse, FileId, FsctlCodes, IoctlResponse, NegotiateSecurityMode,
+            ResponseContent, TreeCapabilities, TreeConnectResponse, ValidateNegotiateInfoResponse,
         };
         use smb_transport::IoVec;
 
@@ -689,20 +699,17 @@ pub(crate) mod tests {
                     security_mode: NegotiateSecurityMode::new(),
                     dialect: Dialect::Smb0302,
                 };
-                match body {
-                    Validation::Wrong("Capabilities") => {
-                        validated.capabilities = u32::from_le_bytes(
-                            GlobalCapabilities::new().with_encryption(true).into_bytes(),
-                        )
+                if let Validation::Wrong(mismatch) = body {
+                    match mismatch {
+                        NegotiateMismatch::Capabilities { validated: v, .. } => {
+                            validated.capabilities = v
+                        }
+                        NegotiateMismatch::ServerGuid { validated: v, .. } => validated.guid = v,
+                        NegotiateMismatch::SecurityMode { validated: v, .. } => {
+                            validated.security_mode = v
+                        }
+                        NegotiateMismatch::Dialect { validated: v, .. } => validated.dialect = v,
                     }
-                    Validation::Wrong("ServerGuid") => validated.guid = Guid::generate(),
-                    Validation::Wrong("SecurityMode") => {
-                        validated.security_mode =
-                            NegotiateSecurityMode::new().with_signing_required(true)
-                    }
-                    Validation::Wrong("Dialect") => validated.dialect = Dialect::Smb0311,
-                    Validation::Match => {}
-                    other => panic!("no such case: {other:?}"),
                 }
                 let out_buffer = message(&validated);
                 (
@@ -895,21 +902,42 @@ pub(crate) mod tests {
     #[cfg(feature = "sign_cmac")]
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn downgraded_negotiation_is_validated() {
-        use crate::SecurityViolation::*;
+        use crate::{NegotiateMismatch, SecurityViolation::*};
         use Answer::*;
         use Validation::*;
-        use smb_msg::{Command, Status};
+        use smb_dtyp::Guid;
+        use smb_msg::{Command, GlobalCapabilities, NegotiateSecurityMode, Status};
 
         const ALL: &[Dialect] = &Dialect::ALL;
         let named = SessionFlags::new();
         let tree = Tree { signed: true };
         let validate = |signed, body| Validate { signed, body };
-        let mismatch = |field| Outcome::Violation(NegotiateValidationMismatch { field });
+        // Each differs from the negotiation in `conn_info` on SMB 3.0.2: no capabilities, a
+        // zero GUID, and SecurityMode 0.
+        let capabilities = NegotiateMismatch::Capabilities {
+            negotiated: 0,
+            validated: u32::from_le_bytes(
+                GlobalCapabilities::new().with_encryption(true).into_bytes(),
+            ),
+        };
+        let server_guid = NegotiateMismatch::ServerGuid {
+            negotiated: Guid::default(),
+            validated: Guid::generate(),
+        };
+        let security_mode = NegotiateMismatch::SecurityMode {
+            negotiated: NegotiateSecurityMode::new(),
+            validated: NegotiateSecurityMode::new().with_signing_required(true),
+        };
+        let dialect = NegotiateMismatch::Dialect {
+            negotiated: Dialect::Smb0302,
+            validated: Dialect::Smb0311,
+        };
+        let mismatch = |m| Outcome::Violation(NegotiateValidationMismatch(m));
         let unsigned = Outcome::Violation(UnsignedMessage {
             command: Command::Ioctl,
         });
         let not_supported = Status::NotSupported as u32;
-        let file_closed = 0xC000_0128;
+        let file_closed = super::Tree::STATUS_FILE_CLOSED;
         let access_denied = Status::AccessDenied as u32;
         #[rustfmt::skip]
         let cases = vec![
@@ -919,15 +947,15 @@ pub(crate) mod tests {
                 vec![tree, validate(true, Match)], Outcome::Connected),
             ("unsigned match", SigningMode::Enabled, vec![tree, validate(false, Match)], unsigned),
             ("signed, wrong capabilities", SigningMode::Enabled,
-                vec![tree, validate(true, Wrong("Capabilities"))], mismatch("Capabilities")),
+                vec![tree, validate(true, Wrong(capabilities))], mismatch(capabilities)),
             ("signed, wrong server GUID", SigningMode::Enabled,
-                vec![tree, validate(true, Wrong("ServerGuid"))], mismatch("ServerGuid")),
+                vec![tree, validate(true, Wrong(server_guid))], mismatch(server_guid)),
             ("signed, wrong security mode", SigningMode::Enabled,
-                vec![tree, validate(true, Wrong("SecurityMode"))], mismatch("SecurityMode")),
+                vec![tree, validate(true, Wrong(security_mode))], mismatch(security_mode)),
             ("signed, wrong dialect", SigningMode::Required,
-                vec![tree, validate(true, Wrong("Dialect"))], mismatch("Dialect")),
+                vec![tree, validate(true, Wrong(dialect))], mismatch(dialect)),
             ("unsigned mismatch", SigningMode::Enabled,
-                vec![tree, validate(false, Wrong("SecurityMode"))], unsigned),
+                vec![tree, validate(false, Wrong(security_mode))], unsigned),
             ("signed NOT_SUPPORTED", SigningMode::Enabled,
                 vec![tree, validate(true, Status(not_supported))], Outcome::Connected),
             ("signed FILE_CLOSED", SigningMode::Enabled,

@@ -167,13 +167,14 @@ Request-specific checks belong with that request, not in the shared pipeline
 - **Below 3.1.1, the negotiation is validated after TREE_CONNECT**
   (FSCTL_VALIDATE_NEGOTIATE_INFO, MS-SMB2 3.2.5.5, 3.2.5.14.12), when the
   client offered a 3.x dialect and the session is not guest or anonymous.
-  `Tree::_must_validate_negotiate` decides, and `Tree::validate_negotiate`
+  `Tree::_must_validate_negotiate` decides, and `Tree::_validate_negotiate`
   sends the request on the new tree, signed whatever the mode, with what the
   client sent in NEGOTIATE (`ConnectionInfo::client_negotiate`). The response
   must be signed or encrypted (`UnsignedMessage`), and its Capabilities,
   ServerGuid, SecurityMode and Dialect must equal the server's NEGOTIATE
   response (`NegotiatedProperties::server_security_mode` keeps the whole
-  SecurityMode); a difference is `NegotiateValidationMismatch`. A signed
+  SecurityMode); a difference is `NegotiateValidationMismatch`, which carries
+  the first field that differs with both values (`NegotiateMismatch`). A signed
   `STATUS_NOT_SUPPORTED`, `STATUS_INVALID_DEVICE_REQUEST` or
   `STATUS_FILE_CLOSED`, from a server that doesn't implement the FSCTL, is
   accepted: it is authentic, but it validates nothing. Any other signed error
@@ -269,10 +270,10 @@ signing or encryption rule. A refusal by the client's own policy is a
 | `DecryptionFailed`: decryption or authentication fails | `Transformer::transform_incoming` | 3.2.5.1.1.1 |
 | `EncryptedSessionIdMismatch`: decrypted header's SessionId differs from the transform header's | `Transformer::transform_incoming` | 3.2.5.1.1.1 |
 | `InvalidSignature` | `MessageSigner::verify_signature`, from the transformer or `SessionSetup::complete_setup` | 3.2.5.1.3 |
-| `UnsignedMessage` | `ChannelMessageHandler::_verify_protection` and `recvo_session_setup`, `SessionSetup::complete_setup`, `Tree::connect` and `Tree::validate_negotiate` | 3.2.5.1.3, 3.2.5.3.1, 3.2.5.5 |
+| `UnsignedMessage` | `ChannelMessageHandler::_verify_protection` and `recvo_session_setup`, `SessionSetup::complete_setup`, `Tree::connect` and `Tree::_validate_negotiate` | 3.2.5.1.3, 3.2.5.3.1, 3.2.5.5 |
 | `UnencryptedMessage` | `ChannelMessageHandler::_verify_protection` | `Session.EncryptData` (set in 3.2.5.3.1) |
 | `UnexpectedSessionSetupResponse`: a SESSION_SETUP response on a ready session outside a binding | `ChannelMessageHandler::_verify_protection` | none: smb-rs sent no request it answers |
-| `NegotiateValidationMismatch`: the signed VALIDATE_NEGOTIATE_INFO response differs from the NEGOTIATE response | `Tree::validate_negotiate` | 3.2.5.14.12 |
+| `NegotiateValidationMismatch`: the signed VALIDATE_NEGOTIATE_INFO response differs from the NEGOTIATE response | `Tree::_validate_negotiate` | 3.2.5.14.12 |
 
 **Default: every violation drops the connection.** The request that saw it,
 every pending request, and every later call on the connection fail with
