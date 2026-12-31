@@ -10,30 +10,6 @@ use std::{error::Error, sync::Arc};
 
 type DirectoryInfoQueryType = smb::FileIdBothDirectoryInformation;
 
-/// Displays text that comes from the server, such as a file or share name,
-/// with control characters escaped as `\u{..}`: C0, DEL, C1, and the
-/// bidirectional formatting characters. A name can't then move the cursor,
-/// recolor the terminal or reorder what is shown around it.
-struct Escaped<T>(T);
-
-impl<T: Display> Display for Escaped<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use std::fmt::Write;
-        for c in self.0.to_string().chars() {
-            let is_bidi = matches!(
-                c,
-                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-            );
-            if c.is_control() || is_bidi {
-                write!(f, "\\u{{{:04x}}}", c as u32)?;
-            } else {
-                f.write_char(c)?;
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Recursion mode options
 #[derive(Debug, Clone, Copy, Default, ValueEnum, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RecursiveMode {
@@ -85,7 +61,10 @@ pub async fn info(cmd: &InfoCmd, cli: &Cli) -> Result<(), Box<dyn Error>> {
         let shares_info = client.list_shares(cmd.path.server()).await?;
         log::info!("Available shares on {}: ", cmd.path.server());
         for share in shares_info {
-            log::info!("  - {}", Escaped(share.netname.as_ref().unwrap()));
+            log::info!(
+                "  - {}",
+                share.netname.as_ref().unwrap().to_string().escape_debug()
+            );
         }
         return Ok(());
     }
@@ -122,7 +101,7 @@ pub async fn info(cmd: &InfoCmd, cli: &Cli) -> Result<(), Box<dyn Error>> {
                     ea_info.iter().for_each(|ea| {
                         log::info!(
                             "       - name='{}', size={} bytes, flags={:?}",
-                            Escaped(&ea.ea_name),
+                            ea.ea_name.to_string().escape_debug(),
                             ea.ea_value.len(),
                             ea.flags
                         );
@@ -171,14 +150,14 @@ fn display_item_info(info: &DirectoryInfoQueryType, dir_path: &UncPath) {
         true => log::info!(
             "  - {} {}/{}/",
             "(D)",
-            Escaped(dir_path),
-            Escaped(&info.file_name)
+            dir_path.to_string().escape_debug(),
+            info.file_name.to_string().escape_debug()
         ),
         false => log::info!(
             "  - {} {}/{} ~{}",
             "(F)",
-            Escaped(dir_path),
-            Escaped(&info.file_name),
+            dir_path.to_string().escape_debug(),
+            info.file_name.to_string().escape_debug(),
             get_size_string(info.end_of_file)
         ),
     }
@@ -304,7 +283,7 @@ async fn handle_iteration_item(
     if let Err(e) = dir_result {
         log::warn!(
             "Failed to open directory {}: {}",
-            Escaped(&path_of_subdir),
+            path_of_subdir.to_string().escape_debug(),
             e
         );
         return None;
@@ -317,7 +296,7 @@ async fn handle_iteration_item(
         Err(e) => {
             log::warn!(
                 "Failed to convert resource to directory {}: {}",
-                Escaped(&path_of_subdir),
+                path_of_subdir.to_string().escape_debug(),
                 e.0
             );
             return None;
@@ -349,26 +328,5 @@ async fn try_query_and_show_quota(dir: &Directory) {
     {
         Ok(qi) => display_quota_info(&qi),
         Err(e) => log::warn!("Failed to query quota info: {}", e),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Escaped;
-
-    #[test]
-    fn test_escaped_server_text() {
-        for (input, expected) in [
-            ("plain name.txt", "plain name.txt"),
-            ("caf\u{e9} \u{65e5}\u{672c}", "caf\u{e9} \u{65e5}\u{672c}"),
-            ("a\u{1b}[2Jb", "a\\u{001b}[2Jb"),
-            ("tab\there\n", "tab\\u{0009}here\\u{000a}"),
-            ("del\u{7f}", "del\\u{007f}"),
-            ("csi\u{9b}31m", "csi\\u{009b}31m"),
-            ("evil\u{202e}txt.exe", "evil\\u{202e}txt.exe"),
-            ("\u{2066}x\u{2069}\u{200f}", "\\u{2066}x\\u{2069}\\u{200f}"),
-        ] {
-            assert_eq!(Escaped(input).to_string(), expected, "{input:?}");
-        }
     }
 }
