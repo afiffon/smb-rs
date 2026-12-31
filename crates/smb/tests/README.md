@@ -64,8 +64,11 @@ threading mode. It also runs them against:
 
 - **Samba with other settings**, in `async` only: AES-128-CCM and AES-128-CMAC rather than GCM and GMAC,
   through `SMB_TESTS_EXTRA_GLOBAL_CONFIG`, and the `test-multichannel` test.
-- **Windows Server**: the runner's own SMB server, with NTLM. In every threading mode with
-  Windows' own SSPI, and in `async` also with `sspi-rs`. These don't run there:
+- **Windows Server**: the runner's own SMB server, with NTLM, in `async` only: once with
+  Windows' own SSPI, and once with `sspi-rs`. The sync modes run only the unit tests on
+  Windows, because of a bug: a new connection is sometimes reported as not connected.
+
+These don't run on Windows either:
 
 | Not run on Windows | Reason |
 | --- | --- |
@@ -73,7 +76,7 @@ threading mode. It also runs them against:
 | `test_basic_guest` | It needs `PublicShare` and guest access, which Windows disables: see `test_guest_is_refused_by_windows` |
 | `test_basic_integration_netbios` | Windows doesn't listen on port 139 of the loopback address |
 | `test_shares_enum_ndr64_only_rejected_by_samba` | Windows supports NDR64 |
-| Unit tests that shut down a TCP connection while a read waits on it (their names are in `build.yml`) | A bug: on Windows, the shutdown doesn't wake the read |
+| Unit tests that shut down a TCP connection while a read waits on it (their names are in `build.yml`; some are skipped only in the sync modes) | A bug: on Windows, the shutdown doesn't wake the read |
 
 ## POSIX extensions
 

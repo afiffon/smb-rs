@@ -155,14 +155,14 @@ cargo test -p smb-msg --features both --no-default-features
   job runs the same steps with the workflow's `COMMON_FEATURES`
   (`sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport`),
   plus `quic` for async with Samba, and without `posix` on Windows. The tests that don't apply
-  to Windows are skipped by name; the reasons are in the workflow and in
-  `crates/smb/tests/README.md`. Steps:
+  to Windows are skipped by name, and the sync modes run only the unit tests there; the reasons
+  are in the workflow and in `crates/smb/tests/README.md`. Steps:
   `cargo fmt --check`, then
   `cargo clippy ... -- -Dclippy::all` with `RUSTFLAGS=-D warnings`, then
   build, a minimal-features `cargo check -p smb --no-default-features
   --features <mode>` (builds without optional features, #205), the `smb-msg`
   server/both tests, the full `cargo test` (NTLM), the integration tests again
-  with Kerberos (Samba) or `current_user.rs` (Windows), and `cargo doc`.
+  with Kerberos (Samba) or `current_user.rs` (Windows, async), and `cargo doc`.
 - `test-samba-alternative` job: the integration tests against Samba settings the
   `test` job's server doesn't have (AES-CCM, AES-CMAC), and the multichannel
   test. Async only: a job that varies the server doesn't vary the mode.
