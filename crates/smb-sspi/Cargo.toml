@@ -1,0 +1,62 @@
+[package]
+name = "smb-sspi"
+description = "Client authentication for `smb-rs`: NTLM and Kerberos, through `sspi-rs` or the system's own SSPI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+sspi = { workspace = true }
+secrecy = { workspace = true }
+
+getset = { workspace = true }
+log = { workspace = true }
+maybe-async = { workspace = true }
+thiserror = { workspace = true }
+
+# Windows' own SSPI blocks (`rt`), and the KDC of sspi-rs is on the network.
+tokio = { workspace = true, features = ["rt", "net", "io-util"], optional = true }
+
+# The KDC of sspi-rs
+byteorder = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+
+# Windows' own SSPI
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
+    "Win32_System_Rpc",
+    "Win32_System_Threading",
+] }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+futures-util = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[features]
+default = ["async"]
+
+# Threading model: `async`, or `is_sync` for both sync modes of `smb`.
+async = ["dep:tokio"]
+is_sync = ["maybe-async/is_sync", "reqwest?/blocking"]
+
+# Kerberos with sspi-rs. Windows' own SSPI doesn't need it.
+kerberos = ["dep:reqwest", "dep:byteorder", "dep:url"]
+
+# On Windows, log on with a user name and a password through sspi-rs, as other systems do,
+# rather than through Windows' own SSPI. Does nothing elsewhere.
+sspi-rs = []
+
+# docs.rs builds for Linux by default, without the parts that only Windows has.
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-unknown-linux-gnu"]

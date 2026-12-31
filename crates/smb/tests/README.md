@@ -26,6 +26,14 @@ cargo test -p smb
 | `SMB_RUST_TESTS_PASSWORD` | `123456` | |
 | `SMB_RUST_TESTS_SERVER_TYPE` | (Samba) | `windows` if the server is Windows |
 
+## The current Windows user
+
+`current_user.rs` logs on as the user who runs the tests. It needs Windows, and a Windows server where that user can access `MyShare`, such as the same computer:
+
+```powershell
+cargo test -p smb --test current_user -- --ignored
+```
+
 ## Kerberos
 
 All the tests can use Kerberos instead of NTLM. The container's KDC is on port 10088
@@ -36,6 +44,7 @@ export SSPI_KDC_URL=tcp://localhost:10088
 SMB_RUST_TESTS_AUTH=kerberos cargo test -p smb --features kerberos --test '*' -- --include-ignored
 ```
 
+- On Windows, also enable the `sspi-rs` feature: Windows' own SSPI ignores `SSPI_KDC_URL`.
 - The tests enable one method, never both, because SSPI may fall back from Kerberos to
   NTLM. `kerberos.rs` tests that fallback; it needs a KDC, so it is ignored by default.
 - No DNS or `krb5.conf` setup is needed: SSPI uses `SSPI_KDC_URL` instead.
@@ -51,18 +60,23 @@ over POSIX modes. See [`entrypoint.sh`](entrypoint.sh) and [`smb.conf`](smb.conf
 ## Other servers in CI
 
 The [workflow](../../../.github/workflows/build.yml) runs the tests above in every
-threading mode. It also runs them, in async only, against:
+threading mode. It also runs them against:
 
-- **Samba with other settings**: AES-128-CCM and AES-128-CMAC rather than GCM and GMAC,
+- **Samba with other settings**, in `async` only: AES-128-CCM and AES-128-CMAC rather than GCM and GMAC,
   through `SMB_TESTS_EXTRA_GLOBAL_CONFIG`, and the `test-multichannel` test.
-- **Windows Server**: the runner's own SMB server, with NTLM. These don't run there:
+- **Windows Server**: the runner's own SMB server, with NTLM, in `async` only: once with
+  Windows' own SSPI, and once with `sspi-rs`. The sync modes run only the unit tests on
+  Windows, because of a bug: a new connection is sometimes reported as not connected.
+
+These don't run on Windows either:
 
 | Not run on Windows | Reason |
 | --- | --- |
 | The `posix` feature (`posix.rs`, and the POSIX listing in `long_dir.rs`) | SMB3 POSIX extensions are Samba's |
-| `test_basic_guest` | It needs `PublicShare` and guest access, which Windows disables |
+| `test_basic_guest` | It needs `PublicShare` and guest access, which Windows disables: see `test_guest_is_refused_by_windows` |
 | `test_basic_integration_netbios` | Windows doesn't listen on port 139 of the loopback address |
 | `test_shares_enum_ndr64_only_rejected_by_samba` | Windows supports NDR64 |
+| Unit tests that shut down a TCP connection while a read waits on it (their names are in `build.yml`; some are skipped only in the sync modes) | A bug: on Windows, the shutdown doesn't wake the read |
 
 ## POSIX extensions
 

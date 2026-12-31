@@ -26,17 +26,17 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 
-mod authenticator;
 mod channel;
 mod encryptor_decryptor;
 mod setup;
 mod signer;
-#[cfg(feature = "kerberos")]
-mod sspi_network_client;
 mod state;
 
 pub use channel::*;
 pub use encryptor_decryptor::{MessageDecryptor, MessageEncryptor};
+pub use smb_sspi::Credentials;
+#[cfg(windows)]
+pub use smb_sspi::NativeCredentials;
 
 pub use signer::MessageSigner;
 pub use state::{ChannelInfo, SessionInfo};
@@ -59,14 +59,14 @@ impl Session {
     ///
     /// [Session::bind] may be used instead, to bind an existing session to a new connection.
     pub(crate) async fn create(
-        identity: sspi::AuthIdentity,
+        credentials: Credentials,
         upstream: &ChannelUpstream,
         conn_info: &Arc<ConnectionInfo>,
     ) -> crate::Result<Session> {
         const FIRST_CHANNEL_ID: u32 = 0;
 
         let setup_result = SessionSetup::<SmbSessionNew>::new(
-            identity,
+            credentials,
             upstream,
             conn_info,
             FIRST_CHANNEL_ID,
@@ -92,7 +92,7 @@ impl Session {
     /// Returns the channel ID (in the scope of the current session) of the newly created channel.
     pub(crate) async fn bind(
         &self,
-        identity: sspi::AuthIdentity,
+        credentials: Credentials,
         handler: &HandlerReference<ConnectionMessageHandler>,
         conn_info: &Arc<ConnectionInfo>,
     ) -> crate::Result<u32> {
@@ -137,7 +137,7 @@ impl Session {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         let setup_result = SessionSetup::<SmbSessionBind>::new(
-            identity,
+            credentials,
             handler,
             conn_info,
             new_channel_id,

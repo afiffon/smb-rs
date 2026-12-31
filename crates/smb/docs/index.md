@@ -132,13 +132,52 @@ The other features work with every threading model, unless noted otherwise:
 | `compress_pattern_v1` | Yes | Pattern_V1, for decompression only |
 | `netbios-transport` | Yes | SMB over NetBIOS (port 139) |
 | `quic` | No | SMB over QUIC (port 443); `async` only |
-| `kerberos` | No | Kerberos authentication |
+| `kerberos` | No | Kerberos authentication with `sspi-rs`. Windows' own SSPI doesn't need it |
+| `sspi-rs` | No | On Windows, `sspi-rs` instead of Windows' own SSPI for user names and passwords; see [Authentication](#authentication) |
 | `posix` | No | SMB3 POSIX extensions |
 | `std-fs-impls` | Yes | Copying to and from local files (`std::fs::File` or `tokio::fs::File`) |
 | `minimal-security-checks` | No | Dropping the connection only when MS-SMB2 requires it; see [Security violations](#security-violations) |
 
 The LZNT1, LZ77, and LZ77+Huffman compression algorithms are not supported. The `rdma` feature is experimental, and
 [does not build at the moment](https://github.com/afiffon/smb-rs/blob/main/crates/smb-transport/README.rdma.md).
+
+### Authentication
+
+<!-- markdownlint-disable reference-links-images -->
+[`Client::share_connect`][crate::Client::share_connect] takes a user name and a password, and
+[`Client::share_connect_with`][crate::Client::share_connect_with] any [`Credentials`][crate::Credentials].
+
+On Windows, a user name and a password log on through Windows' own SSPI, with NTLM or Kerberos. Other systems use the
+[`sspi`](https://crates.io/crates/sspi) crate (`sspi-rs`), and so does Windows:
+
+* For a guest (`/GUEST`), and for an NT hash instead of a password, which Windows' SSPI doesn't support.
+* With the `sspi-rs` feature, for all user names and passwords. Any crate in your build that enables it does so for all of
+  them. Unlike Windows' SSPI, `sspi-rs` uses
+  [`ConnectionConfig::client_name`][crate::ConnectionConfig::client_name] and `SSPI_KDC_URL`, and needs the `kerberos`
+  feature for Kerberos.
+
+The other `Credentials` log on without a password. So far they exist only on Windows, and always use its own SSPI:
+
+| `Credentials` | Logs on as |
+| --- | --- |
+| `current_user()` | The user who runs the process, or the client that the calling thread impersonates |
+| `local_machine()` | The computer account. Only for LocalSystem, or another process with `SeTcbPrivilege` |
+| `logon_session(luid)` | The user of another logon session. Needs `SeTcbPrivilege` too |
+
+```rust,no_run
+# #[cfg(not(all(windows, feature = "async")))] fn main() {}
+# #[cfg(all(windows, feature = "async"))]
+# #[tokio::main]
+# async fn main() -> smb::Result<()> {
+# let client = smb::Client::default();
+# let share = smb::UncPath::new("server")?.with_share("share")?;
+let me = smb::Credentials::current_user()?;
+client.share_connect_with(&share, me).await?;
+# Ok(())}
+```
+
+Use one client per identity: a client reuses its connections and shares, whatever the credentials are.
+<!-- markdownlint-enable reference-links-images -->
 
 ### Security violations
 

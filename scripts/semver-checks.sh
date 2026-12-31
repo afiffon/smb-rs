@@ -66,6 +66,10 @@ run_group() {
         check -p smb-rpc --default-features
         check -p smb-rpc --only-explicit-features --features "is_sync"
 
+        # TODO (#272): once smb-sspi has a release to compare with, add
+        #   check -p smb-sspi --only-explicit-features --features "async,kerberos"
+        # The checks of smb don't cover the types that it re-exports from there.
+
         # No threading mode; smb-msg's defaults already enable all its features.
         for crate in smb-msg smb-dtyp smb-fscc; do
             check -p "${crate}" --all-features

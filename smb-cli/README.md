@@ -25,7 +25,7 @@ cargo run -- -u USERNAME -p PASSWORD copy '\\server\share\file.txt' file.txt
 | `watch` | Reports changes in a directory |
 | `security` | Shows or changes the permissions of a file or directory |
 
-Kerberos and QUIC are off by default. To include them, run `cargo run --features kerberos,quic -- --help`.
+QUIC is off by default, and so is Kerberos outside Windows. To include them, run `cargo run --features kerberos,quic -- --help`.
 
 ## Profiling
 

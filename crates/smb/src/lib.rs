@@ -32,12 +32,14 @@ pub mod tree;
 
 pub use client::{Client, ClientConfig, UncPath};
 pub use connection::{Connection, ConnectionConfig};
-pub use error::{Error, SecurityPolicyError, SecurityViolation};
+pub use error::{AuthenticationError, Error, SecurityPolicyError, SecurityViolation};
 pub use resource::{
     Directory, File, FileCreateArgs, GetLen, Pipe, PipeRpcConnection, ReadAt, ReadAtChannel,
     Resource, ResourceHandle, WriteAt, WriteAtChannel,
 };
-pub use session::Session;
+#[cfg(windows)]
+pub use session::NativeCredentials;
+pub use session::{Credentials, Session};
 pub use tree::{DfsRootTreeRef, Tree};
 
 pub use smb_dtyp::*;

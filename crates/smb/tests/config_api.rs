@@ -174,7 +174,7 @@ fn connection_config_deprecated_names() {
 fn auth_methods_config_api() {
     let mut a = AuthMethodsConfig::default();
     assert!(a.ntlm());
-    assert_eq!(a.kerberos(), cfg!(feature = "kerberos"));
+    assert_eq!(a.kerberos(), cfg!(any(windows, feature = "kerberos")));
 
     let _: bool = a.ntlm();
     let _: &mut AuthMethodsConfig = a.set_ntlm(false);

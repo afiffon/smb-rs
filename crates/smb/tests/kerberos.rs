@@ -6,7 +6,9 @@ mod common;
 
 use common::{TestConstants, TestEnv, connect_with, smb_tests_server};
 use serial_test::serial;
-use smb::{ClientConfig, ConnectionConfig, Error, connection::AuthMethodsConfig};
+use smb::{
+    AuthenticationError, ClientConfig, ConnectionConfig, Error, connection::AuthMethodsConfig,
+};
 
 /// Tells SSPI where the KDC is, instead of `krb5.conf` or a DNS lookup.
 const KDC_URL: &str = "SSPI_KDC_URL";
@@ -51,7 +53,7 @@ async fn test_unreachable_kdc() -> smb::Result<()> {
         connect(AuthMethodsConfig::default().with_ntlm(false))
     );
     assert!(
-        matches!(&kerberos_only, Err(Error::SspiError(e))
+        matches!(&kerberos_only, Err(Error::Authentication(AuthenticationError::Sspi(e)))
             if e.error_type == sspi::ErrorKind::NoAuthenticatingAuthority),
         "{kerberos_only:?}"
     );

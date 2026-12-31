@@ -2,12 +2,12 @@
 
 How `smb-rs` authenticates a session (or binds a channel to one) and decides
 that it is ready. The code is `SessionSetup` in
-`crates/smb/src/session/setup.rs`. It is generic over an `Authenticator`
-(`session/authenticator.rs`): the client side of the exchange, which turns the
-server's tokens into the client's. `SspiAuthenticator` is the implementation,
-over the `sspi` crate.
+`crates/smb/src/session/setup.rs`. The authentication itself is in the crate
+`smb-sspi` (sections 5 to 7): `SessionSetup` passes tokens between the server and
+its `Authenticator`, and takes the session key at the end.
 
-See also: [signing.md](signing.md) for what a ready session signs.
+See also: [signing.md](signing.md) for what a ready session signs, and
+[native-gssapi.md](native-gssapi.md) for how a Linux backend would fit in.
 
 ## 1. One loop for every mechanism
 
@@ -31,7 +31,7 @@ The number of rounds is the server's and the mechanism's choice:
 "The context has a key" doesn't mean "this is the final key": for Kerberos,
 SSPI exposes the ticket's key once it has built the AP-REQ, and replaces it
 with the acceptor's subkey when it processes the AP-REP. The key is final only
-when `Authenticator::authentication_completed()`.
+when `Authenticator::is_completed()`, and `session_key()` fails before that.
 
 ## 2. The final response
 
@@ -98,19 +98,64 @@ the ready primary session:
 - A guest or anonymous flag fails the binding (3.2.5.3.3).
 - A failure never touches the primary session.
 
-## 5. SSPI flags
+## 5. smb-sspi
 
-`SspiAuthenticator::get_context_requirements` must not contain `USE_SESSION_KEY`.
-It asks Kerberos for user-to-user authentication: the first token is a TGT-REQ
-rather than an AP-REQ. Windows then needs more rounds, and Samba answers
-`LOGON_FAILURE`.
+```text
+Credentials ──> Authenticator ──> SspiContext (trait)
+                 the MIC rule      ├── SspiRsContext    sspi-rs
+                 the state         ├── WindowsContext   Windows' own SSPI
+                 the session key   └── (GSSAPI, see native-gssapi.md)
+```
 
-The flag had a side effect: it made SSPI require the server's SPNEGO MIC, which
-proves that the server knows the password. Without it, SSPI requires the MIC for
-NTLM only if the server's challenge has `supportedMech`.
-`SspiAuthenticator::_check_ntlm_mic` closes that gap: it fails if NTLM completes
-before the server's last token, except for the `/GUEST` user. It matters for
-guest sessions, whose final response has no signature.
+- **`SspiContext` is the one interface of every implementation.** Its only method,
+  `step`, takes the server's token and returns a `Step`: the next token, the package
+  if the exchange completed, and the session key if there is one.
+- **`Authenticator` drives any of them,** and adds what SSPI leaves to its caller
+  (section 6).
+- **`PackageList`** turns `AuthMethodsConfig` into the list of allowed packages that every
+  SSPI takes. SSPI enforces it.
+- **`AnyContext::new` is the only place that chooses one** (section 7).
+- **`ExchangeConfig`** is all it knows of the connection. The crate depends on no other
+  crate of this workspace.
+- **`Error`** is shared too. `smb` re-exports it as `AuthenticationError`.
+
+To add an implementation: write a module with an `SspiContext`, add it to `AnyContext`,
+and add its identities to `Credentials`. Keep the calls to a system library in a `native`
+module of thin, safe wrappers, and the logic outside it. Then call each `check_*` function
+of `smb-sspi`'s `tests.rs` for it, to run the same exchanges against it.
+
+## 6. Who checks what
+
+A refusal, an error or a cancelled step ends the exchange, because SSPI could still
+complete it in another step.
+
+**SSPI** decides which packages it uses:
+
+- **Only NTLM and Kerberos, and only if enabled.** The list names the allowed packages
+  (`kerberos,ntlm`, `kerberos` or `ntlm`), so PKU2U and NEGOEX are out too. If NTLM is not
+  in it, neither implementation sends an NTLM message, whatever the server's name is or
+  what it offers (`check_disabled_ntlm`). Windows ignores a name it doesn't know, and with
+  no other name in the list allows everything, so spell them right.
+
+**`Authenticator`** adds the one check that no SSPI makes in every case:
+
+- **NTLM completes only with the server's SPNEGO MIC** (RFC 4178 section 5;
+  MS-SPNG 3.1.5.1 and Appendix A note 8). The MIC proves that the server knows
+  the password, which matters most for a guest session, whose final response has
+  no signature. SSPI verifies a MIC that is there, but doesn't always require one:
+  Windows never does, and `sspi-rs` doesn't if the server's challenge has no
+  `supportedMech`. Only the `/GUEST` user is exempt. The server's guest flag
+  exempts nobody.
+
+**An implementation** checks what only it knows: if it asked for integrity or mutual
+authentication and learns that it didn't get it, `step` fails.
+
+**`smb`** derives its keys. `SessionKey` is the whole key, whatever its length, and never
+empty. SMB uses its first 16 bytes, padded with zeros (MS-SMB2 3.2.5.3.1).
+
+The context requirements must not contain `USE_SESSION_KEY`. It asks Kerberos for
+user-to-user authentication: the first token is a TGT-REQ rather than an AP-REQ.
+Windows then needs more rounds, and Samba answers `LOGON_FAILURE`.
 
 **With both methods enabled, Kerberos is not guaranteed.** SSPI falls back to
 NTLM if it can't get a ticket, for example because the KDC is unreachable, and
@@ -118,7 +163,47 @@ an attacker on the network can cause that. To require Kerberos, or to test it,
 disable NTLM (`AuthMethodsConfig::with_ntlm(false)`, or `--no-ntlm` in
 `smb-cli`). The debug log names the mechanism of each step.
 
-## 6. Compression and pending responses
+## 7. Windows' own SSPI
+
+On Windows, its own SSPI authenticates by default. `sspi-rs` has its own NTLM and
+Kerberos code and never calls Windows, so it can't use an identity that Windows already has.
+
+| Credentials | Default build on Windows | With the `sspi-rs` feature |
+| --- | --- | --- |
+| `Credentials::CurrentUser`, `LocalMachine` and `LogonSession` | `WindowsContext` | `WindowsContext` |
+| `Credentials::Password` | `WindowsContext` | `SspiRsContext` |
+| A `/GUEST` user, or an NT hash as the password | `SspiRsContext`: Windows supports neither | `SspiRsContext` |
+
+Only the build and the caller's credentials decide, never the server or a failure.
+
+The unsafe code is in the module `windows_sspi::native`: one safe type for each kind of
+handle or memory, without decisions. `smb-sspi` denies unsafe code elsewhere, and `smb`
+forbids it.
+
+- **The identity is fixed when the `Credentials` are created.** Windows takes it from
+  the calling thread, so `Credentials::current_user` isn't `async`. Clones share the handles, so one
+  object serves every channel and DFS target. It holds one handle per set of methods
+  (both, Kerberos, NTLM), because `AuthMethodsConfig` is known only per connection.
+- **The first input is the token of the server's NEGOTIATE response.** The spec allows to
+  ignore it (MS-SMB2 3.2.4.2.3), and `SspiRsContext` does. But without it, Windows
+  sends NTLM outside SPNEGO when it can't use Kerberos, for example for an IP
+  address. NTLM then completes with the AUTHENTICATE message, and there is no MIC.
+- **Windows' own flags are checked:** a completed context must have integrity (NTLM) or
+  mutual authentication (Kerberos), which requesting them alone doesn't guarantee.
+- **Errors use the same codes as `sspi-rs`,** so both give `AuthenticationError::Sspi`. A code
+  without an `sspi::ErrorKind` becomes `AuthenticationError::Windows`.
+- **Each step runs in `spawn_blocking`** in async builds, because Windows may contact a
+  domain controller.
+- **No key before the end.** `WindowsContext` has a key only once the exchange completes, so
+  with `SigningMode::Required` an unsigned `LOGON_FAILURE` is reported with its status
+  (section 3), unlike with `sspi-rs`.
+- Windows ignores `ConnectionConfig::client_name` and the variables of `sspi-rs`, such as
+  `SSPI_KDC_URL`.
+
+Not verified yet, for lack of a domain: Kerberos, computer and service accounts,
+`Credentials::local_machine` and `logon_session`, delegation, and Credential Guard.
+
+## 8. Compression and pending responses
 
 - SESSION_SETUP requests are never compressed. The preauthentication hash covers
   the SMB2 message, not its compressed form, and a Kerberos token is large
@@ -126,10 +211,15 @@ disable NTLM (`AuthMethodsConfig::with_ntlm(false)`, or `--no-ntlm` in
 - The server may send `STATUS_PENDING` before any response. It isn't part of the
   hash.
 
-## 7. Tests
+## 9. Tests
 
 `setup::exchange_tests` runs whole setups in every threading mode against a
-loopback server that hashes and signs like a real one, with an `Authenticator`
+loopback server that hashes and signs like a real one, with an `SspiContext`
 that follows a script. They need no KDC. The integration tests in
 `crates/smb/tests` run with NTLM or with Kerberos, never with both enabled; CI
 does both. See `crates/smb/tests/README.md`.
+
+`smb-sspi`'s `tests.rs` runs the same real exchanges with each implementation, against the
+server of `sspi-rs`. `windows_sspi/tests.rs` has what is special about Windows, with its own
+acceptor. The tests of one type are in that type's file. `current_user.rs`
+logs on to a real Windows server, so it is ignored by default.

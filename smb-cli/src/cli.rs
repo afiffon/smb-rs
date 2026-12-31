@@ -5,7 +5,7 @@ use smb::connection::MultiChannelConfig;
 use smb::rpc::ndr::NdrSyntaxes;
 use smb::transport::config::*;
 use smb::{
-    ClientConfig, ConnectionConfig,
+    ClientConfig, ConnectionConfig, Credentials,
     connection::{AuthMethodsConfig, SigningMode},
 };
 
@@ -46,10 +46,13 @@ pub struct Cli {
     #[arg(long)]
     pub use_transport: Option<CliUseTransport>,
 
-    #[arg(short, long)]
-    pub username: String,
-    #[arg(short, long)]
-    pub password: String,
+    #[arg(short, long, required_unless_present = "current_user")]
+    pub username: Option<String>,
+    #[arg(short, long, required_unless_present = "current_user")]
+    pub password: Option<String>,
+    /// Logs on as the Windows user that runs this command, without a password. Windows only.
+    #[arg(long, conflicts_with_all = ["username", "password"])]
+    pub current_user: bool,
 
     /// Sets the message signing policy.
     #[arg(long, default_value_t = CliSigningMode::default())]
@@ -189,6 +192,26 @@ impl From<RdmaType> for smb::transport::RdmaType {
 }
 
 impl Cli {
+    /// Who to log on as.
+    pub fn credentials(&self) -> smb::Result<Credentials> {
+        if self.current_user {
+            #[cfg(windows)]
+            return Ok(Credentials::current_user()?);
+            #[cfg(not(windows))]
+            return Err(smb::Error::UnsupportedOperation(
+                "--current-user needs Windows".into(),
+            ));
+        }
+        match (&self.username, &self.password) {
+            (Some(username), Some(password)) => {
+                Ok(Credentials::password(username, password.clone())?)
+            }
+            _ => Err(smb::Error::InvalidArgument(
+                "Both --username and --password are required.".into(),
+            )),
+        }
+    }
+
     pub fn make_smb_client_config(&self) -> Result<ClientConfig, &'static str> {
         let transport = match self
             .use_transport
@@ -217,6 +240,9 @@ impl Cli {
             CliSigningMode::Disabled => Dialect::Smb0302,
             _ => Dialect::MAX,
         };
+        let auth_methods = AuthMethodsConfig::default()
+            .with_ntlm(!self.no_ntlm)
+            .with_kerberos(!self.no_kerberos);
         let connection = ConnectionConfig::default()
             .with_max_dialect(Some(max_dialect))
             .with_timeout(
@@ -226,11 +252,7 @@ impl Cli {
             .with_smb2_only_negotiate(self.negotiate_smb2_only)
             .with_transport(transport)
             .with_port(self.port)
-            .with_auth_methods(
-                AuthMethodsConfig::default()
-                    .with_ntlm(!self.no_ntlm)
-                    .with_kerberos(!self.no_kerberos),
-            )
+            .with_auth_methods(auth_methods)
             .with_signing_mode(self.signing.into())
             .with_compression(self.compress)
             .with_multichannel(self.multichannel.into());

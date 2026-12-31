@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use smb_msg::{Dialect, NegotiateSecurityMode, SessionSecurityMode};
+pub use smb_sspi::AuthMethodsConfig;
 use smb_transport::config::*;
 
 use crate::SecurityPolicyError;
@@ -155,38 +156,6 @@ impl EncryptionMode {
     /// Returns true if encryption is disabled.
     pub fn is_disabled(&self) -> bool {
         matches!(self, Self::Disabled)
-    }
-}
-
-/// Specifies the authentication methods (SSPs) to be used for the connection.
-///
-/// Read with the getters, and change with setters or `with_*` methods:
-/// ```
-/// use smb::connection::AuthMethodsConfig;
-/// let auth = AuthMethodsConfig::default().with_kerberos(false);
-/// assert!(auth.ntlm() && !auth.kerberos());
-/// ```
-#[derive(
-    Debug, Clone, PartialEq, Eq, getset::CopyGetters, getset::Setters, getset::WithSetters,
-)]
-#[getset(get_copy = "pub", set = "pub", set_with = "pub")]
-pub struct AuthMethodsConfig {
-    /// Whether to try using NTLM authentication.
-    /// This is enabled by default.
-    pub(crate) ntlm: bool,
-
-    /// Whether to try using Kerberos authentication.
-    /// This is supported only if the `kerberos` feature is enabled,
-    /// and if so, enabled by default.
-    pub(crate) kerberos: bool,
-}
-
-impl Default for AuthMethodsConfig {
-    fn default() -> Self {
-        Self {
-            ntlm: true,
-            kerberos: cfg!(feature = "kerberos"),
-        }
     }
 }
 

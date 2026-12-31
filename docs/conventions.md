@@ -113,9 +113,9 @@ The `smb` crate builds in exactly one of three modes: `async`,
   variant, so each site is a one-line struct literal (for example
   `Error::InvalidReadCount { read, requested }`) (#251).
 - **Adding a variant to a public error enum is a breaking change.** Note it
-  in the PR description. `TransportError` is `#[non_exhaustive]`, so adding
-  a variant to it no longer breaks callers; renaming or removing one still
-  does. Don't add a deprecated alias for a renamed variant: a shim can
+  in the PR description. `TransportError` and `smb::Error` are
+  `#[non_exhaustive]`, so adding a variant to them no longer breaks callers;
+  renaming or removing one still does. Don't add a deprecated alias for a renamed variant: a shim can
   construct the old name but cannot match on it (#212).
 
 ## Scope of a change
@@ -153,6 +153,11 @@ The `smb` crate builds in exactly one of three modes: `async`,
   #199). The helper is a method of the type it serves (see *No floating
   functions*), and it does not exist only to build an error (see *Return
   errors where they happen*).
+- **Give each struct its own file,** named after it, unless it only serves the one next to it
+  (#269).
+- **A directory has at least two modules.** Don't create one for a single file, notably a
+  single file of tests: `x/tests.rs` belongs in `x.rs`, unless `x/` also has parts of `x`
+  itself (#269).
 - **No floating functions.** A helper that serves one type is a private
   method or associated function of that type. If it has a single caller,
   inline it instead. Module-level free functions are only for what must be
@@ -250,14 +255,27 @@ The `smb` crate builds in exactly one of three modes: `async`,
 - **New behavior is off by default.** A new protocol option is a config
   setting that defaults to disabled, checked in addition to the cargo feature.
   Prefer a mode enum (`Disabled`, `Enabled`, `Required`) over a boolean when
-  "required" is a meaningful choice (#197).
+  "required" is a meaningful choice (#197). Windows' own SSPI is the default on
+  Windows as an exception, by the maintainer's decision (#267).
+- **Let SSPI enforce what it can, and check the rest once.** Prefer an option of SSPI, with
+  a test that every implementation honours it, to our own check. What SSPI leaves to its
+  caller is checked in `Authenticator`, so that it can't hold for one implementation and be
+  missing in another (#267, #269).
+- **Authentication code belongs in `smb-sspi`.** Every SSPI implementation, present or
+  future, is a module there behind `SspiContext`. `smb` doesn't know which one is in use
+  (#267).
+- **Unsafe code only in a `native` module of `smb-sspi`.** It wraps each kind of handle or
+  memory of a system library in a type that is safe to use, and leaves decisions to safe
+  code. Each `unsafe` block has a `SAFETY` comment. `smb` and `smb-transport` forbid unsafe
+  code (#267, #269).
 - **Build without optional features.** Make sure the crate builds and tests
   pass with a relevant feature disabled, not only with defaults (#205). CI
   checks `smb` with only the threading mode enabled.
 - **CI enables `COMMON_FEATURES` in every job that takes a feature list.**
   Add a new stable optional feature to that list in
   `.github/workflows/build.yml` and to the default in
-  `scripts/semver-checks.sh` (#217).
+  `scripts/semver-checks.sh` (#217). `sspi-rs` is an exception:
+  it would turn Windows' own SSPI off in every Windows job (#267).
 
 ## Panics and shutdown
 
@@ -352,11 +370,14 @@ The `smb` crate builds in exactly one of three modes: `async`,
   constructors for private types, in the module's `#[cfg(test)] mod tests`.
   Make the module `pub(crate)` if another module's tests need them. Example:
   `parallel/base.rs`'s `tests::worker_for_test` (#212).
+- **Put tests next to what they test.** Tests of one type go at the end of its file. Tests of
+  several types go in the `tests.rs` of the module that has them all. Tests of the public API
+  go in the crate's `tests/` (#269).
 - **Inject a test double, don't hook production code.** When a test must
   replace a dependency (for example SSPI, which needs a KDC), put the
   dependency behind a trait, and implement the double in the test module. No
   `#[cfg(test)]` fields or branches in the production type. Example:
-  `Authenticator` and `session/setup/exchange_tests.rs` (#263).
+  `SspiContext` and `session/setup/exchange_tests.rs` (#263).
 - **Watch for `maybe_async` pitfalls in tests:**
   - It does not remove `.await` inside macro arguments. Bind the result
     first: `let r = f().await; assert!(r.is_ok());`.

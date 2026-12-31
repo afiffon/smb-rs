@@ -7,14 +7,15 @@
 
 For the connection worker and transport internals, see
 [connection-worker.md](connection-worker.md).
-For authentication and session setup, see [session-setup.md](session-setup.md).
+For authentication and session setup, see [session-setup.md](session-setup.md), and
+[native-gssapi.md](native-gssapi.md) for a possible Linux backend.
 For the message signing policy (`SigningMode`), see [signing.md](signing.md).
 
 ## Crates
 
 | Crate | Path | Responsibility |
 | --- | --- | --- |
-| `smb` | `crates/smb` | The client: `Client`, `Connection`, `Session`, `Tree`, and resources (`File`, `Directory`, `Pipe`). Also negotiation, authentication (NTLM/Kerberos via `sspi`), signing and encryption (`crypto/`), compression, credits and message ids, and the connection worker. Re-exports `smb-msg`, `smb-dtyp`, `smb-fscc`, `smb_transport as transport`, and `smb_rpc as rpc`. |
+| `smb` | `crates/smb` | The client: `Client`, `Connection`, `Session`, `Tree`, and resources (`File`, `Directory`, `Pipe`). Also negotiation, session setup, signing and encryption (`crypto/`), compression, credits and message ids, and the connection worker. Re-exports `smb-msg`, `smb-dtyp`, `smb-fscc`, `smb_transport as transport`, and `smb_rpc as rpc`. |
 | `smb-transport` | `crates/smb-transport` | Byte transports: TCP (445), NetBIOS over TCP (139), QUIC (443, async only), and RDMA (async only; does not build, since `async-rdma` is commented out). Defines the `SmbTransport`, `SmbTransportRead`, and `SmbTransportWrite` traits, the 4-byte SMB TCP framing header, and `IoVec`. |
 | `smb-msg` | `crates/smb-msg` | SMB2 wire messages (header, negotiate, session setup, create, read/write, ioctl, notify, oplock, compressed and encrypted envelopes, and so on) as `binrw` structs. Features `client`, `server`, and `both` (default) select request/response directions. |
 | `smb-msg-derive` | `crates/smb-msg-derive` | Proc macros for `smb-msg`. |
@@ -23,6 +24,7 @@ For the message signing policy (`SigningMode`), see [signing.md](signing.md).
 | `smb-dtyp-derive` | `crates/smb-dtyp-derive` | Proc macros for `smb-dtyp` and other crates (for example `mbitfield`, which wraps `modular-bitfield`). |
 | `smb-rpc` | `crates/smb-rpc` | MS-RPC (DCE/RPC PDUs, the NDR20 and NDR64 codec, interfaces) used over named pipes. Has an `is_sync` feature. See [rpc-ndr.md](rpc-ndr.md). |
 | `smb-rpc-derive` | `crates/smb-rpc-derive` | Proc macros for `smb-rpc`: `#[derive(Ndr)]` and `#[derive(NdrParams)]`. |
+| `smb-sspi` | `crates/smb-sspi` | Client authentication for `smb`: `Credentials`, the `Authenticator`, and the SSPI implementations behind the `SspiContext` trait (`sspi-rs`, and Windows' own). Holds all the unsafe code. See [session-setup.md](session-setup.md#5-smb-sspi). |
 | `smb-tests` | `crates/smb-tests` | Test-only helpers: `binrw` round-trip macros (`test_binrw!`, `test_binrw_read!`, and others) and hex helpers. It is a dev-dependency of the other crates. |
 | `smb-cli` | `smb-cli` | `clap` CLI (`info`, `copy`, `watch`, `security`, and other subcommands) over `smb`. |
 
@@ -35,6 +37,7 @@ smb-cli ──> smb ──> smb-transport ──(rdma only)──> smb-msg, smb-
              │       └──────> smb-msg-derive
              ├──> smb-rpc ──> smb-dtyp
              │       └──────> smb-rpc-derive
+             ├──> smb-sspi
              ├──> smb-fscc
              └──> smb-dtyp
 (smb-tests: dev-dependency only)
@@ -51,8 +54,8 @@ happen in `smb` (`crates/smb/src/connection/transformer.rs`).
   - `async` (default): tokio.
   - `multi_threaded`: `std::thread`. Enables `__is_sync`.
   - `single_threaded`: no background threads. Enables `__is_sync`.
-  - `__is_sync` turns on `maybe-async/is_sync`, `smb-rpc/is_sync`,
-    `smb-transport/is_sync`, and `reqwest?/blocking`.
+  - `__is_sync` turns on `maybe-async/is_sync`, and the `is_sync` feature of
+    `smb-rpc`, `smb-sspi` and `smb-transport`.
 - Security: `sign` (`sign_gmac`, `sign_cmac`, `sign_hmac`) and `encrypt`
   (AES-CCM/GCM 128/256), both on by default.
 - `minimal-security-checks` (off by default): drop the connection only on the
@@ -62,7 +65,21 @@ happen in `smb` (`crates/smb/src/connection/transformer.rs`).
 - `compress` (`compress_pattern_v1`, `compress_lz4`), on by default.
 - Transports: `netbios-transport` (default), `quic`, and `rdma`. `quic` and
   `rdma` need `async`.
-- `kerberos`: pulls in `reqwest` for the KDC transport.
+- `kerberos` and `sspi-rs` (off by default) decide how to log on with a user name and a
+  password. Nothing is chosen at run time, except that `sspi-rs` always takes `/GUEST` and
+  NT hashes, which Windows' SSPI doesn't support:
+
+  | Features | On Windows | Elsewhere |
+  | --- | --- | --- |
+  | Neither | Windows' SSPI: Kerberos and NTLM | `sspi-rs`: NTLM only |
+  | `kerberos` | The same | `sspi-rs`: Kerberos and NTLM |
+  | `sspi-rs` | `sspi-rs`: NTLM only | No effect |
+  | Both | `sspi-rs`: Kerberos and NTLM | As with `kerberos` |
+
+  `kerberos` pulls in `reqwest` for the KDC transport of `sspi-rs`. Identities that Windows
+  already has, such as the current user, always use its own SSPI. `sspi-rs` is not in
+  `COMMON_FEATURES`: Windows' own SSPI would then go untested. See
+  [session-setup.md](session-setup.md#7-windows-own-sspi).
 - `std-fs-impls` (default): trait impls for `std::fs::File` / `tokio::fs::File`.
 - `posix`: SMB3 POSIX extensions and their integration tests.
 - Test gates: `test-multichannel`, `test-quic`, `test-rdma`.
@@ -90,8 +107,8 @@ User-facing background is in `crates/smb/docs/threading_models.md` and
 - **Unit tests**: `#[cfg(test)] mod tests` inside source files. Message
   crates rely heavily on `smb-tests` `binrw` macros against hex fixtures. No
   network is needed.
-- **Integration tests**: `crates/smb/tests/*.rs` (`basic`, `closes`,
-  `dialects`, `info_query`, `long_dir`, `multichannel`, `notify`, `posix`,
+- **Integration tests**: `crates/smb/tests/*.rs` (`basic`, `closes`, `current_user`,
+  `dialects`, `info_query`, `kerberos`, `long_dir`, `multichannel`, `notify`, `posix`,
   `rpc`, `share_access`; shared helpers in `common.rs`). These run against a
   Samba server. See `crates/smb/tests/README.md`.
   - Server image: `crates/smb/tests/Dockerfile`, built and run through the
@@ -131,23 +148,24 @@ cargo test -p smb-msg --features both --no-default-features
 
 ### CI (`.github/workflows/build.yml`)
 
-- `test` job: on an Ubuntu runner with nightly Rust, against the Samba server
-  from `docker-compose.yml`, which it builds. It runs a matrix over
-  `async`, `multi_threaded`, and `single_threaded`, each with the
-  workflow's `COMMON_FEATURES`
-  (`sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport`; plus `quic` for async). Steps:
+- `test` job: a matrix of `async`, `multi_threaded` and `single_threaded`, and of two
+  servers, with nightly Rust. `samba` runs on Ubuntu, against the server from
+  `docker-compose.yml`, which it builds. `windows` runs on a Windows runner, against its own
+  SMB server, through Windows' own SSPI; one more async job uses the `sspi-rs` feature. Every
+  job runs the same steps with the workflow's `COMMON_FEATURES`
+  (`sign,encrypt,compress,kerberos,posix,std-fs-impls,netbios-transport`),
+  plus `quic` for async with Samba, and without `posix` on Windows. The tests that don't apply
+  to Windows are skipped by name, and the sync modes run only the unit tests there; the reasons
+  are in the workflow and in `crates/smb/tests/README.md`. Steps:
   `cargo fmt --check`, then
   `cargo clippy ... -- -Dclippy::all` with `RUSTFLAGS=-D warnings`, then
   build, a minimal-features `cargo check -p smb --no-default-features
   --features <mode>` (builds without optional features, #205), the `smb-msg`
   server/both tests, the full `cargo test` (NTLM), the integration tests again
-  with Kerberos, and `cargo doc`.
+  with Kerberos (Samba) or `current_user.rs` (Windows, async), and `cargo doc`.
 - `test-samba-alternative` job: the integration tests against Samba settings the
   `test` job's server doesn't have (AES-CCM, AES-CMAC), and the multichannel
   test. Async only: a job that varies the server doesn't vary the mode.
-- `test-windows` job: the integration tests with NTLM against the Windows
-  runner's own SMB server. Async only. It skips the Samba-only tests by name;
-  the reasons are in the workflow and in `crates/smb/tests/README.md`.
 - `build` job: Ubuntu and Windows, Rust 1.93 and stable, building all three
   modes with `COMMON_FEATURES` (no `quic`) and `Cargo.lock` removed. Rust
   comes from the runner's preinstalled rustup; CI uses no third-party

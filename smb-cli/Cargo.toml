@@ -32,4 +32,6 @@ netbios-transport = []
 quic = []
 rdma = []
 
+sspi-rs = ["smb/sspi-rs"]
+
 profiling = []

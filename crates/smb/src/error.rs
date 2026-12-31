@@ -8,6 +8,7 @@ use crate::sync_helpers::ThreadGroupTag;
 use crate::{UncPath, connection::TransformError, sync_helpers::AcquireError};
 use smb_dtyp::Guid;
 use smb_msg::{Command, Dialect, ErrorResponse, Status};
+pub use smb_sspi::Error as AuthenticationError;
 
 #[derive(Debug)]
 pub enum TimedOutTask {
@@ -184,6 +185,7 @@ pub enum BindRejection {
 }
 
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum Error {
     #[error("Unexpected Message, {0}")]
     InvalidMessage(String),
@@ -238,14 +240,9 @@ pub enum Error {
     #[error("Missing permissions to perform {0}")]
     MissingPermissions(String),
 
-    /// Indicates an error sourced from the underlying authentication SSPI
-    /// (Security Support Provider Interface) library.
-    ///
-    /// SSPI is used for handling authentication mechanisms like NTLM and Kerberos.
-    ///
-    /// For more references, see the [`sspi` crate documentation][sspi]
-    #[error("Sspi error: {0}")]
-    SspiError(#[from] sspi::Error),
+    /// The client couldn't authenticate, or refused the result.
+    #[error("Authentication failed: {0}")]
+    Authentication(#[from] AuthenticationError),
 
     #[error("Provided buffer size too small to contain {data_type}")]
     BufferTooSmall {
