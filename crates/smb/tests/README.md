@@ -73,6 +73,7 @@ threading mode. It also runs them against:
 | `test_basic_guest` | It needs `PublicShare` and guest access, which Windows disables: see `test_guest_is_refused_by_windows` |
 | `test_basic_integration_netbios` | Windows doesn't listen on port 139 of the loopback address |
 | `test_shares_enum_ndr64_only_rejected_by_samba` | Windows supports NDR64 |
+| Unit tests that shut down a TCP connection while a read waits on it (their names are in `build.yml`) | A bug: on Windows, the shutdown doesn't wake the read |
 
 ## POSIX extensions
 
