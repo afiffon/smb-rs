@@ -45,6 +45,12 @@ pub(crate) const NEGOTIATE_TOKEN: &[u8] = &[
     0x4, 0x1, 0x82, 0x37, 0x2, 0x2, 0xa,
 ];
 
+/// The user who runs the tests, for whom Windows gets no user name.
+#[cfg(windows)]
+fn windows_current_user(config: &ExchangeConfig) -> Result<WindowsContext> {
+    WindowsContext::new(&NativeCredentials::current_user()?, config)
+}
+
 /// What a server that may not know the password does. The client gets the real server's tokens,
 /// except for this.
 #[derive(Debug, Clone, Copy)]
@@ -230,4 +236,5 @@ async fn sspi_rs_sends_no_disabled_ntlm() {
 #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
 async fn windows_sends_no_disabled_ntlm() {
     check_disabled_ntlm(windows).await;
+    check_disabled_ntlm(windows_current_user).await;
 }

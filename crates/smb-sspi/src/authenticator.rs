@@ -56,7 +56,8 @@ impl<C: SspiContext> Authenticator<C> {
         self.state = match &step.completed {
             Some(package) => {
                 log::debug!("Authenticated with {package}.");
-                if *package == Package::Ntlm && !self.guest {
+                // Kerberos authenticates the server itself. No other package is trusted to.
+                if *package != Package::Kerberos && !self.guest {
                     Self::_check_server_mic(token, &step.token)?;
                 }
                 State::Completed
@@ -157,6 +158,7 @@ mod tests {
             (Package::Ntlm, USER, EMPTY_MIC, b"", false),
             (Package::Ntlm, USER, MIC, b"output", false),
             (Package::Ntlm, GUEST, b"", b"output", true),
+            (Package::Other("other".into()), USER, b"", b"", false),
             (Package::Kerberos, USER, b"", b"", true),
             (Package::Kerberos, USER, b"ap-rep", b"output", true),
         ];

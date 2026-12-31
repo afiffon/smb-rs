@@ -5,7 +5,7 @@ use std::fmt;
 pub enum Package {
     Ntlm,
     Kerberos,
-    /// Another one, by its name. [`PackageList`][crate::package_list::PackageList] allows none.
+    /// Another one, by its name. SSPI is told to use none.
     Other(String),
 }
 
