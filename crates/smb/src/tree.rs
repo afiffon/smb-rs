@@ -349,11 +349,13 @@ impl MessageHandler for TreeMessageHandler {
         mut msg: crate::msg_handler::OutgoingMessage,
     ) -> crate::Result<crate::msg_handler::SendMessageResult> {
         self.info()?;
+        // An async header (a CANCEL of a pending request) has no TreeId, but on an
+        // encrypted share it must be encrypted all the same (MS-SMB2 3.2.4.1.8).
         if !msg.message.header.flags.async_command() {
             msg.message.header.tree_id = self.tree_id.load(Ordering::SeqCst).into();
-            if self.info.share_flags.encrypt_data() {
-                msg.encrypt = true;
-            }
+        }
+        if self.info.share_flags.encrypt_data() {
+            msg.encrypt = true;
         }
 
         self.upstream.sendo(msg).await
