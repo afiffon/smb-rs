@@ -86,9 +86,12 @@ impl SspiAuthenticator {
 
     /// `USE_SESSION_KEY` must not be set: it asks for Kerberos user-to-user authentication
     /// (a TGT-REQ instead of an AP-REQ), which is not how a client logs on to a service.
+    ///
+    /// Nor `DELEGATE`: it asks for forwardable tickets and `GSS_C_DELEG_FLAG`, which would
+    /// let every server the client logs on to, DFS referral targets included, act as the
+    /// user elsewhere. An SMB logon doesn't need it.
     fn get_context_requirements() -> ClientRequestFlags {
-        ClientRequestFlags::DELEGATE
-            | ClientRequestFlags::MUTUAL_AUTH
+        ClientRequestFlags::MUTUAL_AUTH
             | ClientRequestFlags::INTEGRITY
             | ClientRequestFlags::FRAGMENT_TO_FIT
     }
@@ -649,6 +652,12 @@ mod tests {
             })
             .await;
         }
+    }
+
+    #[test]
+    fn delegation_is_not_requested() {
+        let requirements = SspiAuthenticator::get_context_requirements();
+        assert!(!requirements.contains(ClientRequestFlags::DELEGATE));
     }
 
     /// #255: `USE_SESSION_KEY` makes Kerberos start with a user-to-user TGT-REQ, which a
