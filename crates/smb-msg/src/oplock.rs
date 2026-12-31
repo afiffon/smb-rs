@@ -57,18 +57,27 @@ pub struct LeaseBreakNotify {
     share_mask_hint: u32,
 }
 
-/// Oplock level values used in oplock break operations.
+/// Oplock level values, used in CREATE requests and responses and in oplock
+/// break operations.
 ///
-/// Reference: MS-SMB2 2.2.23.1
+/// Oplock break messages use only `None`, `II` and `Exclusive`; `Batch` and
+/// `Lease` are valid only in CREATE.
+///
+/// Reference: MS-SMB2 2.2.13, 2.2.14, 2.2.23.1, 2.2.24.1, 2.2.25.1
 #[smb_message_binrw]
 #[brw(repr(u8))]
 pub enum OplockLevel {
-    /// No oplock is available.
+    /// No oplock (`SMB2_OPLOCK_LEVEL_NONE`).
     None = 0,
-    /// A level II oplock is available.
+    /// A level II oplock (`SMB2_OPLOCK_LEVEL_II`).
     II = 1,
-    /// Exclusive oplock is available.
+    /// An exclusive oplock (`SMB2_OPLOCK_LEVEL_EXCLUSIVE`).
     Exclusive = 0x08,
+    /// A batch oplock (`SMB2_OPLOCK_LEVEL_BATCH`); CREATE only.
+    Batch = 0x09,
+    /// A lease (`SMB2_OPLOCK_LEVEL_LEASE`); CREATE only. The CREATE carries a
+    /// lease create context.
+    Lease = 0xFF,
 }
 
 /// Lease state bitfield representing different types of caching permissions.
