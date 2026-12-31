@@ -450,6 +450,17 @@ pub(crate) mod tests {
         )
     }
 
+    /// A disk tree on `upstream` that is already disconnected, so dropping it sends nothing.
+    pub(crate) fn tree_for_test(
+        upstream: &Upstream,
+        conn_info: &std::sync::Arc<crate::connection::connection_info::ConnectionInfo>,
+    ) -> Tree {
+        Tree {
+            handler: handler_for_test(upstream),
+            conn_info: conn_info.clone(),
+        }
+    }
+
     /// MS-SMB2 3.2.4.2.4: only an authenticated, unencrypted session on 3.1.1 must sign,
     /// in every signing mode.
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]

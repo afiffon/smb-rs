@@ -31,6 +31,11 @@ pub struct ClientConfig {
     ///
     /// - If this is set to `false`, the client might return [`Status::PathNotCovered`][smb_msg::Status::PathNotCovered] errors
     ///   when trying to access DFS paths, instead of automatically resolving them.
+    /// - When it resolves a referral, the client connects to the target server that the DFS
+    ///   server names, and authenticates there with the user name and password that
+    ///   connected the DFS root share. Enable this only for DFS servers you trust with
+    ///   those credentials. A target share that is already connected with other
+    ///   credentials is not used.
     #[getset(get_copy = "pub")]
     pub(crate) dfs: bool,
 

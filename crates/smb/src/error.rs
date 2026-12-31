@@ -315,6 +315,11 @@ pub enum Error {
     UnsupportedOperation(String),
     #[error("Unable to perform DFS resolution: {0}")]
     DfsError(UncPath),
+    /// The share is already connected with another identity. A share connection is never
+    /// reused for different credentials (MS-SMB2 3.2.4.2); Windows fails the same way
+    /// with `ERROR_SESSION_CREDENTIAL_CONFLICT`.
+    #[error("Share {0} is already connected with different credentials")]
+    CredentialConflict(UncPath),
     #[error("Not found: {0}")]
     NotFound(String),
 

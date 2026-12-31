@@ -419,3 +419,37 @@ impl Drop for SessionMessageHandler {
         }
     }
 }
+
+#[cfg(test)]
+#[maybe_async]
+impl Session {
+    /// A session that was never set up, on a connection with no worker, for tests that
+    /// never send.
+    pub(crate) async fn for_test(session_id: u64) -> Session {
+        use crate::connection::transformer::tests::conn_info;
+        const FIRST_CHANNEL_ID: u32 = 1;
+        let info = Arc::new(conn_info(SigningMode::Disabled));
+        let session_info = Arc::new(RwLock::new(SessionInfo::new(session_id)));
+        let setup = Arc::new(RwLock::new(SessionAndChannel::new(
+            session_id,
+            session_info,
+        )));
+        let upstream = crate::connection::tests::handler_without_worker();
+        let primary_channel =
+            Channel::for_test(FIRST_CHANNEL_ID, &upstream, &info, &setup, session_id);
+        let session_handler =
+            HandlerReference::new(SessionMessageHandler::new(primary_channel.handler.clone()));
+        Session {
+            primary_channel,
+            alt_channels: Default::default(),
+            channel_counter: AtomicU32::new(FIRST_CHANNEL_ID + 1),
+            session_handler,
+        }
+    }
+
+    /// A disk tree on this session that is already disconnected, so dropping it sends
+    /// nothing.
+    pub(crate) fn tree_for_test(&self) -> Tree {
+        crate::tree::tests::tree_for_test(&self.session_handler, &self.primary_channel.conn_info)
+    }
+}
