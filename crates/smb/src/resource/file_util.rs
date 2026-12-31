@@ -183,7 +183,9 @@ mod impls {
                 .await
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
             writer.seek(std::io::SeekFrom::Start(offset)).await?;
-            Ok(writer.write(buf).await?)
+            writer.write_all(buf).await?;
+            writer.flush().await?;
+            Ok(buf.len())
         }
     }
 
@@ -212,6 +214,73 @@ mod impls {
 
 #[cfg(feature = "std-fs-impls")]
 pub use impls::*;
+
+/// Fills `buf` from `offset`, reading again after a short read.
+///
+/// A read of zero bytes before `buf` is full is an unexpected EOF, and a read
+/// that reports more than it was asked for is [`crate::Error::InvalidReadCount`].
+#[maybe_async]
+async fn _read_exact_at<F: ReadAtChannel + ?Sized>(
+    from: &F,
+    buf: &mut [u8],
+    offset: u64,
+    channel: Option<u32>,
+) -> crate::Result<()> {
+    let mut done = 0;
+    while done < buf.len() {
+        let requested = buf.len() - done;
+        let read = from
+            .read_at_channel(&mut buf[done..], offset + done as u64, channel)
+            .await?;
+        if read > requested {
+            return Err(crate::Error::InvalidReadCount { read, requested });
+        }
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Source reached EOF before the planned copy length",
+            )
+            .into());
+        }
+        done += read;
+    }
+    Ok(())
+}
+
+/// Writes all of `buf` at `offset`, writing again after a short write.
+///
+/// A write of zero bytes is an error, as in [`std::io::Write::write_all`], and a
+/// write that reports more than it was given is [`crate::Error::InvalidWriteCount`].
+#[maybe_async]
+async fn _write_all_at<T: WriteAtChannel + ?Sized>(
+    to: &T,
+    buf: &[u8],
+    offset: u64,
+    channel: Option<u32>,
+) -> crate::Result<()> {
+    let mut done = 0;
+    while done < buf.len() {
+        let requested = buf.len() - done;
+        let written = to
+            .write_at_channel(&buf[done..], offset + done as u64, channel)
+            .await?;
+        if written > requested {
+            return Err(crate::Error::InvalidWriteCount {
+                written: u32::try_from(written).unwrap_or(u32::MAX),
+                requested,
+            });
+        }
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "Destination wrote zero bytes",
+            )
+            .into());
+        }
+        done += written;
+    }
+    Ok(())
+}
 
 #[cfg(not(feature = "single_threaded"))]
 mod copy {
@@ -521,30 +590,9 @@ mod copy {
             } as usize;
 
             let offset = current_block * state.max_chunk_size;
-            let bytes_read = from
-                .read_at_channel(&mut curr_chunk[..chunk_size], offset, channel_id)
-                .await?;
-            if bytes_read > chunk_size {
-                return Err(crate::Error::InvalidReadCount {
-                    read: bytes_read,
-                    requested: chunk_size,
-                });
-            }
-            if bytes_read == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "Source reached EOF before the planned copy length",
-                )
-                .into());
-            }
-            if bytes_read < chunk_size {
-                log::warn!(
-                    "Task {task_id}@{channel_id:?}: Read less bytes than expected. File might be corrupt. Expected: {chunk_size}: {bytes_read}"
-                );
-            }
-            let valid_chunk_end = bytes_read;
-            to.write_at_channel(&curr_chunk[..valid_chunk_end], offset, channel_id)
-                .await?;
+            let chunk = &mut curr_chunk[..chunk_size];
+            _read_exact_at(&*from, chunk, offset, channel_id).await?;
+            _write_all_at(&*to, chunk, offset, channel_id).await?;
         }
         log::debug!("Copy task {task_id}@{channel_id:?} completed",);
         Ok(())
@@ -606,28 +654,10 @@ mod copy {
             } else {
                 curr_chunk.len()
             };
-            let bytes_read =
-                from.read_at_channel(&mut curr_chunk[..chunk_size], offset, channel)?;
-            if bytes_read > chunk_size {
-                return Err(crate::Error::InvalidReadCount {
-                    read: bytes_read,
-                    requested: chunk_size,
-                });
-            }
-            if bytes_read == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "Source reached EOF before the planned copy length",
-                )
-                .into());
-            }
-            if bytes_read < chunk_size {
-                log::warn!(
-                    "Read less bytes than expected. File might be corrupt. Expected: {chunk_size}: {bytes_read}"
-                );
-            }
-            to.write_at(&curr_chunk[..bytes_read], offset)?;
-            offset += bytes_read as u64;
+            let chunk = &mut curr_chunk[..chunk_size];
+            _read_exact_at(&from, chunk, offset, channel)?;
+            _write_all_at(&to, chunk, offset, channel)?;
+            offset += chunk_size as u64;
             if let Some(callback) = progress_callback {
                 callback(offset);
             }
@@ -643,33 +673,62 @@ mod tests {
     // Not `super::*`: it brings in `maybe_async::test`, which clashes with `#[test]`.
     use super::{GetLen, ReadAtChannel, SetLen, WriteAtChannel, block_copy};
     use maybe_async::maybe_async;
+    use std::sync::{Arc, Mutex};
 
-    /// Two full chunks, so every read asks for the whole chunk buffer.
-    const SOURCE_LEN: u64 = 2 * 2u64.pow(16);
+    /// Two and a half chunks, so the copy has full chunks and a partial last one.
+    const SOURCE_LEN: u64 = 5 * 2u64.pow(15);
 
-    /// A source of zeros. With `overread`, it reports reading twice the
-    /// buffer it was given, breaking the `ReadAtChannel` contract. With
-    /// `panic`, every read panics.
-    struct Source {
-        overread: bool,
-        panic: bool,
+    /// The source's content: each byte depends on its offset, so a gap or a
+    /// shifted chunk shows in the copy.
+    fn source_byte(offset: u64) -> u8 {
+        (offset % 251) as u8
     }
+
+    /// How a test source or sink misbehaves.
+    #[derive(Clone, Copy, Default)]
+    struct Faults {
+        /// Report twice the buffer's length (breaks the trait's contract).
+        over: bool,
+        /// Handle at most half of the buffer per call (a legal short read or write).
+        short: bool,
+        /// Report zero bytes.
+        zero: bool,
+        /// Panic (source) or fail (sink) on every call.
+        fail: bool,
+    }
+
+    impl Faults {
+        /// The count a call on a `len`-byte buffer reports.
+        fn count(&self, len: usize) -> usize {
+            if self.over {
+                len * 2
+            } else if self.zero {
+                0
+            } else if self.short {
+                len.div_ceil(2)
+            } else {
+                len
+            }
+        }
+    }
+
+    struct Source(Faults);
 
     impl ReadAtChannel for Source {
         #[maybe_async]
         async fn read_at_channel(
             &self,
             buf: &mut [u8],
-            _offset: u64,
+            offset: u64,
             _channel: Option<u32>,
         ) -> crate::Result<usize> {
-            assert!(!self.panic, "test source read panicked");
-            buf.fill(0);
-            Ok(if self.overread {
-                buf.len() * 2
-            } else {
-                buf.len()
-            })
+            assert!(!self.0.fail, "test source read panicked");
+            let count = self.0.count(buf.len());
+            let filled = count.min(buf.len());
+            for (i, b) in buf[..filled].iter_mut().enumerate() {
+                *b = source_byte(offset + i as u64);
+            }
+            Ok(count)
         }
     }
 
@@ -680,9 +739,19 @@ mod tests {
         }
     }
 
-    /// A destination whose writes all fail when `fail` is set.
+    /// A destination that keeps what it is given in `data`.
     struct Sink {
-        fail: bool,
+        faults: Faults,
+        data: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Sink {
+        fn new(faults: Faults) -> Self {
+            Self {
+                faults,
+                data: Default::default(),
+            }
+        }
     }
 
     impl WriteAtChannel for Sink {
@@ -690,42 +759,53 @@ mod tests {
         async fn write_at_channel(
             &self,
             buf: &[u8],
-            _offset: u64,
+            offset: u64,
             _channel: Option<u32>,
         ) -> crate::Result<usize> {
-            if self.fail {
-                Err(crate::Error::InvalidState("test sink write failed".into()))
-            } else {
-                Ok(buf.len())
+            if self.faults.fail {
+                return Err(crate::Error::InvalidState("test sink write failed".into()));
             }
+            let count = self.faults.count(buf.len());
+            let stored = count.min(buf.len());
+            let offset = offset as usize;
+            self.data.lock().unwrap()[offset..offset + stored].copy_from_slice(&buf[..stored]);
+            Ok(count)
         }
     }
 
     impl SetLen for Sink {
         #[maybe_async]
-        async fn set_len(&self, _len: u64) -> crate::Result<()> {
+        async fn set_len(&self, len: u64) -> crate::Result<()> {
+            self.data.lock().unwrap().resize(len as usize, 0);
             Ok(())
         }
     }
 
+    /// Copies a `Source` with `from` faults to a `Sink` with `to` faults, and
+    /// returns the result with what the sink holds afterwards.
     #[maybe_async]
-    async fn run_copy(from: Source, to: Sink) -> crate::Result<()> {
+    async fn run_copy(from: Faults, to: Faults) -> (crate::Result<()>, Vec<u8>) {
+        let sink = Sink::new(to);
+        let data = sink.data.clone();
         #[cfg(not(feature = "single_threaded"))]
-        return block_copy(from, to, 0).await;
+        let result = block_copy(Source(from), sink, 0).await;
         #[cfg(feature = "single_threaded")]
-        return block_copy(from, to);
+        let result = block_copy(Source(from), sink);
+        let data = data.lock().unwrap().clone();
+        (result, data)
+    }
+
+    fn expected_copy() -> Vec<u8> {
+        (0..SOURCE_LEN).map(source_byte).collect()
     }
 
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn test_block_copy_write_error_fails_copy() {
-        let result = run_copy(
-            Source {
-                overread: false,
-                panic: false,
-            },
-            Sink { fail: true },
-        )
-        .await;
+        let to = Faults {
+            fail: true,
+            ..Default::default()
+        };
+        let (result, _) = run_copy(Faults::default(), to).await;
         assert!(
             matches!(result, Err(crate::Error::InvalidState(ref m)) if m == "test sink write failed"),
             "expected the sink's write error, got {result:?}"
@@ -734,14 +814,11 @@ mod tests {
 
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn test_block_copy_source_overread_is_error() {
-        let result = run_copy(
-            Source {
-                overread: true,
-                panic: false,
-            },
-            Sink { fail: false },
-        )
-        .await;
+        let from = Faults {
+            over: true,
+            ..Default::default()
+        };
+        let (result, _) = run_copy(from, Faults::default()).await;
         assert!(
             matches!(
                 result,
@@ -752,16 +829,53 @@ mod tests {
     }
 
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
-    async fn test_block_copy_succeeds() {
-        run_copy(
-            Source {
-                overread: false,
-                panic: false,
-            },
-            Sink { fail: false },
-        )
-        .await
-        .unwrap();
+    async fn test_block_copy_sink_overwrite_is_error() {
+        let to = Faults {
+            over: true,
+            ..Default::default()
+        };
+        let (result, _) = run_copy(Faults::default(), to).await;
+        assert!(
+            matches!(
+                result,
+                Err(crate::Error::InvalidWriteCount { written, requested })
+                    if written as usize == 2 * requested
+            ),
+            "expected InvalidWriteCount, got {result:?}"
+        );
+    }
+
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_block_copy_zero_write_is_error() {
+        let to = Faults {
+            zero: true,
+            ..Default::default()
+        };
+        let (result, _) = run_copy(Faults::default(), to).await;
+        assert!(
+            matches!(result, Err(crate::Error::IoError(ref e)) if e.kind() == std::io::ErrorKind::WriteZero),
+            "expected a WriteZero I/O error, got {result:?}"
+        );
+    }
+
+    /// Short reads and short writes are legal: the copy retries until each
+    /// chunk is complete, so the destination matches the source.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_block_copy_short_reads_and_writes() {
+        let short = Faults {
+            short: true,
+            ..Default::default()
+        };
+        for (from, to) in [
+            (Faults::default(), Faults::default()),
+            (short, Faults::default()),
+            (Faults::default(), short),
+            (short, short),
+        ] {
+            let (result, data) = run_copy(from, to).await;
+            result.unwrap();
+            assert!(data == expected_copy(), "the copy differs from the source");
+        }
     }
 
     /// A panic in a copy task or thread is an error, not a panic in the
@@ -770,14 +884,11 @@ mod tests {
     #[cfg(not(feature = "single_threaded"))]
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn test_block_copy_worker_panic_is_error() {
-        let result = run_copy(
-            Source {
-                overread: false,
-                panic: true,
-            },
-            Sink { fail: false },
-        )
-        .await;
+        let from = Faults {
+            fail: true,
+            ..Default::default()
+        };
+        let (result, _) = run_copy(from, Faults::default()).await;
         #[cfg(feature = "async")]
         assert!(
             matches!(result, Err(crate::Error::JoinError(_))),
