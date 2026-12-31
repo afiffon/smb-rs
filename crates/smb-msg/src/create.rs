@@ -748,7 +748,6 @@ pub struct AppInstanceId {
 #[smb_request_response(size = 24)]
 pub struct AppInstanceVersion {
     reserved: u16,
-    reserved: u16,
     reserved: u32,
     /// Most significant value of the version
     pub app_instance_version_high: u64,
@@ -914,6 +913,25 @@ mod tests {
     use crate::*;
 
     use super::*;
+
+    /// MS-SMB2 SMB2_CREATE_APP_INSTANCE_VERSION: StructureSize (2), Reserved (2),
+    /// Padding (4), AppInstanceVersionHigh (8), AppInstanceVersionLow (8) = 24 bytes.
+    #[test]
+    fn app_instance_version_layout() {
+        let mut cursor = Cursor::new(Vec::new());
+        binrw::BinWrite::write_le(
+            &AppInstanceVersion {
+                app_instance_version_high: 0x1122334455667788,
+                app_instance_version_low: 0x99aabbccddeeff00,
+            },
+            &mut cursor,
+        )
+        .unwrap();
+        let mut expected = vec![24, 0, 0, 0, 0, 0, 0, 0];
+        expected.extend_from_slice(&0x1122334455667788u64.to_le_bytes());
+        expected.extend_from_slice(&0x99aabbccddeeff00u64.to_le_bytes());
+        assert_eq!(cursor.into_inner(), expected);
+    }
 
     /// `From<[u8; 16]>` and `From<Guid>` split the bytes the way binrw reads a
     /// FileId off the wire.

@@ -227,10 +227,10 @@ pub struct FileSystemControlFlags {
     /// the FILE_VC_QUOTA_ENFORCE flag is ignored.
     /// This flag will be ignored if a client attempts to set it.
     pub quota_enforce: bool,
-    /// Content indexing is disabled.
-    pub content_indexing_disabled: bool,
     #[skip]
     __: bool,
+    /// Content indexing is disabled (`FILE_VC_CONTENT_INDEX_DISABLED`, 0x8).
+    pub content_indexing_disabled: bool,
 
     /// An event log entry will be created when the user exceeds his or her assigned quota warning threshold.
     pub log_quota_threshold: bool,
@@ -371,6 +371,15 @@ pub struct FileFsVolumeInformation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MS-FSCC 2.5.2: FILE_VC_CONTENT_INDEX_DISABLED is 0x8, FILE_VC_LOG_QUOTA_THRESHOLD 0x10.
+    #[test]
+    fn file_system_control_flags_values() {
+        let flags = FileSystemControlFlags::new().with_content_indexing_disabled(true);
+        assert_eq!(flags.into_bytes(), 0x8u32.to_le_bytes());
+        let flags = FileSystemControlFlags::new().with_log_quota_threshold(true);
+        assert_eq!(flags.into_bytes(), 0x10u32.to_le_bytes());
+    }
     use smb_dtyp::make_guid;
     use smb_tests::*;
     use time::macros::datetime;

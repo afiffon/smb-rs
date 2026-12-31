@@ -68,7 +68,7 @@ pub enum OplockLevel {
     /// A level II oplock is available.
     II = 1,
     /// Exclusive oplock is available.
-    Exclusive = 2,
+    Exclusive = 0x08,
 }
 
 /// Lease state bitfield representing different types of caching permissions.
@@ -134,6 +134,14 @@ mod tests {
     use crate::*;
 
     use super::*;
+
+    /// MS-SMB2 2.2.23.1, 2.2.24.1: NONE 0x00, II 0x01, EXCLUSIVE 0x08.
+    #[test]
+    fn oplock_level_values() {
+        assert_eq!(OplockLevel::None as u8, 0x00);
+        assert_eq!(OplockLevel::II as u8, 0x01);
+        assert_eq!(OplockLevel::Exclusive as u8, 0x08);
+    }
 
     test_binrw_response! {
         struct LeaseBreakNotify {

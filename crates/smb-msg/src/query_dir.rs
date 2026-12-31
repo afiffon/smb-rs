@@ -77,10 +77,13 @@ pub struct QueryDirectoryFlags {
     pub return_single_entry: bool,
     /// The server is requested to return entries beginning at the byte number specified by FileIndex.
     pub index_specified: bool,
-    /// The server is requested to restart the enumeration from the beginning, and the search pattern is to be changed.
+    #[skip]
+    __: bool,
+    /// The server is requested to restart the enumeration from the beginning, and the search pattern
+    /// is to be changed (`SMB2_REOPEN`, 0x10).
     pub reopen: bool,
     #[skip]
-    __: B4,
+    __: B3,
 }
 
 /// SMB2 QUERY_DIRECTORY Response packet containing directory enumeration results.
@@ -135,6 +138,22 @@ mod tests {
     use time::macros::datetime;
 
     use super::*;
+
+    /// MS-SMB2 2.2.33: RESTART_SCANS 0x1, RETURN_SINGLE_ENTRY 0x2, INDEX_SPECIFIED 0x4, REOPEN 0x10.
+    #[test]
+    fn query_directory_flags_values() {
+        for (flags, value) in [
+            (QueryDirectoryFlags::new().with_restart_scans(true), 0x1u8),
+            (
+                QueryDirectoryFlags::new().with_return_single_entry(true),
+                0x2,
+            ),
+            (QueryDirectoryFlags::new().with_index_specified(true), 0x4),
+            (QueryDirectoryFlags::new().with_reopen(true), 0x10),
+        ] {
+            assert_eq!(flags.into_bytes(), [value]);
+        }
+    }
     #[cfg(feature = "client")]
     #[test]
     fn search_pattern_offset_and_length_agree() {

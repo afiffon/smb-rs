@@ -221,10 +221,11 @@ pub struct WriteResponse {
 /// Reference: MS-SMB2 2.2.21
 #[smb_dtyp::mbitfield]
 pub struct WriteFlags {
-    /// Bypass cache and write directly to disk.
-    pub write_unbuffered: bool,
-    /// Ensure data is written to persistent storage before response.
+    /// Ensure data is written to persistent storage before response
+    /// (`SMB2_WRITEFLAG_WRITE_THROUGH`, 0x1).
     pub write_through: bool,
+    /// Bypass cache and write directly to disk (`SMB2_WRITEFLAG_WRITE_UNBUFFERED`, 0x2).
+    pub write_unbuffered: bool,
     #[skip]
     __: B30,
 }
@@ -234,6 +235,19 @@ mod tests {
     use crate::*;
 
     use super::*;
+
+    /// MS-SMB2 2.2.21: WRITE_THROUGH is 0x1, WRITE_UNBUFFERED is 0x2.
+    #[test]
+    fn write_flags_values() {
+        assert_eq!(
+            WriteFlags::new().with_write_through(true).into_bytes(),
+            1u32.to_le_bytes()
+        );
+        assert_eq!(
+            WriteFlags::new().with_write_unbuffered(true).into_bytes(),
+            2u32.to_le_bytes()
+        );
+    }
 
     test_binrw_request! {
         struct FlushRequest {

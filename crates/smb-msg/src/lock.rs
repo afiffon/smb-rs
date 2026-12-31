@@ -67,11 +67,13 @@ pub struct LockFlag {
     pub exclusive: bool,
     /// Range must be unlocked from a previous lock. Unlock range must be identical to lock range.
     pub unlock: bool,
+    #[skip]
+    __: bool,
     /// Lock operation must fail immediately if it conflicts with an existing lock,
-    /// instead of waiting for the range to become available.
+    /// instead of waiting for the range to become available (`SMB2_LOCKFLAG_FAIL_IMMEDIATELY`, 0x10).
     pub fail_immediately: bool,
     #[skip]
-    __: B28,
+    __: B27,
 }
 
 /// SMB2 LOCK Response packet sent by the server in response to an SMB2 LOCK Request.
@@ -85,6 +87,18 @@ pub struct LockResponse {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
-    // TODO: tests
+    /// MS-SMB2 2.2.26.1: SHARED 0x1, EXCLUSIVE 0x2, UNLOCK 0x4, FAIL_IMMEDIATELY 0x10.
+    #[test]
+    fn lock_flag_values() {
+        for (flags, value) in [
+            (LockFlag::new().with_shared(true), 0x1u32),
+            (LockFlag::new().with_exclusive(true), 0x2),
+            (LockFlag::new().with_unlock(true), 0x4),
+            (LockFlag::new().with_fail_immediately(true), 0x10),
+        ] {
+            assert_eq!(flags.into_bytes(), value.to_le_bytes());
+        }
+    }
 }
