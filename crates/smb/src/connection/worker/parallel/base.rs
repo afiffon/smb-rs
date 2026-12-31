@@ -10,7 +10,7 @@ use smb_transport::{IoVec, SmbTransport, SmbTransportWrite, TransportError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, PoisonError},
 };
 
@@ -74,9 +74,9 @@ where
     T: MultiWorkerBackend,
     T::AwaitingNotifier: std::fmt::Debug,
 {
-    /// The message IDs of requests whose caller hasn't finished or given up. A response to
-    /// any other ID is dropped when it arrives.
-    pub in_flight: HashSet<u64>,
+    /// The message IDs of requests whose caller hasn't finished or given up, with the
+    /// session ID each was sent on. A response to any other ID is dropped when it arrives.
+    pub in_flight: HashMap<u64, u64>,
     /// Stores the awaiting tasks that are waiting for a specific message ID.
     pub awaiting: HashMap<u64, T::AwaitingNotifier>,
     /// Stores the pending messages, waiting to be receive()-d.
@@ -90,7 +90,7 @@ where
 {
     fn new() -> Self {
         Self {
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
             awaiting: HashMap::new(),
             pending: HashMap::new(),
         }
@@ -114,8 +114,12 @@ where
     T: MultiWorkerBackend,
     T::AwaitingNotifier: std::fmt::Debug,
 {
-    fn new(state: &Arc<std::sync::Mutex<WorkerAwaitState<T>>>, msg_id: u64) -> crate::Result<Self> {
-        state.lock()?.in_flight.insert(msg_id);
+    fn new(
+        state: &Arc<std::sync::Mutex<WorkerAwaitState<T>>>,
+        msg_id: u64,
+        session_id: u64,
+    ) -> crate::Result<Self> {
+        state.lock()?.in_flight.insert(msg_id, session_id);
         Ok(Self {
             state: Arc::clone(state),
             msg_id,
@@ -238,7 +242,7 @@ where
                 log::trace!("Waking up awaiting task for key {msg_id}.");
                 T::send_notify(tx, msg)?;
             }
-            None if !state.in_flight.contains(&msg_id) => {
+            None if !state.in_flight.contains_key(&msg_id) => {
                 log::debug!("Dropping a response nobody waits for: {msg_id}.");
             }
             None => {
@@ -389,10 +393,11 @@ where
         let return_raw_data = msg.return_raw_data;
 
         let id = msg.message.header.message_id;
+        let session_id = msg.message.header.session_id;
         // A CANCEL carries the ID of the request it cancels, and gets no response of its own.
         let in_flight = match msg.message.content.as_cancel() {
             Ok(_) => None,
-            Err(_) => Some(InFlightRequest::new(&self.state, id)?),
+            Err(_) => Some(InFlightRequest::new(&self.state, id, session_id)?),
         };
         let message = { self.transformer.transform_outgoing(msg).await? };
 
@@ -416,6 +421,32 @@ where
             Some(in_flight) => result.with_in_flight(Box::new(in_flight)),
             None => result,
         })
+    }
+
+    async fn fail_session_requests(&self, session_id: u64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let ended: Vec<u64> = state
+            .in_flight
+            .iter()
+            .filter(|&(_, &request_session)| request_session == session_id)
+            .map(|(&msg_id, _)| msg_id)
+            .collect();
+        for msg_id in ended {
+            // No longer in flight: a response that arrives for it is dropped.
+            state.in_flight.remove(&msg_id);
+            let error = Error::InvalidState(format!("Session {session_id:#x} has ended"));
+            match state.awaiting.remove(&msg_id) {
+                Some(tx) => {
+                    if let Err(e) = T::send_notify(tx, Err(error)) {
+                        log::debug!("Waiter for message {msg_id} already gone: {e}");
+                    }
+                }
+                // Not waiting yet: its `receive_next` returns the error.
+                None => {
+                    state.pending.insert(msg_id, Err(error));
+                }
+            }
+        }
     }
 
     async fn receive_next<'a>(

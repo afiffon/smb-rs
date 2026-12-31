@@ -14,8 +14,8 @@ use crate::{
     connection::ConnectionMessageHandler,
     crypto::KeyToDerive,
     msg_handler::{
-        HandlerReference, IncomingMessage, MessageHandler, OutgoingMessage, ReceiveOptions,
-        SendMessageResult, UNSOLICITED_MESSAGE_ID,
+        HandlerReference, IncomingMessage, MessageForm, MessageHandler, OutgoingMessage,
+        ReceiveOptions, SendMessageResult, UNSOLICITED_MESSAGE_ID,
     },
     sync_helpers::*,
     tree::Tree,
@@ -39,6 +39,7 @@ pub use channel::*;
 pub use encryptor_decryptor::{MessageDecryptor, MessageEncryptor};
 
 pub use signer::MessageSigner;
+pub(crate) use state::SessionProtection;
 pub use state::{ChannelInfo, SessionInfo};
 
 use setup::*;
@@ -219,6 +220,11 @@ pub struct SessionAndChannel {
 
     pub session: Arc<RwLock<SessionInfo>>,
     pub channel: Option<ChannelInfo>,
+
+    /// Whether this is the state of a session binding that hasn't completed yet: its
+    /// session is ready, but it still receives SESSION_SETUP responses, which are signed
+    /// and not encrypted (see `ChannelMessageHandler::_verify_protection`).
+    pub(crate) binding: bool,
 }
 
 impl SessionAndChannel {
@@ -227,6 +233,7 @@ impl SessionAndChannel {
             session_id,
             session,
             channel: None,
+            binding: false,
         }
     }
 
@@ -296,6 +303,13 @@ impl SessionMessageHandler {
             .write()
             .await?
             .invalidate();
+        // Its requests still waiting for a response will accept none: release them.
+        self.primary_channel.fail_pending_requests().await?;
+        for (channel_id, handler) in self.channel_handlers.read().await?.iter() {
+            if *channel_id != self.primary_channel_id {
+                handler.fail_pending_requests().await?;
+            }
+        }
 
         Ok(())
     }

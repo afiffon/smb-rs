@@ -43,6 +43,15 @@ pub trait Worker: Sized + std::fmt::Debug {
     /// needs it.
     async fn disconnect_on(&self, violation: SecurityViolation);
 
+    /// Fails every request of session `session_id` that is still waiting for its response,
+    /// with [`Error::InvalidState`]: the session ended (logged off, or closed by the
+    /// server), so it accepts none of them. A response that arrives for them later is
+    /// dropped.
+    ///
+    /// `SingleWorker` has nothing to do: its one caller receives while it holds the
+    /// connection, so no request of the session can be waiting meanwhile.
+    async fn fail_session_requests(&self, _session_id: u64) {}
+
     /// Handles a [`SecurityViolation`] found above the worker, in a session (for example an
     /// unsigned message on a session that requires signing), and returns the error for the
     /// caller. Drops the connection first if the violation should end it (see
