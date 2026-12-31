@@ -83,6 +83,49 @@ pub fn read_bytes_exact(n: u64) -> BinResult<Vec<u8>> {
     Ok(data)
 }
 
+/// Reads and drops the bytes from the current position up to the absolute
+/// position `end`, for a structure whose size field is larger than its
+/// contents. With `zero`, those bytes must all be zero.
+///
+/// Fails if the stream ends before `end`, or is already past it.
+///
+/// ```ignore
+/// #[br(parse_with = read_padding_to, args(start + u64::from(size), true))]
+/// _padding: (),
+/// ```
+#[binrw::parser(reader)]
+pub fn read_padding_to(end: u64, zero: bool) -> BinResult<()> {
+    let pos = reader.stream_position()?;
+    let Some(len) = end.checked_sub(pos) else {
+        return Err(binrw::Error::AssertFail {
+            pos,
+            message: format!("the structure ends at {end}, but its contents end at {pos}"),
+        });
+    };
+    let mut padding =
+        Vec::with_capacity(usize::try_from(len).map_or(PREALLOC_LIMIT, |n| n.min(PREALLOC_LIMIT)));
+    let read = reader.take(len).read_to_end(&mut padding)?;
+    if read as u64 != len {
+        return Err(binrw::Error::AssertFail {
+            pos,
+            message: format!(
+                "the structure ends at {end}, but the stream ends at {}",
+                pos + read as u64
+            ),
+        });
+    }
+    if zero && let Some(i) = padding.iter().position(|&b| b != 0) {
+        return Err(binrw::Error::AssertFail {
+            pos: pos + i as u64,
+            message: format!(
+                "the {len} bytes between the contents and the end of the structure must be zero, found {:#04x}",
+                padding[i]
+            ),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod test {
     use std::io::Cursor;
@@ -187,5 +230,25 @@ mod test {
         let mut reader = Cursor::new(&data_without);
         let parsed = TestBinReadIfHasData::read_le(&mut reader).unwrap();
         assert_eq!(parsed, TestBinReadIfHasData { val1: None });
+    }
+
+    fn padding_to(bytes: &[u8], start: u64, end: u64, zero: bool) -> BinResult<u64> {
+        let mut reader = Cursor::new(bytes);
+        reader.set_position(start);
+        read_padding_to(&mut reader, Endian::Little, (end, zero))?;
+        Ok(reader.position())
+    }
+
+    #[test]
+    fn read_padding_to_cases() {
+        // Reads up to `end`.
+        assert_eq!(padding_to(&[1, 0, 0, 2], 1, 3, true).unwrap(), 3);
+        assert_eq!(padding_to(&[1, 0], 1, 1, true).unwrap(), 1);
+        // Non-zero bytes fail only when they must be zero.
+        assert!(padding_to(&[0, 5, 0], 0, 3, true).is_err());
+        assert_eq!(padding_to(&[0, 5, 0], 0, 3, false).unwrap(), 3);
+        // `end` past the stream, or before the position.
+        assert!(padding_to(&[0, 0], 0, 3, false).is_err());
+        assert!(padding_to(&[0, 0], 2, 1, false).is_err());
     }
 }

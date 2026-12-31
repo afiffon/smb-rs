@@ -1,5 +1,6 @@
 //! MS-DTYP 2.4.5: ACL
 
+use binrw::io::TakeSeekExt;
 use binrw::prelude::*;
 
 use crate::binrw_util::prelude::*;
@@ -9,6 +10,9 @@ use super::ACE;
 #[binrw::binrw]
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct ACL {
+    #[bw(calc = PosMarker::default())]
+    #[br(temp)]
+    _acl_begin: PosMarker<()>,
     pub acl_revision: AclRevision,
     #[bw(calc = 0)]
     #[br(temp)]
@@ -16,8 +20,10 @@ pub struct ACL {
     sbz1: u8,
     #[bw(calc = PosMarker::default())]
     #[br(temp)]
+    // MS-DTYP 2.4.5: AclSize includes the ACL header.
+    #[br(assert(_acl_size.value as u64 >= Self::HEADER_SIZE, "AclSize {} is smaller than the ACL header ({} bytes)", _acl_size.value, Self::HEADER_SIZE))]
     _acl_size: PosMarker<u16>,
-    #[bw(calc = ace.len() as u16)]
+    #[bw(try_calc = u16::try_from(ace.len()))]
     #[br(temp)]
     ace_count: u16,
     #[bw(calc = 0)]
@@ -25,9 +31,17 @@ pub struct ACL {
     #[br(assert(sbz2 == 0))]
     sbz2: u16,
 
+    // The ACEs must fit in AclSize.
     #[br(count = ace_count)]
+    #[br(map_stream = |s| s.take_seek(_acl_size.value as u64 - Self::HEADER_SIZE))]
     #[bw(write_with = PosMarker::write_size_plus, args(&_acl_size, Self::HEADER_SIZE))]
     pub ace: Vec<ACE>,
+    // AclSize may leave free space after the last ACE; it holds no ACEs, so
+    // it is skipped whatever it holds. Writing leaves none.
+    #[bw(calc = ())]
+    #[br(temp)]
+    #[br(parse_with = read_padding_to, args(_acl_begin.pos.get().copied().unwrap_or_default() + _acl_size.value as u64, false))]
+    _free_space: (),
 }
 
 impl ACL {
