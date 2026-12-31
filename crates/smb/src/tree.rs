@@ -439,6 +439,29 @@ pub(crate) mod tests {
     };
     use smb_msg::{Dialect, SessionFlags, ShareFlags, ShareType};
 
+    /// A connected disk tree with id `tree_id` on `upstream`.
+    pub(crate) fn tree_for_test(upstream: &Upstream, tree_id: u32) -> Tree {
+        Tree {
+            handler: TreeMessageHandler::new(
+                upstream,
+                tree_id,
+                "test".into(),
+                TreeConnectInfo {
+                    share_type: ShareType::Disk,
+                    share_flags: ShareFlags::new(),
+                },
+            ),
+            conn_info: std::sync::Arc::new(
+                crate::connection::connection_info::tests::conn_info_for_test(Default::default()),
+            ),
+        }
+    }
+
+    /// Whether `tree` was disconnected, or a disconnect was attempted.
+    pub(crate) fn is_disconnected(tree: &Tree) -> bool {
+        tree.handler.info().is_err()
+    }
+
     /// A disk tree handler that is already disconnected, so dropping it sends nothing.
     pub(crate) fn handler_for_test(upstream: &Upstream) -> HandlerReference<TreeMessageHandler> {
         TreeMessageHandler::new(

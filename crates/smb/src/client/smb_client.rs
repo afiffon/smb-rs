@@ -118,11 +118,10 @@ impl Client {
     ///
     /// See [Drop behavior][Client#drop-behavior] for more information.
     pub async fn close(&self) -> crate::Result<()> {
-        // Close all opened shares
+        // Close all opened shares. A failure doesn't stop the teardown: the error is
+        // returned once the sessions and connections are closed too.
         let mut trees = self.share_connects.lock().await?;
-        for connected_tree in trees.values() {
-            connected_tree.tree.disconnect().await?;
-        }
+        let result = Self::_disconnect_trees(trees.values().map(|t| t.tree.as_ref())).await;
         trees.clear();
 
         let mut connections = self.connections.write().await?;
@@ -146,7 +145,21 @@ impl Client {
         }
         connections.clear();
 
-        Ok(())
+        result
+    }
+
+    /// Disconnects every tree in `trees`, also after one fails, and returns the first error.
+    async fn _disconnect_trees<'t>(trees: impl Iterator<Item = &'t Tree>) -> crate::Result<()> {
+        let mut result = Ok(());
+        for tree in trees {
+            if let Err(e) = tree.disconnect().await {
+                log::warn!("Failed to disconnect a tree while closing the client: {e}");
+                if result.is_ok() {
+                    result = Err(e);
+                }
+            }
+        }
+        result
     }
 
     /// Lists all shares on the specified server.
@@ -879,30 +892,6 @@ impl<'a> DfsResolver<'a> {
     }
 }
 
-#[cfg(test)]
-mod dfs_tests {
-    use super::DfsResolver;
-
-    /// PathConsumed counts UTF-16 units, so a char outside the BMP counts twice.
-    #[test]
-    fn test_dfs_suffix_start_counts_utf16_units() {
-        let path = "\\\\dom\\r\u{1F600}\\dir\\file";
-        let units = |s: &str| s.encode_utf16().count() * 2;
-        let root = "\\\\dom\\r\u{1F600}";
-        for (consumed, expected) in [
-            (0, Ok(0)),
-            (units(root), Ok(root.len())),
-            (units(path), Ok(path.len())),
-            // Ends inside the surrogate pair of U+1F600.
-            (units("\\\\dom\\r") + 2, Err(())),
-            (units(path) + 2, Err(())),
-        ] {
-            let result = DfsResolver::_dfs_suffix_start(path, consumed).map_err(|_| ());
-            assert_eq!(result, expected, "PathConsumed {consumed}");
-        }
-    }
-}
-
 struct MultiChannelUtils;
 impl MultiChannelUtils {
     /// Given the list of network interfaces on the client machine,
@@ -938,5 +927,64 @@ impl MultiChannelUtils {
             .collect();
 
         Ok(index_to_address)
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::Client;
+    use crate::{
+        msg_handler::HandlerReference,
+        session::{ChannelMessageHandler, SessionAndChannel, SessionInfo, SessionMessageHandler},
+        sync_helpers::RwLock,
+        tree::tests::{is_disconnected, tree_for_test},
+    };
+    use std::sync::Arc;
+
+    /// A tree that fails to disconnect doesn't keep the others connected.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_disconnect_trees_continues_after_failure() {
+        // No worker: every TREE_DISCONNECT fails to send.
+        let connection = crate::connection::tests::handler_without_worker();
+        let session_info = Arc::new(RwLock::new(SessionInfo::new(1)));
+        let setup = Arc::new(RwLock::new(SessionAndChannel::new(1, session_info)));
+        let channel = ChannelMessageHandler::make_for_setup(&setup, &connection, false)
+            .await
+            .expect("session info is readable");
+        let session =
+            HandlerReference::new(SessionMessageHandler::new(HandlerReference::new(channel)));
+        let trees = (1..=3)
+            .map(|id| tree_for_test(&session, id))
+            .collect::<Vec<_>>();
+
+        let result = Client::_disconnect_trees(trees.iter()).await;
+        assert!(result.is_err(), "the failed disconnects must be reported");
+        for (i, tree) in trees.iter().enumerate() {
+            assert!(is_disconnected(tree), "tree {i} is still connected");
+        }
+    }
+}
+
+#[cfg(test)]
+mod dfs_tests {
+    use super::DfsResolver;
+
+    /// PathConsumed counts UTF-16 units, so a char outside the BMP counts twice.
+    #[test]
+    fn test_dfs_suffix_start_counts_utf16_units() {
+        let path = "\\\\dom\\r\u{1F600}\\dir\\file";
+        let units = |s: &str| s.encode_utf16().count() * 2;
+        let root = "\\\\dom\\r\u{1F600}";
+        for (consumed, expected) in [
+            (0, Ok(0)),
+            (units(root), Ok(root.len())),
+            (units(path), Ok(path.len())),
+            // Ends inside the surrogate pair of U+1F600.
+            (units("\\\\dom\\r") + 2, Err(())),
+            (units(path) + 2, Err(())),
+        ] {
+            let result = DfsResolver::_dfs_suffix_start(path, consumed).map_err(|_| ());
+            assert_eq!(result, expected, "PathConsumed {consumed}");
+        }
     }
 }
