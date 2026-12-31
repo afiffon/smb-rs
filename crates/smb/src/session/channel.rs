@@ -291,32 +291,32 @@ impl ChannelMessageHandler {
     /// (Internal)
     ///
     /// Ends the session after the server closed it: it may not be used anymore, its
-    /// requests that wait for a response fail, and the worker forgets it.
+    /// requests that wait for a response fail, and the worker forgets it. Does nothing
+    /// for a session that already ended (a notification may arrive until the LOGOFF
+    /// response, MS-SMB2 3.2.5.20).
     async fn _invalidate(&self) -> crate::Result<()> {
-        self.session_state
-            .read()
-            .await?
-            .session
-            .write()
-            .await?
-            .invalidate();
-        self.fail_pending_requests().await?;
-        self.upstream
-            .worker()
-            .ok_or_else(|| Error::InvalidState("Worker not available!".to_string()))?
-            .session_ended(&self.session_state)
-            .await
+        {
+            let state = self.session_state.read().await?;
+            let mut session = state.session.write().await?;
+            if session.is_invalid() {
+                return Ok(());
+            }
+            session.invalidate();
+        }
+        self.end_session().await
     }
 
-    /// Fails this session's requests on this channel that still wait for a response, once
-    /// the session has ended (see [`Worker::fail_session_requests`]).
-    pub(crate) async fn fail_pending_requests(&self) -> crate::Result<()> {
-        self.upstream
+    /// Ends the session, already invalidated, on this channel's connection: its requests
+    /// there that still wait for a response fail (see [`Worker::fail_session_requests`]),
+    /// and the worker forgets it (MS-SMB2 3.2.5.4: the session is removed from
+    /// `Connection.SessionTable`).
+    pub(crate) async fn end_session(&self) -> crate::Result<()> {
+        let worker = self
+            .upstream
             .worker()
-            .ok_or_else(|| Error::InvalidState("Worker not available!".to_string()))?
-            .fail_session_requests(self.session_id)
-            .await;
-        Ok(())
+            .ok_or_else(|| Error::InvalidState("Worker not available!".to_string()))?;
+        worker.fail_session_requests(self.session_id).await;
+        worker.session_ended(&self.session_state).await
     }
 
     pub fn session_id(&self) -> u64 {
@@ -1041,8 +1041,9 @@ mod tests {
     }
 
     /// S3: when a session ends, its requests that still wait for a response fail, rather
-    /// than wait for one it would never accept (`Directory::watch` waits with no limit).
-    /// `SingleWorker` has no waiters: its one caller receives while it holds the connection.
+    /// than wait for one it would never accept (`Directory::watch` waits with no limit),
+    /// and the connection forgets the session (MS-SMB2 3.2.5.4). `SingleWorker` has no
+    /// waiters: its one caller receives while it holds the connection.
     #[cfg(all(not(feature = "single_threaded"), feature = "sign_cmac"))]
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn ended_session_releases_its_waiters() {
@@ -1069,7 +1070,9 @@ mod tests {
             .await
             .unwrap()
             .invalidate();
-        channel.fail_pending_requests().await.unwrap();
+        channel.end_session().await.unwrap();
+        let registered = has_session(worker.transformer(), 0x45).await;
+        assert!(!registered, "the ended session is still registered");
 
         let options = ReceiveOptions {
             msg_id: sent.msg_id,
@@ -1080,6 +1083,53 @@ mod tests {
         let result = channel.recvo(options).await;
         assert!(matches!(result, Err(Error::InvalidState(_))), "{result:?}");
         drop(sent);
+        worker.stop().await.ok();
+    }
+
+    /// MS-SMB2 3.2.5.4: once the LOGOFF response arrives, the session is removed from the
+    /// connection's session table. A logged-off session used to stay registered with the
+    /// transformer, which went on finding its keys for responses that name its ID.
+    #[cfg(feature = "encrypt_aes128ccm")]
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn logoff_removes_the_session_from_the_connection() {
+        use crate::connection::transformer::tests::server_encrypt;
+        use crate::connection::worker::tests::{frame, response};
+        use crate::session::SessionMessageHandler;
+        const SESSION: u64 = 0x47;
+        let info = conn_info(SigningMode::Required);
+        // The first request on a connection has MessageId 0.
+        let logoff = response(
+            Command::Logoff,
+            0,
+            SESSION,
+            smb_msg::LogoffResponse::default(),
+        );
+        let worker = start_worker(serve(vec![
+            Step::Pause(Duration::from_millis(300)),
+            Step::Write(frame(server_encrypt(&info, SESSION, message(&logoff)))),
+            Step::Pause(Duration::from_secs(10)),
+        ]))
+        .await;
+        worker.negotaite_complete(&info).await.unwrap();
+        let upstream = handler_for_test(worker.clone());
+        let session = ready_session(SESSION, SessionFlags::new().with_encrypt_data(true), &info);
+        worker.session_started(&session).await.unwrap();
+        let channel = ChannelMessageHandler::new(SESSION, 1, &upstream, &session);
+        let handler = SessionMessageHandler::new(channel);
+
+        handler.logoff().await.unwrap();
+        let ended = session
+            .read()
+            .await
+            .unwrap()
+            .session
+            .read()
+            .await
+            .unwrap()
+            .is_invalid();
+        assert!(ended, "the session is still usable");
+        let registered = has_session(worker.transformer(), SESSION).await;
+        assert!(!registered, "the logged-off session is still registered");
         worker.stop().await.ok();
     }
 

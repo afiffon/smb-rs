@@ -303,11 +303,12 @@ impl SessionMessageHandler {
             .write()
             .await?
             .invalidate();
-        // Its requests still waiting for a response will accept none: release them.
-        self.primary_channel.fail_pending_requests().await?;
+        // MS-SMB2 3.2.5.4: remove the session from every connection it has a channel on.
+        // Its requests still waiting for a response will accept none: release them too.
+        self.primary_channel.end_session().await?;
         for (channel_id, handler) in self.channel_handlers.read().await?.iter() {
             if *channel_id != self.primary_channel_id {
-                handler.fail_pending_requests().await?;
+                handler.end_session().await?;
             }
         }
 
