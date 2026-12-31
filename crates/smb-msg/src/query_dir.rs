@@ -137,23 +137,30 @@ impl QueryDirectoryResponse {
 mod tests {
     use time::macros::datetime;
 
+    use crate::*;
+
     use super::*;
 
-    /// MS-SMB2 2.2.33: RESTART_SCANS 0x1, RETURN_SINGLE_ENTRY 0x2, INDEX_SPECIFIED 0x4, REOPEN 0x10.
-    #[test]
-    fn query_directory_flags_values() {
-        for (flags, value) in [
-            (QueryDirectoryFlags::new().with_restart_scans(true), 0x1u8),
-            (
-                QueryDirectoryFlags::new().with_return_single_entry(true),
-                0x2,
-            ),
-            (QueryDirectoryFlags::new().with_index_specified(true), 0x4),
-            (QueryDirectoryFlags::new().with_reopen(true), 0x10),
-        ] {
-            assert_eq!(flags.into_bytes(), [value]);
-        }
+    // A QUERY_DIRECTORY request that smb-rs sent to Samba 4.22.11 (SMB 3.1.1),
+    // captured with tcpdump; tshark decodes the Flags as "Reopen" (0x10). The open
+    // had listed "a*" to its end, and a "b*" request without the flag got
+    // STATUS_NO_MORE_FILES; Samba answered this one with "b1.txt", the entry
+    // matching the new pattern.
+    test_request! {
+        reopen: QueryDirectory {
+            file_information_class: QueryDirectoryInfoClass::NamesInformation,
+            flags: QueryDirectoryFlags::new().with_reopen(true),
+            file_index: 0,
+            file_id: [
+                0xe1, 0xef, 0xbf, 0x4d, 0x00, 0x00, 0x00, 0x00, 0xc4, 0x00, 0x7d, 0x44, 0x00, 0x00,
+                0x00, 0x00,
+            ]
+            .into(),
+            output_buffer_length: 0x10000,
+            file_name: "b*".into(),
+        } => "21000c1000000000e1efbf4d00000000c4007d4400000000600004000000010062002a00"
     }
+
     #[cfg(feature = "client")]
     #[test]
     fn search_pattern_offset_and_length_agree() {

@@ -87,18 +87,74 @@ pub struct LockResponse {
 
 #[cfg(test)]
 mod tests {
+    use crate::*;
+
     use super::*;
 
-    /// MS-SMB2 2.2.26.1: SHARED 0x1, EXCLUSIVE 0x2, UNLOCK 0x4, FAIL_IMMEDIATELY 0x10.
-    #[test]
-    fn lock_flag_values() {
-        for (flags, value) in [
-            (LockFlag::new().with_shared(true), 0x1u32),
-            (LockFlag::new().with_exclusive(true), 0x2),
-            (LockFlag::new().with_unlock(true), 0x4),
-            (LockFlag::new().with_fail_immediately(true), 0x10),
-        ] {
-            assert_eq!(flags.into_bytes(), value.to_le_bytes());
-        }
+    const FILE_ID_A: [u8; 16] = [
+        0xfc, 0xc7, 0x65, 0x3f, 0x00, 0x00, 0x00, 0x00, 0xb3, 0xd2, 0x9d, 0x12, 0x00, 0x00, 0x00,
+        0x00,
+    ];
+    const FILE_ID_B: [u8; 16] = [
+        0x24, 0x37, 0x7b, 0x07, 0x00, 0x00, 0x00, 0x00, 0x11, 0x8d, 0x3a, 0x68, 0x00, 0x00, 0x00,
+        0x00,
+    ];
+
+    // LOCK requests that smb-rs sent to Samba 4.22.11 (SMB 3.1.1) on two opens of one
+    // file, captured with tcpdump; tshark decodes each Flags value as named below.
+    // Open A held the exclusive lock, so Samba failed open B's exclusive
+    // fail-immediately lock at once with STATUS_LOCK_NOT_GRANTED, and granted the
+    // shared one on another range.
+
+    // Flags 0x2: Exclusive.
+    test_request! {
+        exclusive: Lock {
+            lock_sequence: LockSequence::new(),
+            file_id: FILE_ID_A.into(),
+            locks: vec![LockElement {
+                offset: 0,
+                length: 100,
+                flags: LockFlag::new().with_exclusive(true),
+            }],
+        } => "3000010000000000fcc7653f00000000b3d29d1200000000000000000000000064000000000000000200000000000000"
+    }
+
+    // Flags 0x12: Exclusive, Fail Immediately.
+    test_request! {
+        exclusive_fail_immediately: Lock {
+            lock_sequence: LockSequence::new(),
+            file_id: FILE_ID_B.into(),
+            locks: vec![LockElement {
+                offset: 0,
+                length: 100,
+                flags: LockFlag::new().with_exclusive(true).with_fail_immediately(true),
+            }],
+        } => "300001000000000024377b0700000000118d3a6800000000000000000000000064000000000000001200000000000000"
+    }
+
+    // Flags 0x11: Shared, Fail Immediately.
+    test_request! {
+        shared_fail_immediately: Lock {
+            lock_sequence: LockSequence::new(),
+            file_id: FILE_ID_B.into(),
+            locks: vec![LockElement {
+                offset: 200,
+                length: 50,
+                flags: LockFlag::new().with_shared(true).with_fail_immediately(true),
+            }],
+        } => "300001000000000024377b0700000000118d3a6800000000c80000000000000032000000000000001100000000000000"
+    }
+
+    // Flags 0x4: Unlock.
+    test_request! {
+        unlock: Lock {
+            lock_sequence: LockSequence::new(),
+            file_id: FILE_ID_B.into(),
+            locks: vec![LockElement {
+                offset: 200,
+                length: 50,
+                flags: LockFlag::new().with_unlock(true),
+            }],
+        } => "300001000000000024377b0700000000118d3a6800000000c80000000000000032000000000000000400000000000000"
     }
 }

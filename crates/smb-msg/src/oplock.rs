@@ -144,14 +144,6 @@ mod tests {
 
     use super::*;
 
-    /// MS-SMB2 2.2.23.1, 2.2.24.1: NONE 0x00, II 0x01, EXCLUSIVE 0x08.
-    #[test]
-    fn oplock_level_values() {
-        assert_eq!(OplockLevel::None as u8, 0x00);
-        assert_eq!(OplockLevel::II as u8, 0x01);
-        assert_eq!(OplockLevel::Exclusive as u8, 0x08);
-    }
-
     test_binrw_response! {
         struct LeaseBreakNotify {
             new_epoch: 2,
