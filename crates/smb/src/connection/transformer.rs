@@ -29,6 +29,12 @@ pub struct Transformer {
     /// handlers would otherwise find the new session's keys under the same ID.
     ended: RwLock<HashMap<u64, Weak<RwLock<SessionAndChannel>>>>,
 
+    /// The session of each request sent that still waits for its final response, by
+    /// message ID: MS-SMB2 3.2.5.1.3 judges a response by the session of its request
+    /// (`Request.Message`), not by the SessionId in the response's header. Held only
+    /// for one map operation, never across an await.
+    outstanding: std::sync::Mutex<HashMap<u64, u64>>,
+
     config: RwLock<TransformerConfig>,
 }
 
@@ -142,6 +148,9 @@ impl Transformer {
         ended.insert(session_id, Arc::downgrade(session));
         drop(ended);
         drop(sessions);
+        // Its requests get no response it accepts anymore (their waiters are failed).
+        self._outstanding()
+            .retain(|_, request_session| *request_session != session_id);
 
         log::trace!(
             "Session {} ended and removed from worker {:p}.",
@@ -150,6 +159,16 @@ impl Transformer {
         );
 
         Ok(())
+    }
+
+    /// (Internal)
+    ///
+    /// [`Self::outstanding`], locked. A panic while it was held leaves a map that is
+    /// still whole, so a poisoned lock is taken as is.
+    fn _outstanding(&self) -> std::sync::MutexGuard<'_, HashMap<u64, u64>> {
+        self.outstanding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// (Internal)
@@ -218,6 +237,9 @@ impl Transformer {
         }
         let should_sign = msg.message.header.flags.signed();
         let session_id = msg.message.header.session_id;
+        let message_id = msg.message.header.message_id;
+        // A CANCEL reuses the MessageId of the request it cancels, and gets no response.
+        let expects_response = msg.message.content.as_cancel().is_err();
 
         let mut outgoing_data = IoVec::default();
         // Plain header + content
@@ -307,6 +329,10 @@ impl Transformer {
                 outgoing_data.insert_owned(0, Vec::with_capacity(EncryptedHeader::STRUCTURE_SIZE));
 
             encrypted_header.write(&mut Cursor::new(write_encryption_header))?;
+        }
+
+        if expects_response {
+            self._outstanding().insert(message_id, session_id);
         }
 
         Ok(outgoing_data)
@@ -425,6 +451,10 @@ impl Transformer {
         };
 
         self.check_protection(&message, &form).await?;
+        // The final response ends the request (MS-SMB2 3.2.5.1.8); an interim one doesn't.
+        if message.header.status != Status::Pending as u32 {
+            self._outstanding().remove(&message.header.message_id);
+        }
 
         let mut incoming = IncomingMessage::new(message, iovec, form);
         incoming.authenticated_by = authenticated_by.map(AuthenticatingSession);
@@ -466,7 +496,20 @@ impl Transformer {
         {
             return Ok(());
         }
-        let Some(session) = self._session(header.session_id).await? else {
+        // MS-SMB2 3.2.5.1.3: the session of the request, except for SESSION_SETUP, whose
+        // response names the session (a new one gets its ID from it). A response that
+        // names another session than its request's wasn't protected by the request's
+        // session: its keys, if any, are the other session's.
+        let request_session_id = match header.command {
+            Command::SessionSetup => None,
+            _ => self._outstanding().get(&header.message_id).copied(),
+        };
+        let (session_id, form) = match request_session_id {
+            Some(id) if id != header.session_id => (id, &MessageForm::default()),
+            Some(id) => (id, form),
+            None => (header.session_id, form),
+        };
+        let Some(session) = self._session(session_id).await? else {
             return Ok(());
         };
         let protection = {
@@ -489,9 +532,8 @@ impl Transformer {
             _ => return Ok(()),
         };
         log::error!(
-            "Message #{} for session {:#x} is not protected as the session requires: {violation}",
+            "Message #{} for session {session_id:#x} is not protected as the session requires: {violation}",
             header.message_id,
-            header.session_id
         );
         Err(violation.into())
     }
@@ -887,6 +929,50 @@ pub(crate) mod tests {
                 }
                 (result, expected) => panic!("{name}: got {result:?}, expected {expected:?}"),
             }
+        }
+    }
+
+    /// MS-SMB2 3.2.5.1.3: a response is judged by the session of its request, not by the
+    /// SessionId in its own header. An unsigned response to a signed session's request
+    /// used to pass the transformer when its header named no session, or one the
+    /// connection doesn't know, so the worker granted its credits and recorded its
+    /// AsyncId before the session's handler rejected it.
+    #[cfg(feature = "sign_cmac")]
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn response_is_judged_by_its_requests_session() {
+        use crate::{
+            Error, SecurityViolation,
+            connection::worker::tests::{echo, message},
+            msg_handler::OutgoingMessage,
+        };
+        const SESSION: u64 = 0x31;
+        let info = conn_info(SigningMode::Required);
+        let session = signing_session(SESSION, &info);
+        let transformer = transformer_with(&info, &[&session]).await;
+
+        // name, response's session ID
+        let cases = [
+            ("names the request's session", SESSION),
+            ("names no session", 0),
+            ("names an unknown session", 0x77),
+        ];
+        for (msg_id, (name, response_session)) in (1..).zip(cases) {
+            let mut request = OutgoingMessage::new(EchoRequest::default().into());
+            request.message.header.session_id = SESSION;
+            request.message.header.message_id = msg_id;
+            request.message.header.flags.set_signed(true);
+            transformer.transform_outgoing(request).await.unwrap();
+
+            let result = transformer
+                .transform_incoming(message(&echo(msg_id, response_session)))
+                .await;
+            let expected = SecurityViolation::UnsignedMessage {
+                command: Command::Echo,
+            };
+            assert!(
+                matches!(&result, Err(Error::SecurityViolation(v)) if *v == expected),
+                "{name}: {result:?}"
+            );
         }
     }
 
