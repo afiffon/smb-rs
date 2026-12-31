@@ -53,6 +53,12 @@ pub enum SecurityViolation {
     /// binding. The client doesn't reauthenticate, so it sent no request this answers.
     #[error("SESSION_SETUP response on an established session that is not binding a channel")]
     UnexpectedSessionSetupResponse,
+    /// The server's signed FSCTL_VALIDATE_NEGOTIATE_INFO response doesn't match the
+    /// NEGOTIATE response the client received (MS-SMB2 3.2.5.14.12): the negotiation was
+    /// changed on the way, for example to a lower dialect. `field` names the first value that
+    /// differs: `Capabilities`, `ServerGuid`, `SecurityMode` or `Dialect`.
+    #[error("the server's validation of the negotiation doesn't match it: {field} differs")]
+    NegotiateValidationMismatch { field: &'static str },
 }
 
 impl SecurityViolation {
@@ -72,6 +78,8 @@ impl SecurityViolation {
             Self::UnknownEncryptedSession { .. }
                 | Self::DecryptionFailed { .. }
                 | Self::EncryptedSessionIdMismatch { .. }
+                // MS-SMB2 3.2.5.14.12 terminates the connection on a mismatch.
+                | Self::NegotiateValidationMismatch { .. }
         )
     }
 }

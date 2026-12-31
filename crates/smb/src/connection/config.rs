@@ -53,7 +53,9 @@ pub enum SigningMode {
     ///   signing ([`SecurityPolicyError::ServerRequiresSigning`]);
     /// - session binding and multichannel are refused
     ///   ([`SecurityPolicyError::BindingRequiresSigning`]), in
-    ///   [`ConnectionConfig::validate`] and when binding.
+    ///   [`ConnectionConfig::validate`] and when binding;
+    /// - the negotiation is not validated after a TREE_CONNECT (FSCTL_VALIDATE_NEGOTIATE_INFO,
+    ///   MS-SMB2 3.2.5.5), which must be signed.
     ///
     /// The client still verifies the server's signed final SESSION_SETUP response.
     Disabled,
@@ -238,6 +240,12 @@ pub struct ConnectionConfig {
     /// Specifies the minimum and maximum dialects to be used in the connection.
     ///
     /// Note, that if set, the minimum dialect must be less than or equal to the maximum dialect.
+    ///
+    /// Below SMB 3.1.1, the client can check that the negotiation wasn't changed on the way
+    /// only after the first TREE_CONNECT, and only against a server that implements
+    /// FSCTL_VALIDATE_NEGOTIATE_INFO (MS-SMB2 3.2.5.5). Only a minimum of
+    /// [`Dialect::Smb0311`], or [`EncryptionMode::Required`], guarantees that a session the
+    /// server would encrypt is encrypted.
     #[getset(get_copy = "pub")]
     pub(crate) min_dialect: Option<Dialect>,
 

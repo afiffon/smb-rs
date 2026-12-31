@@ -2,10 +2,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use maybe_async::*;
-use smb_msg::{Dialect, FileId, FsctlRequest, IoctlRequest, IoctlRequestFlags};
+use smb_msg::{
+    Command, Dialect, FileId, FsctlRequest, IoctlRequest, IoctlRequestFlags, Status,
+    ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse,
+};
 
 use crate::FileCreateArgs;
+use crate::connection::SigningMode;
 use crate::connection::connection_info::ConnectionInfo;
+use crate::msg_handler::{IncomingMessage, ReceiveOptions};
 use smb_fscc::{FileAccessMask, FileAttributes};
 use smb_msg::{
     CreateOptions, RequestContent, ShareFlags, ShareType,
@@ -14,7 +19,7 @@ use smb_msg::{
 };
 
 use crate::{
-    Error, Resource, SecurityPolicyError,
+    Error, Resource, SecurityPolicyError, SecurityViolation,
     msg_handler::{HandlerReference, MessageHandler},
     session::{SessionInfo, SessionMessageHandler},
 };
@@ -54,6 +59,44 @@ impl Tree {
             && !session.is_guest_or_null()?)
     }
 
+    /// MS-SMB2 3.2.5.5: after a TREE_CONNECT on a session that is not guest or anonymous,
+    /// the client validates the negotiation with FSCTL_VALIDATE_NEGOTIATE_INFO, unless the
+    /// dialect is 3.1.1, whose preauthentication hash protects the negotiation instead.
+    ///
+    /// Only needed if the client offered an SMB 3.x dialect: otherwise nothing better could
+    /// have been negotiated. [`SigningMode::Disabled`] can't sign the request, so it doesn't
+    /// validate. `session` must be ready.
+    fn _must_validate_negotiate(
+        conn_info: &ConnectionInfo,
+        session: &SessionInfo,
+    ) -> crate::Result<bool> {
+        Ok(conn_info.negotiation.dialect_rev < Dialect::Smb0311
+            && conn_info
+                .client_negotiate
+                .dialects
+                .iter()
+                .any(|dialect| *dialect >= Dialect::Smb030)
+            && conn_info.config.signing_mode != SigningMode::Disabled
+            && !session.is_guest_or_null()?)
+    }
+
+    /// Fails with [`SecurityViolation::UnsignedMessage`], and reports it so that the
+    /// connection is dropped, if `response` answers a signed request but is neither signed nor
+    /// encrypted. The response of a session that signs or encrypts is checked by its channel
+    /// already; this covers one that doesn't, whose request was signed anyway.
+    async fn _require_signed_response(
+        upstream: &Upstream,
+        response: &IncomingMessage,
+    ) -> crate::Result<()> {
+        if response.form.signed_or_encrypted() {
+            return Ok(());
+        }
+        let command = response.message.header.command;
+        Err(upstream
+            .report_violation(SecurityViolation::UnsignedMessage { command })
+            .await)
+    }
+
     /// Connects to a tree on the session of `upstream`.
     pub(crate) async fn connect(
         name: &str,
@@ -61,16 +104,24 @@ impl Tree {
         conn_info: &Arc<ConnectionInfo>,
     ) -> crate::Result<Tree> {
         let mut request = OutgoingMessage::new(TreeConnectRequest::new(name).into());
-        let must_sign = {
+        let (must_sign, must_validate) = {
             let state = upstream.session_state().read().await?;
             let session = state.session.read().await?;
-            Self::_must_sign_connect(conn_info, &session)?
+            (
+                Self::_must_sign_connect(conn_info, &session)?,
+                Self::_must_validate_negotiate(conn_info, &session)?,
+            )
         };
         if must_sign {
             request.message.header.flags.set_signed(true);
         }
         // send and receive tree request & response.
         let response = upstream.sendo_recv(request).await?;
+        // The server signs the response to a signed request (MS-SMB2 3.3.4.1.1). An unsigned
+        // one isn't authentic, and its share flags (such as ENCRYPT_DATA) can't be trusted.
+        if must_sign {
+            Self::_require_signed_response(upstream, &response).await?;
+        }
 
         let content = response.message.content.to_treeconnect()?;
 
@@ -126,7 +177,92 @@ impl Tree {
             conn_info: conn_info.clone(),
         };
 
+        if must_validate {
+            t.validate_negotiate(upstream).await?;
+        }
+
         Ok(t)
+    }
+
+    /// Sends FSCTL_VALIDATE_NEGOTIATE_INFO on this tree, and checks that the server's answer
+    /// matches the negotiation (MS-SMB2 3.2.5.5, 3.2.5.14.12). The request is signed whatever
+    /// the session's signing policy, and the response must be signed (or encrypted): only then
+    /// does it come from the server.
+    ///
+    /// A mismatch is a [`SecurityViolation::NegotiateValidationMismatch`], which drops the
+    /// connection. A server that doesn't implement the FSCTL may answer with an error (for
+    /// example older servers, and servers on SMB 2.x); a signed one is authentic, so it is
+    /// accepted.
+    async fn validate_negotiate(&self, upstream: &Upstream) -> crate::Result<()> {
+        /// STATUS_FILE_CLOSED, which older servers return for this FSCTL.
+        const STATUS_FILE_CLOSED: u32 = 0xC000_0128;
+        const NOT_IMPLEMENTED_STATUSES: [u32; 3] = [
+            Status::NotSupported as u32,
+            Status::InvalidDeviceRequest0 as u32,
+            STATUS_FILE_CLOSED,
+        ];
+        // MS-SMB2 2.2.32.6: the response is 24 bytes.
+        const RESPONSE_SIZE: u32 = 24;
+
+        let conn_info = &self.conn_info;
+        let sent = &conn_info.client_negotiate;
+        let request = ValidateNegotiateInfoRequest {
+            capabilities: u32::from_le_bytes(sent.capabilities.into_bytes()),
+            guid: conn_info.client_guid,
+            security_mode: sent.security_mode,
+            dialects: sent.dialects.clone(),
+        };
+        let mut message = OutgoingMessage::new(RequestContent::Ioctl(IoctlRequest {
+            ctl_code: ValidateNegotiateInfoRequest::FSCTL_CODE as u32,
+            file_id: FileId::FULL,
+            max_input_response: 0,
+            max_output_response: RESPONSE_SIZE,
+            flags: IoctlRequestFlags::new().with_is_fsctl(true),
+            buffer: request.into(),
+        }));
+        message.message.header.flags.set_signed(true);
+        // The status is checked below, once the response is known to be authentic.
+        let options = ReceiveOptions::default()
+            .with_cmd(Some(Command::Ioctl))
+            .with_skip_status_check(true);
+        let response = self.handler.sendo_recvo(message, options).await?;
+        Self::_require_signed_response(upstream, &response).await?;
+
+        let status = response.message.header.status;
+        if NOT_IMPLEMENTED_STATUSES.contains(&status) {
+            log::debug!(
+                "Server does not implement FSCTL_VALIDATE_NEGOTIATE_INFO (status {status:#x})."
+            );
+            return Ok(());
+        }
+        let response = response.check_status(&ReceiveOptions::default())?;
+        let validated = response
+            .message
+            .content
+            .to_ioctl()?
+            .parse_fsctl::<ValidateNegotiateInfoResponse>()?;
+
+        let negotiation = &conn_info.negotiation;
+        let field = if validated.capabilities != u32::from_le_bytes(negotiation.caps.into_bytes()) {
+            Some("Capabilities")
+        } else if validated.guid != negotiation.server_guid {
+            Some("ServerGuid")
+        } else if validated.security_mode != negotiation.server_security_mode {
+            Some("SecurityMode")
+        } else if validated.dialect != negotiation.dialect_rev {
+            Some("Dialect")
+        } else {
+            None
+        };
+        match field {
+            Some(field) => Err(upstream
+                .report_violation(SecurityViolation::NegotiateValidationMismatch { field })
+                .await),
+            None => {
+                log::debug!("Negotiation validated.");
+                Ok(())
+            }
+        }
     }
 
     /// Creates a resource (file, directory, pipe, or printer) on the remote server by it's name.
@@ -433,7 +569,7 @@ pub(crate) mod tests {
     use super::{Tree, TreeConnectInfo, TreeMessageHandler, Upstream};
     use crate::{
         connection::{SigningMode, transformer::tests::conn_info},
-        msg_handler::HandlerReference,
+        msg_handler::{HandlerReference, OutgoingMessage},
     };
     use smb_msg::{Dialect, SessionFlags, ShareFlags, ShareType};
 
@@ -486,6 +622,367 @@ pub(crate) mod tests {
                 let actual = Tree::_must_sign_connect(&info, &session).unwrap();
                 assert_eq!(actual, expected, "{mode:?}, {dialect:?}, {flags:?}");
             }
+        }
+    }
+
+    /// How the loopback server of [`connect_and_validate`] answers a request.
+    #[derive(Clone, Copy, Debug)]
+    enum Answer {
+        /// A TREE_CONNECT response for a disk share.
+        Tree { signed: bool },
+        /// An FSCTL_VALIDATE_NEGOTIATE_INFO response.
+        Validate { signed: bool, body: Validation },
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Validation {
+        /// The values of the negotiation in [`conn_info`] on SMB 3.0.2.
+        Match,
+        /// [`Validation::Match`], with this field changed.
+        Wrong(&'static str),
+        /// An error response with this status.
+        Status(u32),
+    }
+
+    const SESSION: u64 = 0x61;
+    const TREE: u32 = 5;
+
+    /// The bytes of `answer` to the request with `message_id`, signed with `signer` if it
+    /// says so.
+    fn answer(answer: Answer, message_id: u64, signer: &crate::session::MessageSigner) -> Vec<u8> {
+        use crate::connection::worker::tests::{message, response};
+        use smb_dtyp::Guid;
+        use smb_msg::{
+            Command, ErrorResponse, FileId, FsctlCodes, GlobalCapabilities, IoctlResponse,
+            NegotiateSecurityMode, ResponseContent, TreeCapabilities, TreeConnectResponse,
+            ValidateNegotiateInfoResponse,
+        };
+        use smb_transport::IoVec;
+
+        let (command, signed, status, content): (_, _, u32, ResponseContent) = match answer {
+            Answer::Tree { signed } => (
+                Command::TreeConnect,
+                signed,
+                0,
+                TreeConnectResponse {
+                    share_type: ShareType::Disk,
+                    share_flags: ShareFlags::new(),
+                    capabilities: TreeCapabilities::new(),
+                    maximal_access: 0x1f01ff,
+                }
+                .into(),
+            ),
+            Answer::Validate {
+                signed,
+                body: Validation::Status(status),
+            } => (
+                Command::Ioctl,
+                signed,
+                status,
+                ErrorResponse { error_data: vec![] }.into(),
+            ),
+            Answer::Validate { signed, body } => {
+                // `conn_info`: no capabilities, a zero GUID, and SecurityMode 0.
+                let mut validated = ValidateNegotiateInfoResponse {
+                    capabilities: 0,
+                    guid: Guid::default(),
+                    security_mode: NegotiateSecurityMode::new(),
+                    dialect: Dialect::Smb0302,
+                };
+                match body {
+                    Validation::Wrong("Capabilities") => {
+                        validated.capabilities = u32::from_le_bytes(
+                            GlobalCapabilities::new().with_encryption(true).into_bytes(),
+                        )
+                    }
+                    Validation::Wrong("ServerGuid") => validated.guid = Guid::generate(),
+                    Validation::Wrong("SecurityMode") => {
+                        validated.security_mode =
+                            NegotiateSecurityMode::new().with_signing_required(true)
+                    }
+                    Validation::Wrong("Dialect") => validated.dialect = Dialect::Smb0311,
+                    Validation::Match => {}
+                    other => panic!("no such case: {other:?}"),
+                }
+                let out_buffer = message(&validated);
+                (
+                    Command::Ioctl,
+                    signed,
+                    0,
+                    IoctlResponse {
+                        ctl_code: FsctlCodes::ValidateNegotiateInfo as u32,
+                        file_id: FileId::FULL,
+                        in_buffer: vec![],
+                        out_buffer,
+                    }
+                    .into(),
+                )
+            }
+        };
+        let mut reply = response(command, message_id, SESSION, content);
+        reply.header.status = status;
+        reply.header.tree_id = Some(TREE);
+        reply.header.flags.set_signed(signed);
+        let mut raw = IoVec::from(message(&reply));
+        if signed {
+            let mut signer = signer.clone();
+            signer.sign_message(&mut reply.header, &mut raw).unwrap();
+        }
+        raw.consolidate().clone()
+    }
+
+    /// Answers each request with the next of `answers`, a TREE_DISCONNECT or ECHO after
+    /// them. Returns the commands it received.
+    fn serve_tree(
+        answers: Vec<Answer>,
+        signer: crate::session::MessageSigner,
+    ) -> (
+        std::net::SocketAddr,
+        std::thread::JoinHandle<Vec<smb_msg::Command>>,
+    ) {
+        use crate::connection::worker::tests::{frame, message, response};
+        use binrw::BinRead;
+        use smb_msg::{Command, EchoResponse, TreeDisconnectResponse};
+        use smb_transport::IoVec;
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut answers = answers.into_iter();
+            let mut commands = vec![];
+            loop {
+                let mut len = [0; 4];
+                if socket.read_exact(&mut len).is_err() {
+                    return commands;
+                }
+                let mut request = vec![0; u32::from_be_bytes(len) as usize];
+                // The client may close the connection at any point once it is done.
+                if socket.read_exact(&mut request).is_err() {
+                    return commands;
+                }
+                let command =
+                    Command::read_le(&mut std::io::Cursor::new(&request[12..14])).unwrap();
+                let message_id = u64::from_le_bytes(request[24..32].try_into().unwrap());
+                commands.push(command);
+                let reply = match command {
+                    // Signed, as for a session that signs.
+                    Command::TreeDisconnect => {
+                        let mut reply = response(
+                            command,
+                            message_id,
+                            SESSION,
+                            TreeDisconnectResponse::default(),
+                        );
+                        reply.header.flags.set_signed(true);
+                        let mut raw = IoVec::from(message(&reply));
+                        let mut signer = signer.clone();
+                        signer.sign_message(&mut reply.header, &mut raw).unwrap();
+                        raw.consolidate().clone()
+                    }
+                    Command::Echo => {
+                        message(&response(command, message_id, 0, EchoResponse::default()))
+                    }
+                    _ => answer(
+                        answers.next().expect("no more answers"),
+                        message_id,
+                        &signer,
+                    ),
+                };
+                if socket.write_all(&frame(reply)).is_err() {
+                    return commands;
+                }
+            }
+        });
+        (addr, server)
+    }
+
+    /// What [`connect_and_validate`] saw.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Outcome {
+        Connected,
+        /// The connection was dropped for this violation.
+        Violation(crate::SecurityViolation),
+        /// The tree connect failed with this status, and the connection stays.
+        Status(u32),
+    }
+
+    /// Connects to a tree on a session set up on SMB 3.0.2 with `flags` and `mode`, over a
+    /// connection negotiated at `dialect` after the client offered `offered`. Returns the
+    /// outcome and the commands that the server received before the first TREE_DISCONNECT
+    /// or ECHO.
+    #[maybe_async::maybe_async]
+    async fn connect_and_validate(
+        mode: SigningMode,
+        dialect: Dialect,
+        offered: &[Dialect],
+        flags: SessionFlags,
+        answers: Vec<Answer>,
+    ) -> (Outcome, Vec<smb_msg::Command>) {
+        use crate::{
+            Error,
+            connection::{
+                tests::handler_for_test as connection_handler,
+                transformer::tests::session_with_channel,
+                worker::{Worker, tests::start_worker},
+            },
+            session::{ChannelMessageHandler, SessionMessageHandler},
+        };
+        use smb_msg::{Command, EchoRequest};
+        use std::sync::Arc;
+
+        let info = conn_info(mode);
+        let session = session_with_channel(SESSION, flags, &info);
+        let signer = {
+            let state = session.read().await.unwrap();
+            state.channel.as_ref().unwrap().signer().unwrap().clone()
+        };
+        let (addr, server) = serve_tree(answers, signer);
+        let worker = start_worker(addr).await;
+        worker.negotaite_complete(&info).await.unwrap();
+        worker.session_started(&session).await.unwrap();
+        let channel = ChannelMessageHandler::make_for_setup(
+            &session,
+            &connection_handler(worker.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        let upstream =
+            HandlerReference::new(SessionMessageHandler::new(HandlerReference::new(channel)));
+
+        // Only the tree's checks read this one: the session's keys come from `info`.
+        let mut tree_info = conn_info(mode);
+        tree_info.negotiation.dialect_rev = dialect;
+        tree_info.client_negotiate.dialects = offered.to_vec();
+        let result = Tree::connect(r"\\server\share", &upstream, &Arc::new(tree_info)).await;
+        let outcome = match &result {
+            Ok(_) => Outcome::Connected,
+            Err(Error::SecurityViolation(violation)) => Outcome::Violation(*violation),
+            Err(Error::ReceivedErrorMessage(status, _)) => Outcome::Status(*status),
+            Err(e) => panic!("unexpected error: {e:?}"),
+        };
+        drop(result);
+
+        // A dropped connection fails every later request with the violation.
+        let echo = worker
+            .send(OutgoingMessage::new(EchoRequest::default().into()))
+            .await;
+        match &outcome {
+            Outcome::Violation(violation) if violation.should_disconnect() => assert!(
+                matches!(&echo, Err(Error::SecurityViolation(v)) if v == violation),
+                "{echo:?}"
+            ),
+            _ => assert!(echo.is_ok(), "{echo:?}"),
+        }
+        worker.stop().await.ok();
+        drop((upstream, session, worker));
+        let commands = server.join().unwrap();
+        let commands = commands
+            .into_iter()
+            .take_while(|c| ![Command::TreeDisconnect, Command::Echo].contains(c))
+            .collect();
+        (outcome, commands)
+    }
+
+    /// MS-SMB2 3.2.5.5: a client that offered SMB 3.x and negotiated a lower dialect than 3.1.1
+    /// validates the negotiation after a TREE_CONNECT, with a signed
+    /// FSCTL_VALIDATE_NEGOTIATE_INFO. The response must be signed and match what the client
+    /// received in NEGOTIATE, or the connection is dropped. A signed error from a server that
+    /// doesn't implement the FSCTL is accepted. The client used to skip the validation, so a
+    /// downgraded negotiation went unnoticed.
+    #[cfg(feature = "sign_cmac")]
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn downgraded_negotiation_is_validated() {
+        use crate::SecurityViolation::*;
+        use Answer::*;
+        use Validation::*;
+        use smb_msg::{Command, Status};
+
+        const ALL: &[Dialect] = &Dialect::ALL;
+        let named = SessionFlags::new();
+        let tree = Tree { signed: true };
+        let validate = |signed, body| Validate { signed, body };
+        let mismatch = |field| Outcome::Violation(NegotiateValidationMismatch { field });
+        let unsigned = Outcome::Violation(UnsignedMessage {
+            command: Command::Ioctl,
+        });
+        let not_supported = Status::NotSupported as u32;
+        let file_closed = 0xC000_0128;
+        let access_denied = Status::AccessDenied as u32;
+        #[rustfmt::skip]
+        let cases = vec![
+            // name, mode, answers, expected
+            ("match", SigningMode::Enabled, vec![tree, validate(true, Match)], Outcome::Connected),
+            ("match, session signs", SigningMode::Required,
+                vec![tree, validate(true, Match)], Outcome::Connected),
+            ("unsigned match", SigningMode::Enabled, vec![tree, validate(false, Match)], unsigned),
+            ("signed, wrong capabilities", SigningMode::Enabled,
+                vec![tree, validate(true, Wrong("Capabilities"))], mismatch("Capabilities")),
+            ("signed, wrong server GUID", SigningMode::Enabled,
+                vec![tree, validate(true, Wrong("ServerGuid"))], mismatch("ServerGuid")),
+            ("signed, wrong security mode", SigningMode::Enabled,
+                vec![tree, validate(true, Wrong("SecurityMode"))], mismatch("SecurityMode")),
+            ("signed, wrong dialect", SigningMode::Required,
+                vec![tree, validate(true, Wrong("Dialect"))], mismatch("Dialect")),
+            ("unsigned mismatch", SigningMode::Enabled,
+                vec![tree, validate(false, Wrong("SecurityMode"))], unsigned),
+            ("signed NOT_SUPPORTED", SigningMode::Enabled,
+                vec![tree, validate(true, Status(not_supported))], Outcome::Connected),
+            ("signed FILE_CLOSED", SigningMode::Enabled,
+                vec![tree, validate(true, Status(file_closed))], Outcome::Connected),
+            ("unsigned NOT_SUPPORTED", SigningMode::Enabled,
+                vec![tree, validate(false, Status(not_supported))], unsigned),
+            ("signed ACCESS_DENIED", SigningMode::Enabled,
+                vec![tree, validate(true, Status(access_denied))], Outcome::Status(access_denied)),
+        ];
+        for (name, mode, answers, expected) in cases {
+            let (actual, commands) =
+                connect_and_validate(mode, Dialect::Smb0302, ALL, named, answers).await;
+            assert_eq!(actual, expected, "{name}");
+            assert_eq!(commands, [Command::TreeConnect, Command::Ioctl], "{name}");
+        }
+
+        // No validation: SMB 3.1.1, no SMB 3.x offered, a guest session, or signing disabled.
+        #[rustfmt::skip]
+        let skipped = [
+            ("SMB 3.1.1", SigningMode::Enabled, Dialect::Smb0311, ALL, named),
+            ("only SMB 2.x offered", SigningMode::Enabled, Dialect::Smb021,
+                &[Dialect::Smb0202, Dialect::Smb021][..], named),
+            ("guest session", SigningMode::Enabled, Dialect::Smb0302, ALL,
+                SessionFlags::new().with_is_guest(true)),
+            ("signing disabled", SigningMode::Disabled, Dialect::Smb0302, ALL, named),
+        ];
+        for (name, mode, dialect, offered, flags) in skipped {
+            let (actual, commands) =
+                connect_and_validate(mode, dialect, offered, flags, vec![tree]).await;
+            assert_eq!(actual, Outcome::Connected, "{name}");
+            assert_eq!(commands, [Command::TreeConnect], "{name}");
+        }
+    }
+
+    /// The server signs its response to a signed TREE_CONNECT (MS-SMB2 3.3.4.1.1), as on SMB
+    /// 3.1.1 under `SigningMode::Enabled`. An unsigned response isn't authentic, so it drops
+    /// the connection: its share flags can't be trusted. It used to be accepted.
+    #[cfg(feature = "sign_cmac")]
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn signed_tree_connect_needs_a_signed_response() {
+        use smb_msg::Command;
+        let unsigned = Outcome::Violation(crate::SecurityViolation::UnsignedMessage {
+            command: Command::TreeConnect,
+        });
+        for (signed, expected) in [(true, Outcome::Connected), (false, unsigned)] {
+            let answers = vec![Answer::Tree { signed }];
+            let (actual, _) = connect_and_validate(
+                SigningMode::Enabled,
+                Dialect::Smb0311,
+                &Dialect::ALL,
+                SessionFlags::new(),
+                answers,
+            )
+            .await;
+            assert_eq!(actual, expected, "signed: {signed}");
         }
     }
 }

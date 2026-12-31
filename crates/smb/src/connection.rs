@@ -14,7 +14,7 @@ use crate::sync_helpers::*;
 use crate::{Error, crypto, error::BindRejection, msg_handler::*, session::Session};
 use binrw::prelude::*;
 pub use config::*;
-use connection_info::{ConnectionInfo, NegotiatedProperties};
+use connection_info::{ClientNegotiateRequest, ConnectionInfo, NegotiatedProperties};
 use maybe_async::*;
 use notification_job::{NotificationJob, NotificationJobImpl};
 use rand::RngCore;
@@ -266,20 +266,20 @@ impl Connection {
         };
 
         // Send SMB2 negotiate request
+        let request = self._make_smb2_neg_request(
+            dialects,
+            crypto::SIGNING_ALGOS.to_vec(),
+            encryption_algos,
+            compression::SUPPORTED_ALGORITHMS.to_vec(),
+        );
+        let client_negotiate = ClientNegotiateRequest {
+            capabilities: request.capabilities,
+            security_mode: request.security_mode,
+            dialects: request.dialects.clone(),
+        };
         let (request_status, response) = self
             .handler
-            .sendor_recv(
-                OutgoingMessage::new(
-                    self._make_smb2_neg_request(
-                        dialects,
-                        crypto::SIGNING_ALGOS.to_vec(),
-                        encryption_algos,
-                        compression::SUPPORTED_ALGORITHMS.to_vec(),
-                    )
-                    .into(),
-                )
-                .with_return_raw_data(true),
-            )
+            .sendor_recv(OutgoingMessage::new(request.into()).with_return_raw_data(true))
             .await?;
 
         let smb2_negotiate_response = response.message.content.to_negotiate()?;
@@ -302,6 +302,7 @@ impl Connection {
             auth_buffer: smb2_negotiate_response.buffer.clone(),
             signing_algo: None,
             server_requires_signing: smb2_negotiate_response.security_mode.signing_required(),
+            server_security_mode: smb2_negotiate_response.security_mode,
             encryption_cipher: None,
             compression: None,
             #[cfg(feature = "posix")]
@@ -348,6 +349,7 @@ impl Connection {
             server_name: self.server_name.clone(),
             preauth_hash,
             client_guid: self.handler.client_guid,
+            client_negotiate,
             server_address,
         })
     }

@@ -35,6 +35,10 @@ pub struct NegotiatedProperties {
     /// Whether the server set `SMB2_NEGOTIATE_SIGNING_REQUIRED` in its negotiation response
     /// (`Connection.RequireSigning`, MS-SMB2 3.2.5.2).
     pub server_requires_signing: bool,
+    /// The whole `SecurityMode` of the server's negotiation response
+    /// (`Connection.ServerSecurityMode`, MS-SMB2 3.2.5.2), which
+    /// FSCTL_VALIDATE_NEGOTIATE_INFO compares (3.2.5.14.12).
+    pub server_security_mode: NegotiateSecurityMode,
     /// Encryption cipher used for the connection, and specified by the server
     /// using negotiation context. This is irrelevant for dialects below 3.1.1,
     /// and if not specified, this property is not set, but the connection may still be
@@ -72,6 +76,18 @@ impl NegotiatedProperties {
     }
 }
 
+/// What the client sent in its NEGOTIATE request. FSCTL_VALIDATE_NEGOTIATE_INFO sends it
+/// again, for the server to compare with what it received (MS-SMB2 2.2.31.4, 3.2.5.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientNegotiateRequest {
+    /// The request's `Capabilities`.
+    pub capabilities: GlobalCapabilities,
+    /// The request's `SecurityMode`.
+    pub security_mode: NegotiateSecurityMode,
+    /// The request's `Dialects`, in the order sent.
+    pub dialects: Vec<Dialect>,
+}
+
 /// This struct is initalized once a connection is established and negotiated.
 /// It contains all the information about the connection.
 #[derive(Debug)]
@@ -91,6 +107,8 @@ pub struct ConnectionInfo {
     pub preauth_hash: PreauthHashState,
     /// The client GUID used for the connection.
     pub client_guid: Guid,
+    /// The client's NEGOTIATE request.
+    pub client_negotiate: ClientNegotiateRequest,
 }
 
 impl ConnectionInfo {
@@ -134,6 +152,7 @@ pub(crate) mod tests {
                 auth_buffer: vec![],
                 signing_algo: None,
                 server_requires_signing: false,
+                server_security_mode: NegotiateSecurityMode::new(),
                 encryption_cipher: None,
                 compression: None,
                 #[cfg(feature = "posix")]
@@ -144,6 +163,11 @@ pub(crate) mod tests {
             config,
             preauth_hash: PreauthHashState::begin(),
             client_guid: Guid::default(),
+            client_negotiate: ClientNegotiateRequest {
+                capabilities: GlobalCapabilities::new(),
+                security_mode: NegotiateSecurityMode::new(),
+                dialects: Dialect::ALL.to_vec(),
+            },
         }
     }
 }

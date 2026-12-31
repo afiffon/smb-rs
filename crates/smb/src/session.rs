@@ -253,6 +253,13 @@ impl SessionMessageHandler {
         self.primary_channel.session_state()
     }
 
+    /// Reports a [`SecurityViolation`] found in a message for this session to the
+    /// connection's worker, which drops the connection if the violation should end it.
+    /// Returns the error for the caller.
+    pub(crate) async fn report_violation(&self, violation: SecurityViolation) -> Error {
+        self.primary_channel.report_violation(violation).await
+    }
+
     pub fn new(primary_channel: HandlerReference<ChannelMessageHandler>) -> Self {
         let session_id = primary_channel.session_id();
         let primary_channel_id = primary_channel.channel_id();

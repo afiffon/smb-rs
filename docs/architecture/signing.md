@@ -159,7 +159,26 @@ Request-specific checks belong with that request, not in the shared pipeline
   use 3.1.1 (section 1). `Tree::connect` decides with
   `Tree::_must_sign_connect`, from the ready session it reads through
   `SessionMessageHandler::session_state`. Samba answers an unsigned one with
-  `STATUS_ACCESS_DENIED`.
+  `STATUS_ACCESS_DENIED`. The server signs its response (3.3.4.1.1), so
+  `Tree::connect` requires that response to be signed or encrypted, even on a
+  session that doesn't sign (`Enabled`): an unsigned one is
+  `UnsignedMessage`, and its share flags, such as `ENCRYPT_DATA`, are not
+  trusted.
+- **Below 3.1.1, the negotiation is validated after TREE_CONNECT**
+  (FSCTL_VALIDATE_NEGOTIATE_INFO, MS-SMB2 3.2.5.5, 3.2.5.14.12), when the
+  client offered a 3.x dialect and the session is not guest or anonymous.
+  `Tree::_must_validate_negotiate` decides, and `Tree::validate_negotiate`
+  sends the request on the new tree, signed whatever the mode, with what the
+  client sent in NEGOTIATE (`ConnectionInfo::client_negotiate`). The response
+  must be signed or encrypted (`UnsignedMessage`), and its Capabilities,
+  ServerGuid, SecurityMode and Dialect must equal the server's NEGOTIATE
+  response (`NegotiatedProperties::server_security_mode` keeps the whole
+  SecurityMode); a difference is `NegotiateValidationMismatch`. A signed
+  `STATUS_NOT_SUPPORTED`, `STATUS_INVALID_DEVICE_REQUEST` or
+  `STATUS_FILE_CLOSED`, from a server that doesn't implement the FSCTL, is
+  accepted: it is authentic, but it validates nothing. Any other signed error
+  fails the tree connect. `Disabled` can't sign the request, so it doesn't
+  validate.
 - **Session setup responses** are checked by the setup itself, in
   `SessionSetup::complete_setup`: a successful non-guest response is signed or
   encrypted (`SecurityViolation::UnsignedMessage`, MS-SMB2 3.2.5.3.1), and its
@@ -250,9 +269,10 @@ signing or encryption rule. A refusal by the client's own policy is a
 | `DecryptionFailed`: decryption or authentication fails | `Transformer::transform_incoming` | 3.2.5.1.1.1 |
 | `EncryptedSessionIdMismatch`: decrypted header's SessionId differs from the transform header's | `Transformer::transform_incoming` | 3.2.5.1.1.1 |
 | `InvalidSignature` | `MessageSigner::verify_signature`, from the transformer or `SessionSetup::complete_setup` | 3.2.5.1.3 |
-| `UnsignedMessage` | `ChannelMessageHandler::_verify_protection` and `recvo_session_setup`, `SessionSetup::complete_setup` | 3.2.5.1.3, 3.2.5.3.1 |
+| `UnsignedMessage` | `ChannelMessageHandler::_verify_protection` and `recvo_session_setup`, `SessionSetup::complete_setup`, `Tree::connect` and `Tree::validate_negotiate` | 3.2.5.1.3, 3.2.5.3.1, 3.2.5.5 |
 | `UnencryptedMessage` | `ChannelMessageHandler::_verify_protection` | `Session.EncryptData` (set in 3.2.5.3.1) |
 | `UnexpectedSessionSetupResponse`: a SESSION_SETUP response on a ready session outside a binding | `ChannelMessageHandler::_verify_protection` | none: smb-rs sent no request it answers |
+| `NegotiateValidationMismatch`: the signed VALIDATE_NEGOTIATE_INFO response differs from the NEGOTIATE response | `Tree::validate_negotiate` | 3.2.5.14.12 |
 
 **Default: every violation drops the connection.** The request that saw it,
 every pending request, and every later call on the connection fail with
@@ -260,7 +280,8 @@ every pending request, and every later call on the connection fail with
 rule, nothing else on the connection can be trusted.
 
 **`minimal-security-checks` feature (off by default):** only the three
-3.2.5.1.1.1 violations drop the connection, as the spec requires. The others
+3.2.5.1.1.1 violations and `NegotiateValidationMismatch` (3.2.5.14.12) drop
+the connection, as the spec requires. The others
 discard the message and fail only the request it answers (3.2.5.1.3). CI's
 feature list does not include it.
 
@@ -283,7 +304,8 @@ connection is dropped:
 - **Violations a session finds** (above the worker):
   `ChannelMessageHandler::_verify_protection`, `recvo_session_setup` and
   `SessionSetup::complete_setup` report them through
-  `ChannelMessageHandler::report_violation`, which calls
+  `ChannelMessageHandler::report_violation` (`Tree` through
+  `SessionMessageHandler::report_violation`, which delegates to it), which calls
   `Worker::security_violation`. That provided trait method is the only
   caller of `Worker::disconnect_on`, and calls it only if
   `should_disconnect()`. `ParallelWorker` fails its waiters and closes the
@@ -307,6 +329,14 @@ has a signature but no `SIGNED` flag. ksmbd omits the flag there. This path is
 unchanged by the signing-mode work.
 
 ## 8. Known gaps
+
+- **Encryption is guaranteed only with `min_dialect = Smb0311` or
+  `EncryptionMode::Required`.** Below 3.1.1 nothing ties the keys to
+  NEGOTIATE, and the negotiation is checked only after the first
+  TREE_CONNECT, against a server that implements VALIDATE_NEGOTIATE_INFO
+  (section 4). A server that answers it with a signed error, and
+  `SigningMode::Disabled`, leave a changed negotiation undetected. The default
+  `min_dialect` still allows 2.0.2.
 
 - **Compound responses** are not parsed as compounds, so only the
   single-message SessionId rule of 3.2.5.1.1.1 applies after decryption.
