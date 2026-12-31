@@ -66,7 +66,7 @@ run_group() {
         check -p smb-rpc --default-features
         check -p smb-rpc --only-explicit-features --features "is_sync"
 
-        # TODO: once smb-sspi has a release to compare with, add
+        # TODO (#272): once smb-sspi has a release to compare with, add
         #   check -p smb-sspi --only-explicit-features --features "async,kerberos"
         # The checks of smb don't cover the types that it re-exports from there.
 
