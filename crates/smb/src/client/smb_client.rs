@@ -840,27 +840,7 @@ impl<'a> DfsResolver<'a> {
                         "First DFS Referral is not primary one, invalid message!".to_string(),
                     ));
                 }
-                // The path consumed is a wstring index.
-                let index_end_of_match = path_consumed / std::mem::size_of::<u16>();
-
-                if index_end_of_match > dfs_path_string.len() {
-                    return Err(Error::InvalidMessage(
-                        "DFS path consumed is out of bounds".to_string(),
-                    ));
-                }
-
-                let suffix = if index_end_of_match < dfs_path_string.len() {
-                    dfs_path_string
-                        .char_indices()
-                        .nth(index_end_of_match)
-                        .ok_or_else(|| {
-                            Error::InvalidMessage("DFS path consumed is out of bounds".to_string())
-                        })?
-                        .0
-                } else {
-                    // Empty -- exact cover.
-                    dfs_path_string.len()
-                };
+                let suffix = Self::_dfs_suffix_start(dfs_path_string, path_consumed)?;
 
                 let unc_str_dest = "\\".to_string()
                     + &v4.refs.network_address.to_string()
@@ -872,6 +852,53 @@ impl<'a> DfsResolver<'a> {
             _ => Err(Error::UnsupportedOperation(
                 "Unsupported DFS referral entry type".to_string(),
             )),
+        }
+    }
+
+    /// Returns the byte index in `dfs_path` where the part the server didn't resolve
+    /// starts. `path_consumed` is the referral's PathConsumed: a length in bytes of the
+    /// UTF-16 path (MS-DFSC 2.2.5), so it counts UTF-16 code units, not chars.
+    fn _dfs_suffix_start(dfs_path: &str, path_consumed: usize) -> crate::Result<usize> {
+        let out_of_bounds =
+            || Error::InvalidMessage("DFS path consumed is out of bounds".to_string());
+        let units = path_consumed / std::mem::size_of::<u16>();
+        let mut consumed = 0;
+        for (index, c) in dfs_path.char_indices() {
+            if consumed == units {
+                return Ok(index);
+            }
+            consumed += c.len_utf16();
+        }
+        // Past the last char: an exact cover, unless the count ends beyond the path
+        // or inside a surrogate pair.
+        if consumed == units {
+            Ok(dfs_path.len())
+        } else {
+            Err(out_of_bounds())
+        }
+    }
+}
+
+#[cfg(test)]
+mod dfs_tests {
+    use super::DfsResolver;
+
+    /// PathConsumed counts UTF-16 units, so a char outside the BMP counts twice.
+    #[test]
+    fn test_dfs_suffix_start_counts_utf16_units() {
+        let path = "\\\\dom\\r\u{1F600}\\dir\\file";
+        let units = |s: &str| s.encode_utf16().count() * 2;
+        let root = "\\\\dom\\r\u{1F600}";
+        for (consumed, expected) in [
+            (0, Ok(0)),
+            (units(root), Ok(root.len())),
+            (units(path), Ok(path.len())),
+            // Ends inside the surrogate pair of U+1F600.
+            (units("\\\\dom\\r") + 2, Err(())),
+            (units(path) + 2, Err(())),
+        ] {
+            let result = DfsResolver::_dfs_suffix_start(path, consumed).map_err(|_| ());
+            assert_eq!(result, expected, "PathConsumed {consumed}");
         }
     }
 }
