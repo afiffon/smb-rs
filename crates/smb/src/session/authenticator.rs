@@ -29,6 +29,12 @@ pub(crate) trait Authenticator {
 
     /// The session key. Only final once [`Self::authentication_completed`].
     fn session_key(&self) -> crate::Result<KeyToDerive>;
+
+    /// Whether the client logs on as a guest or anonymously, so that it expects a session
+    /// without keys. Only then may the server's final response be unsigned: for any other
+    /// user, a guest or anonymous session in that response is not authenticated, so it is
+    /// not trusted.
+    fn logs_on_without_keys(&self) -> bool;
 }
 
 /// Authenticates with NTLM or Kerberos, negotiated through SPNEGO, using [`sspi`].
@@ -37,6 +43,8 @@ pub(crate) struct SspiAuthenticator {
     server_hostname: String,
     /// Whether the user is [`Self::GUEST_USER`].
     guest_user: bool,
+    /// Whether the user name is empty: an anonymous logon.
+    anonymous_user: bool,
 
     ssp: Negotiate,
     cred_handle: AcquireCredentialsHandleResult<Option<CredentialsBuffers>>,
@@ -74,6 +82,7 @@ impl SspiAuthenticator {
                 .username
                 .inner()
                 .eq_ignore_ascii_case(Self::GUEST_USER),
+            anonymous_user: identity.username.inner().is_empty(),
             ssp: negotiate_ssp,
             cred_handle,
             current_state: None,
@@ -120,8 +129,11 @@ impl SspiAuthenticator {
     }
 
     /// Fails if NTLM completed without the server's SPNEGO `mechListMIC`, which proves that
-    /// the server knows the password (RFC 4178, section 5). It is what authenticates the
-    /// server of a guest session, whose final response isn't signed.
+    /// the server knows the password (RFC 4178, section 5). It does not authenticate the rest
+    /// of the server's final response: its flags are trusted only once its signature is
+    /// verified. A guest's final response isn't signed, so setup accepts one only when the
+    /// client logs on as [`Self::GUEST_USER`] (or anonymously), and then nothing
+    /// authenticates the server.
     ///
     /// The server can only make the MIC after the client's AUTHENTICATE message. So NTLM must
     /// not complete in the step that makes that message, and the session key: `had_session_key`
@@ -250,6 +262,10 @@ impl Authenticator for SspiAuthenticator {
         KeyToDerive::new(self.ssp.query_context_session_key()?.session_key)
             .ok_or_else(|| Error::InvalidState("SSPI session key is shorter than 16 bytes.".into()))
     }
+
+    fn logs_on_without_keys(&self) -> bool {
+        self.guest_user || self.anonymous_user
+    }
 }
 
 #[cfg(test)]
@@ -315,6 +331,7 @@ mod tests {
         let mut client = SspiAuthenticator {
             server_hostname: "127.0.0.1".into(),
             guest_user: false,
+            anonymous_user: false,
             ssp,
             cred_handle,
             current_state: None,

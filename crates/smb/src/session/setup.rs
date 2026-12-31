@@ -208,7 +208,8 @@ where
     /// here, nothing it says is used except its token, which the security context
     /// authenticates by itself, and nothing outside this setup changes.
     ///
-    /// Only a new guest or anonymous session has no signature to verify.
+    /// Only a new guest or anonymous session has no signature to verify, and only when the
+    /// client logged on as a guest or anonymously: see [`Authenticator::logs_on_without_keys`].
     async fn complete_setup(&mut self, response: IncomingMessage) -> crate::Result<()> {
         let setup_response = response.message.content.as_sessionsetup()?;
         let flags = setup_response.session_flags;
@@ -218,8 +219,13 @@ where
         // MS-SMB2 3.2.5.3.1: the final response of an authenticated session is signed.
         // So is that of any binding, whatever its flags (3.3.5.5.3). Encryption doesn't replace
         // the signature here: this session has no keys yet, so another one's decrypted it.
+        // The guest and anonymous flags of an unsigned response are not authenticated, so they
+        // waive the signature only for a client that expects such a session anyway.
         let signed = self.is_signed(&response);
-        if !signed && (T::BINDING || !flags.is_guest_or_null_session()) {
+        let unsigned_allowed = !T::BINDING
+            && flags.is_guest_or_null_session()
+            && self.authenticator.logs_on_without_keys();
+        if !signed && !unsigned_allowed {
             let violation = SecurityViolation::UnsignedMessage {
                 command: Command::SessionSetup,
             };

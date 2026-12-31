@@ -38,7 +38,11 @@ when `Authenticator::authentication_completed()`.
 `complete_setup` follows the order of MS-SMB2 3.2.5.3.1:
 
 1. An unsigned response is a `SecurityViolation::UnsignedMessage`, unless its
-   flags make a **new** session a guest or anonymous one. A binding's response
+   flags make a **new** session a guest or anonymous one **and** the client
+   logged on as `/GUEST` or anonymously (`Authenticator::logs_on_without_keys`).
+   The flags of an unsigned response are not authenticated, so for a named user
+   they never waive the signature: otherwise anyone on the path could turn the
+   user's session into an unprotected guest one. A binding's response
    is always signed, whatever its flags. Encryption doesn't replace the
    signature: the new session has no keys yet, so only another session's keys
    could have decrypted the response.
@@ -111,8 +115,12 @@ The flag had a side effect: it made SSPI require the server's SPNEGO MIC, which
 proves that the server knows the password. Without it, SSPI requires the MIC for
 NTLM only if the server's challenge has `supportedMech`.
 `SspiAuthenticator::_check_ntlm_mic` closes that gap: it fails if NTLM completes
-before the server's last token, except for the `/GUEST` user. It matters for
-guest sessions, whose final response has no signature.
+before the server's last token, except for the `/GUEST` user.
+
+The MIC covers only the SPNEGO mechanism list, not the SMB response around it,
+so it does not authenticate a guest session's flags. That is why an unsigned
+guest or anonymous final response is accepted only when the client logged on as
+`/GUEST` or anonymously (section 2), and then nothing authenticates the server.
 
 **With both methods enabled, Kerberos is not guaranteed.** SSPI falls back to
 NTLM if it can't get a ticket, for example because the KDC is unreachable, and

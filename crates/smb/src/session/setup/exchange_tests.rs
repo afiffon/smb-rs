@@ -80,14 +80,17 @@ struct ScriptedAuthenticator {
     steps: VecDeque<ScriptStep>,
     key: Option<[u8; 16]>,
     completed: bool,
+    /// Whether the user is a guest or anonymous.
+    guest: bool,
 }
 
 impl ScriptedAuthenticator {
-    fn new(steps: Vec<ScriptStep>) -> Self {
+    fn new(steps: Vec<ScriptStep>, guest: bool) -> Self {
         Self {
             steps: steps.into(),
             key: None,
             completed: false,
+            guest,
         }
     }
 }
@@ -113,6 +116,10 @@ impl Authenticator for ScriptedAuthenticator {
 
     fn session_key(&self) -> crate::Result<KeyToDerive> {
         Ok(self.key.expect("the script has no key yet").into())
+    }
+
+    fn logs_on_without_keys(&self) -> bool {
+        self.guest
     }
 }
 
@@ -233,11 +240,23 @@ async fn run<T: SessionSetupProperties>(
     replies: Vec<Reply>,
     primary: Option<&Arc<RwLock<SessionAndChannel>>>,
 ) -> Outcome {
+    run_as::<T>(info, steps, replies, primary, false).await
+}
+
+/// [`run`], as a named user or, with `guest`, as a guest or anonymous one.
+#[maybe_async]
+async fn run_as<T: SessionSetupProperties>(
+    info: &Arc<ConnectionInfo>,
+    steps: Vec<ScriptStep>,
+    replies: Vec<Reply>,
+    primary: Option<&Arc<RwLock<SessionAndChannel>>>,
+    guest: bool,
+) -> Outcome {
     let (addr, server) = serve_setup(info.clone(), replies);
     let worker = start_worker(addr).await;
     worker.negotaite_complete(info).await.unwrap();
     let upstream = handler_for_test(worker.clone());
-    let authenticator = ScriptedAuthenticator::new(steps);
+    let authenticator = ScriptedAuthenticator::new(steps, guest);
     let mut setup =
         SessionSetup::<T, _>::with_authenticator(authenticator, &upstream, info, 7, primary)
             .await
@@ -457,7 +476,7 @@ async fn success_does_not_affect_another_session() {
         let existing = session_with_channel(SESSION, SessionFlags::new(), &info);
         worker.session_started(&existing).await.unwrap();
         let upstream = handler_for_test(worker.clone());
-        let authenticator = ScriptedAuthenticator::new(one_round());
+        let authenticator = ScriptedAuthenticator::new(one_round(), false);
         let mut setup = SessionSetup::<SmbSessionNew, _>::with_authenticator(
             authenticator,
             &upstream,
@@ -481,33 +500,57 @@ async fn success_does_not_affect_another_session() {
     }
 }
 
-/// The server doesn't sign the final response of a guest session, so its flags decide
-/// (MS-SMB2 3.2.5.3.1), if the signing mode accepts guests.
+/// The server doesn't sign the final response of a guest session (MS-SMB2 3.2.5.3.1). Its
+/// flags are not authenticated, so they waive the signature only for a client that logs on
+/// as a guest or anonymously, and whose signing mode accepts guests. A named user's session
+/// can't be turned into an unsigned guest session on the way.
 #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
 async fn unsigned_guest_success_by_signing_mode() {
-    let guest = Reply {
-        flags: SessionFlags::new().with_is_guest(true),
-        ..reply(SUCCESS, b"mic", No)
-    };
-    for (mode, accepted) in [
-        (SigningMode::RequiredUnlessGuest, true),
-        (SigningMode::Required, false),
-    ] {
+    #[derive(Debug, PartialEq)]
+    enum Expected {
+        Accepted,
+        GuestRejected,
+        Unsigned,
+    }
+    use Expected::*;
+    use SigningMode::*;
+    let guest = SessionFlags::new().with_is_guest(true);
+    let null = SessionFlags::new().with_is_null_session(true);
+    #[rustfmt::skip]
+    let cases = [
+        // (mode, the user is a guest or anonymous, the response's flags, expected)
+        (RequiredUnlessGuest, true, guest, Accepted),
+        (RequiredUnlessGuest, true, null, Accepted),
+        (Enabled, true, guest, Accepted),
+        (Required, true, guest, GuestRejected),
+        (Disabled, false, guest, Unsigned),
+        (Enabled, false, guest, Unsigned),
+        (Enabled, false, null, Unsigned),
+        (RequiredUnlessGuest, false, guest, Unsigned),
+        (RequiredUnlessGuest, false, null, Unsigned),
+        (Required, false, guest, Unsigned),
+    ];
+    for (mode, logs_on_as_guest, flags, expected) in cases {
+        let name = format!("{mode:?}, guest user: {logs_on_as_guest}, {flags:?}");
         let info = info(Dialect::Smb0302, mode);
-        let replies = vec![reply(MORE, b"challenge", No), guest];
-        let outcome = run::<SmbSessionNew>(&info, two_rounds(), replies, None).await;
-        match outcome.result {
-            Ok(_) => assert!(accepted, "{mode:?}"),
-            Err(e) => assert!(
-                !accepted
-                    && matches!(
-                        e,
-                        Error::SecurityPolicy(SecurityPolicyError::GuestSessionRejected)
-                    ),
-                "{mode:?}: {e:?}"
-            ),
-        }
-        assert_eq!(outcome.registered, accepted, "{mode:?}");
+        let success = Reply {
+            flags,
+            ..reply(SUCCESS, b"mic", No)
+        };
+        let replies = vec![reply(MORE, b"challenge", No), success];
+        let outcome =
+            run_as::<SmbSessionNew>(&info, two_rounds(), replies, None, logs_on_as_guest).await;
+        let actual = match outcome.result {
+            Ok(_) => Accepted,
+            Err(Error::SecurityPolicy(SecurityPolicyError::GuestSessionRejected)) => GuestRejected,
+            Err(Error::SecurityViolation(SecurityViolation::UnsignedMessage {
+                command: Command::SessionSetup,
+            })) => Unsigned,
+            Err(e) => panic!("{name}: {e:?}"),
+        };
+        assert_eq!(actual, expected, "{name}");
+        assert_eq!(outcome.registered, expected == Accepted, "{name}");
+        assert_eq!(outcome.disconnected, expected == Unsigned, "{name}");
     }
 }
 

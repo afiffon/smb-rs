@@ -31,9 +31,10 @@ pub enum EncryptionMode {
 /// - on SMB 3.1.1, a TREE_CONNECT request on a session that is not guest, anonymous or
 ///   encrypted (3.2.4.2.4). [`SigningMode::Disabled`] never signs, so it can't use
 ///   SMB 3.1.1;
-/// - the server's final SESSION_SETUP response of a session that is not guest or
-///   anonymous, which the client verifies (3.2.5.3.1 requires it on SMB 3.1.1; this
-///   client checks it on every dialect, and servers always sign it);
+/// - the server's final SESSION_SETUP response, which the client verifies (3.2.5.3.1
+///   requires it on SMB 3.1.1; this client checks it on every dialect, and servers always
+///   sign it). The only exception is a guest or anonymous session when the client logs on
+///   as `/GUEST` or anonymously;
 /// - a session binding request, for multichannel (the server rejects an unsigned one, 3.3.5.5), except in
 ///   [`SigningMode::Disabled`], which refuses binding instead.
 ///
@@ -57,10 +58,17 @@ pub enum SigningMode {
     /// The client still verifies the server's signed final SESSION_SETUP response.
     Disabled,
     /// Sign only when the server requires it. This is the MS-SMB2 client default
-    /// (`RequireMessageSigning` is FALSE). Guest and anonymous sessions are allowed, unsigned.
+    /// (`RequireMessageSigning` is FALSE). Guest and anonymous sessions are allowed, unsigned,
+    /// when the client logs on as `/GUEST` or anonymously (an empty user name).
     Enabled,
     /// Sign every authenticated session, whether or not the server requires it.
-    /// Guest and anonymous sessions are allowed, unsigned.
+    /// Guest and anonymous sessions are allowed, unsigned, when the client logs on as
+    /// `/GUEST` or anonymously (an empty user name).
+    ///
+    /// Any other user gets a signed session or none: the server's unsigned final
+    /// SESSION_SETUP response is not authenticated, so its guest flag is not trusted, and
+    /// setup fails with [`crate::SecurityViolation::UnsignedMessage`]. A server that maps a
+    /// named user to its guest account is therefore refused; log on as `/GUEST` instead.
     RequiredUnlessGuest,
     /// Sign every session, and reject guest and anonymous sessions.
     /// The client also tells the server that it requires signing (`SIGNING_REQUIRED`).
