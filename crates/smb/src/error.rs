@@ -280,6 +280,12 @@ pub enum Error {
     UrlParseError(#[from] url::ParseError),
     #[error("Unsupported authentication mechanism: {0}")]
     UnsupportedAuthenticationMechanism(String),
+    /// The server's NTLM CHALLENGE has an AV pair (MS-NLMP 2.2.2.1) that only the client
+    /// may send: `MsvAvSingleHost` (8), `MsvAvTargetName` (9) or `MsvAvChannelBindings`
+    /// (10), or `MsvAvFlags` (6) with any value other than 0x1. The client's NTLMv2 proof
+    /// covers the CHALLENGE's pairs, so it would vouch for them.
+    #[error("The server's NTLM CHALLENGE has the client-only AV pair {av_id}")]
+    NtlmChallengeAvPair { av_id: u16 },
     #[error("Compression error: {0}")]
     CompressionError(#[from] crate::compression::CompressionError),
     #[error("Message processing failed. {0}")]
@@ -414,6 +420,7 @@ impl From<Error> for std::io::Error {
                 ErrorKind::TimedOut
             }
             Error::InvalidMessage(_)
+            | Error::NtlmChallengeAvPair { .. }
             | Error::BinRWError(_)
             | Error::SmbMessageError(_)
             | Error::UnexpectedMessageCommand(_)

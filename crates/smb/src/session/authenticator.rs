@@ -144,6 +144,65 @@ impl SspiAuthenticator {
         Ok(())
     }
 
+    /// Fails if `gss_token` has an NTLM CHALLENGE whose TargetInfo has an AV pair that only
+    /// the client may send (MS-NLMP 2.2.2.1).
+    ///
+    /// SSPI copies the CHALLENGE's pairs into the AUTHENTICATE message's, which the NTLMv2
+    /// proof covers, ahead of its own `MsvAvFlags`. So a server could make the client vouch
+    /// for the server's flags (no MIC), channel bindings or target name, which matters if
+    /// the exchange is relayed to another server. A server sends the names and
+    /// `MsvAvTimestamp` (MS-NLMP 3.2.5.1.1), and at most `MsvAvFlags` = 0x1, constrained
+    /// authentication (2.2.2.1).
+    ///
+    /// The CHALLENGE is found by its signature rather than by parsing SPNEGO, so a token that
+    /// SSPI's DER parser reads differently can't hide it. Every pair up to the end of
+    /// TargetInfo is checked, also past an `MsvAvEOL`, because SSPI reads them all.
+    fn check_ntlm_challenge(gss_token: &[u8]) -> crate::Result<()> {
+        const SIGNATURE: &[u8] = b"NTLMSSP\0";
+        const CHALLENGE_MESSAGE: u32 = 2;
+        const AV_FLAGS: u16 = 6;
+        const AV_FLAGS_CONSTRAINED: u32 = 0x1;
+        const CLIENT_ONLY: [u16; 3] = [
+            8,  // MsvAvSingleHost
+            9,  // MsvAvTargetName
+            10, // MsvAvChannelBindings
+        ];
+        let u16_at = |b: &[u8], i: usize| b.get(i..i + 2).map(|v| u16::from_le_bytes([v[0], v[1]]));
+        let u32_at = |b: &[u8], i: usize| {
+            b.get(i..i + 4)
+                .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+        };
+
+        for start in (0..gss_token.len()).filter(|&i| gss_token[i..].starts_with(SIGNATURE)) {
+            let message = &gss_token[start..];
+            if u32_at(message, 8) != Some(CHALLENGE_MESSAGE) {
+                continue;
+            }
+            // TargetInfoFields: Len (2), MaxLen (2), BufferOffset (4), from the message start.
+            let (Some(len), Some(offset)) = (u16_at(message, 40), u32_at(message, 44)) else {
+                continue;
+            };
+            let Some(target_info) = (offset as usize)
+                .checked_add(len.into())
+                .and_then(|end| message.get(offset as usize..end))
+            else {
+                // Out of bounds even of the whole token: SSPI can't read it either.
+                continue;
+            };
+            let mut pairs = target_info;
+            while let (Some(av_id), Some(av_len)) = (u16_at(pairs, 0), u16_at(pairs, 2)) {
+                let value = pairs.get(4..4 + usize::from(av_len)).unwrap_or(&pairs[4..]);
+                let forbidden = CLIENT_ONLY.contains(&av_id)
+                    || (av_id == AV_FLAGS && value != AV_FLAGS_CONSTRAINED.to_le_bytes());
+                if forbidden {
+                    return Err(Error::NtlmChallengeAvPair { av_id });
+                }
+                pairs = &pairs[(4 + value.len()).min(pairs.len())..];
+            }
+        }
+        Ok(())
+    }
+
     fn get_available_ssp_pkgs(config: &AuthMethodsConfig) -> String {
         let krb_pku2u_config = if cfg!(feature = "kerberos") && config.kerberos {
             "kerberos,!pku2u"
@@ -177,6 +236,7 @@ impl Authenticator for SspiAuthenticator {
             builder = builder.with_target_name(&target_name)
         }
 
+        Self::check_ntlm_challenge(gss_token)?;
         let mut input_buffers = vec![];
         input_buffers.push(SecurityBuffer::new(gss_token.to_owned(), BufferType::Token));
         builder = builder.with_input(&mut input_buffers);
@@ -258,13 +318,88 @@ mod tests {
     use sspi::{Credentials, ErrorKind, SecurityStatus, ServerRequestFlags, Username};
 
     /// What the client gets instead of the real server's tokens.
-    #[derive(PartialEq)]
     enum ServerToken {
         Real,
         CorruptMic,
         OmitMic,
         /// With this `negState`.
         OmitSupportedMech(u8),
+        /// The real CHALLENGE, with `info` of its TargetInfo as its TargetInfo. The client
+        /// refuses it with [`Error::NtlmChallengeAvPair`] for `rejects`, or else answers it
+        /// with an AUTHENTICATE message.
+        TargetInfo {
+            info: Box<dyn Fn(&[u8]) -> Vec<u8>>,
+            rejects: Option<u16>,
+        },
+    }
+
+    const AV_EOL: u16 = 0;
+    const AV_NB_COMPUTER_NAME: u16 = 1;
+    const AV_NB_DOMAIN_NAME: u16 = 2;
+    const AV_DNS_COMPUTER_NAME: u16 = 3;
+    const AV_DNS_DOMAIN_NAME: u16 = 4;
+    const AV_DNS_TREE_NAME: u16 = 5;
+    const AV_FLAGS: u16 = 6;
+    const AV_TIMESTAMP: u16 = 7;
+    const AV_SINGLE_HOST: u16 = 8;
+    const AV_TARGET_NAME: u16 = 9;
+    const AV_CHANNEL_BINDINGS: u16 = 10;
+
+    /// An AV_PAIR (MS-NLMP 2.2.2.1).
+    fn av(id: u16, value: &[u8]) -> Vec<u8> {
+        let len = value.len() as u16;
+        [&id.to_le_bytes()[..], &len.to_le_bytes(), value].concat()
+    }
+
+    fn utf16(name: &str) -> Vec<u8> {
+        name.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    /// The NTLM message in `token`.
+    fn ntlm_message(token: &[u8]) -> Vec<u8> {
+        let at = token.windows(8).position(|w| w == b"NTLMSSP\0").unwrap();
+        token[at..].to_vec()
+    }
+
+    /// The TargetInfo of the NTLM CHALLENGE in `challenge`.
+    fn target_info(challenge: &[u8]) -> Vec<u8> {
+        let ntlm = ntlm_message(challenge);
+        let len = u16::from_le_bytes([ntlm[40], ntlm[41]]) as usize;
+        let offset = u32::from_le_bytes(ntlm[44..48].try_into().unwrap()) as usize;
+        ntlm[offset..offset + len].to_vec()
+    }
+
+    /// The pair `id` of `info`, whole.
+    fn find_av(info: &[u8], id: u16) -> Vec<u8> {
+        let mut rest = info;
+        while !rest.is_empty() {
+            let len = u16::from_le_bytes([rest[2], rest[3]]) as usize;
+            if u16::from_le_bytes([rest[0], rest[1]]) == id {
+                return rest[..4 + len].to_vec();
+            }
+            rest = &rest[4 + len..];
+        }
+        panic!("no AV pair {id}");
+    }
+
+    /// A NegTokenResp (RFC 4178) for NTLM, with the CHALLENGE in `challenge` but `info` as
+    /// its TargetInfo.
+    fn with_target_info(challenge: &[u8], info: &[u8]) -> Vec<u8> {
+        let mut ntlm = ntlm_message(challenge);
+        let len = (info.len() as u16).to_le_bytes();
+        let offset = (ntlm.len() as u32).to_le_bytes();
+        ntlm[40..42].copy_from_slice(&len);
+        ntlm[42..44].copy_from_slice(&len);
+        ntlm[44..48].copy_from_slice(&offset);
+        ntlm.extend(info);
+        const ACCEPT_INCOMPLETE: [u8; 5] = [0xa0, 3, 0x0a, 1, 1];
+        // supportedMech: NTLMSSP, 1.3.6.1.4.1.311.2.2.10.
+        let mech = [0xa1, 12, 0x06, 10, 0x2b, 6, 1, 4, 1, 0x82, 0x37, 2, 2, 10];
+        let token = der(0xa2, &der(0x04, &ntlm));
+        der(
+            0xa1,
+            &der(0x30, &[&ACCEPT_INCOMPLETE[..], &mech, &token].concat()),
+        )
     }
 
     /// A DER element.
@@ -361,6 +496,26 @@ mod tests {
             assert!(!client.authentication_completed().unwrap());
             return;
         }
+        let challenge = match &server_token {
+            ServerToken::TargetInfo { info, rejects } => {
+                let challenge = with_target_info(&challenge, &info(&target_info(&challenge)));
+                let result = client.next(&challenge).await;
+                match *rejects {
+                    Some(av_id) => assert!(
+                        matches!(result, Err(Error::NtlmChallengeAvPair { av_id: id }) if id == av_id),
+                        "{result:?}"
+                    ),
+                    // The SSPI server can't verify it: the NTLM MIC covers the CHALLENGE it sent.
+                    None => {
+                        assert!(!result.unwrap().is_empty());
+                        assert!(client.has_session_key().unwrap());
+                    }
+                }
+                assert!(!client.authentication_completed().unwrap());
+                return;
+            }
+            _ => challenge,
+        };
         let authenticate = client.next(&challenge).await.unwrap();
         assert!(!authenticate.is_empty());
         assert!(client.has_session_key().unwrap());
@@ -374,16 +529,16 @@ mod tests {
         assert_eq!(status, SecurityStatus::Ok);
         assert!(!final_token.is_empty());
 
-        if server_token == ServerToken::CorruptMic {
+        if matches!(server_token, ServerToken::CorruptMic) {
             // The final field is the MIC OCTET STRING; change its last byte,
             // preserving the DER structure so this tests signature verification.
             *final_token.last_mut().unwrap() ^= 1;
-        } else if server_token == ServerToken::OmitMic {
+        } else if matches!(server_token, ServerToken::OmitMic) {
             // NegTokenResp containing only negState = accept-completed.
             final_token = vec![0xa1, 7, 0x30, 5, 0xa0, 3, 0x0a, 1, 0];
         }
         let result = client.next(&final_token).await;
-        if server_token == ServerToken::CorruptMic {
+        if matches!(server_token, ServerToken::CorruptMic) {
             assert!(
                 matches!(result, Err(Error::SspiError(error)) if error.error_type == ErrorKind::MessageAltered)
             );
@@ -392,7 +547,7 @@ mod tests {
             assert!(result.unwrap().is_empty());
             assert_eq!(
                 client.authentication_completed().unwrap(),
-                server_token == ServerToken::Real
+                matches!(server_token, ServerToken::Real)
             );
             assert_eq!(
                 client.session_key().unwrap().full_session_key(),
@@ -425,6 +580,74 @@ mod tests {
         const ACCEPT_INCOMPLETE: u8 = 1;
         for neg_state in [ACCEPT_COMPLETED, ACCEPT_INCOMPLETE] {
             check_spnego_exchange(ServerToken::OmitSupportedMech(neg_state)).await;
+        }
+    }
+
+    /// What a Windows or Samba server puts in its CHALLENGE (MS-NLMP 3.2.5.1.1): the names,
+    /// the timestamp of `real` and, for a constrained account, `MsvAvFlags` = 0x1.
+    fn server_target_info(real: &[u8], flags: Option<u32>) -> Vec<u8> {
+        let mut info = [
+            av(AV_NB_DOMAIN_NAME, &utf16("DOMAIN")),
+            av(AV_NB_COMPUTER_NAME, &utf16("SERVER")),
+            av(AV_DNS_DOMAIN_NAME, &utf16("domain.example.com")),
+            av(AV_DNS_COMPUTER_NAME, &utf16("server.domain.example.com")),
+            av(AV_DNS_TREE_NAME, &utf16("domain.example.com")),
+        ]
+        .concat();
+        if let Some(flags) = flags {
+            info.extend(av(AV_FLAGS, &flags.to_le_bytes()));
+        }
+        info.extend(find_av(real, AV_TIMESTAMP));
+        info.extend(av(AV_EOL, &[]));
+        info
+    }
+
+    /// The client answers a CHALLENGE like a Windows or Samba server's. The SSPI server's
+    /// own CHALLENGE, with the same pairs but empty names, completes the exchange in
+    /// [`session_key_precedes_spnego_completion`].
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn usual_challenge_av_pairs_authenticate() {
+        for flags in [None, Some(0x1)] {
+            check_spnego_exchange(ServerToken::TargetInfo {
+                info: Box::new(move |real| server_target_info(real, flags)),
+                rejects: None,
+            })
+            .await;
+        }
+    }
+
+    /// SSPI copies the CHALLENGE's AV pairs into the AUTHENTICATE message's, which the
+    /// client's NTLMv2 proof covers, ahead of its own `MsvAvFlags`. The client refuses those
+    /// that only a client may send, also after an `MsvAvEOL`.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn challenge_with_client_only_av_pairs_is_rejected() {
+        let no_mic = || av(AV_FLAGS, &0u32.to_le_bytes());
+        let channel_bindings = || av(AV_CHANNEL_BINDINGS, &[0xcb; 16]);
+        // Each is put ahead of the usual pairs, unless `after` is set.
+        let cases: [(Vec<u8>, u16, bool); 6] = [
+            ([no_mic(), channel_bindings()].concat(), AV_FLAGS, false),
+            (channel_bindings(), AV_CHANNEL_BINDINGS, false),
+            (
+                av(AV_TARGET_NAME, &utf16("cifs/other")),
+                AV_TARGET_NAME,
+                false,
+            ),
+            (av(AV_SINGLE_HOST, &[0; 48]), AV_SINGLE_HOST, false),
+            (av(AV_FLAGS, &0x2u32.to_le_bytes()), AV_FLAGS, false),
+            (no_mic(), AV_FLAGS, true),
+        ];
+        for (pairs, av_id, after) in cases {
+            check_spnego_exchange(ServerToken::TargetInfo {
+                info: Box::new(move |real| {
+                    let usual = server_target_info(real, None);
+                    match after {
+                        false => [&pairs[..], &usual].concat(),
+                        true => [&usual[..], &pairs].concat(),
+                    }
+                }),
+                rejects: Some(av_id),
+            })
+            .await;
         }
     }
 
