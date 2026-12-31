@@ -77,8 +77,11 @@ still uses, since even an accepted guest response isn't signed: a ready one, or
 one that ended (logged off, or closed by the server) while a handler still holds
 it. Otherwise the old session's handlers would find the new session's keys under
 their ID. `session_ended` removes only the very session it is given, and keeps a
-weak reference to it for that check. `SessionSetup::registered` tells the cleanup
-whether there is something to remove.
+weak reference to it for that check. This is stricter than MS-SMB2 3.2.5.3, which
+handles a response with an ID no longer in `Connection.SessionTable` as a new
+authentication (see "Where smb-rs is stricter than MS-SMB2" in
+[signing.md](signing.md)). `SessionSetup::registered` tells the cleanup whether
+there is something to remove.
 
 Until it is registered, the worker doesn't know the session. An encrypted
 message for it is then a `SecurityViolation::UnknownEncryptedSession`, which
