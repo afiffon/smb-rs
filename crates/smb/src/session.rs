@@ -112,6 +112,15 @@ impl Session {
                 },
             ));
         }
+        // A channel binds only to the session's own server.
+        if self.conn_info.negotiation.server_guid != conn_info.negotiation.server_guid {
+            return Err(Error::SessionBindRejected(
+                BindRejection::ServerGuidMismatch {
+                    session: self.conn_info.negotiation.server_guid,
+                    connection: conn_info.negotiation.server_guid,
+                },
+            ));
+        }
         // A binding request is always signed; `SigningMode::Disabled` never signs it.
         if conn_info.config.signing_mode == SigningMode::Disabled {
             return Err(SecurityPolicyError::BindingRequiresSigning.into());
@@ -451,5 +460,45 @@ impl Session {
     /// nothing.
     pub(crate) fn tree_for_test(&self) -> Tree {
         crate::tree::tests::tree_for_test(&self.session_handler, &self.primary_channel.conn_info)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Session;
+    use crate::connection::{SigningMode, transformer::tests::conn_info};
+    use crate::error::BindRejection;
+    use crate::{Error, sync_helpers::Arc};
+    use smb_dtyp::Guid;
+
+    /// A channel is bound only to a connection to the session's own server, as its
+    /// ServerGuid identifies it. The check comes before anything is sent.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn bind_rejects_another_server_guid() {
+        let session = Session::for_test(1).await;
+        let mut other = conn_info(SigningMode::Disabled);
+        other.negotiation.server_guid = Guid::MAX;
+        let identity = sspi::AuthIdentity {
+            username: sspi::Username::parse("user").unwrap(),
+            password: "password".to_string().into(),
+        };
+
+        let result = session
+            .bind(
+                identity,
+                &crate::connection::tests::handler_without_worker(),
+                &Arc::new(other),
+            )
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(Error::SessionBindRejected(
+                    BindRejection::ServerGuidMismatch { .. }
+                ))
+            ),
+            "{result:?}"
+        );
     }
 }

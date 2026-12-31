@@ -22,7 +22,8 @@ one, and why each rule exists.
 - **Alternate channels are not in the map.** A multichannel connection is
   stored only in its session's `ClientSessionInfo`. It is closed if binding
   fails. It connects to the interface's IP address, with the primary
-  connection's port (TCP) or the configured port (RDMA).
+  connection's port (TCP) or the configured port (RDMA), and binding checks
+  that the server reports the session's ServerGuid.
 
 ## Shares
 

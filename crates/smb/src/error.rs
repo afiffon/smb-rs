@@ -177,6 +177,11 @@ pub enum BindRejection {
     /// (MS-SMB2 3.3.5.5: the server may fail with STATUS_USER_SESSION_DELETED).
     #[error("the connection's client GUID {connection} differs from the session's {session}")]
     ClientGuidMismatch { session: Guid, connection: Guid },
+    /// The new connection's server reports another ServerGuid (MS-SMB2 2.2.4) than the
+    /// session's server: it is a different server, so the client doesn't send it the
+    /// session's credentials.
+    #[error("the connection's server GUID {connection} differs from the session's {session}")]
+    ServerGuidMismatch { session: Guid, connection: Guid },
     /// The session is a guest or anonymous session (MS-SMB2 3.3.5.5: STATUS_NOT_SUPPORTED).
     /// A binding request must be signed, and such a session has no signing key.
     #[error("the session is a guest or anonymous session")]
