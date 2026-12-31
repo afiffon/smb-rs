@@ -222,7 +222,7 @@ impl DialectMethods for Smb311 {
         let encryption = response.get_ctx_encryption_capabilities();
         let first_cipher = encryption.and_then(|ctx| ctx.ciphers.first());
         if let Some(encryption_cipher) = first_cipher {
-            if !crypto::ENCRYPTING_ALGOS.contains(encryption_cipher) {
+            if !config.allowed_ciphers().contains(encryption_cipher) {
                 return Err(Error::NegotiationError(
                     "Unsupported encryption algorithm received".into(),
                 ));

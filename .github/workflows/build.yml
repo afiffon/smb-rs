@@ -98,7 +98,7 @@ jobs:
     env:
       # By default, Samba picks AES-128-GCM and AES-128-GMAC with this client.
       SMB_TESTS_EXTRA_GLOBAL_CONFIG: |
-        server smb3 encryption algorithms = AES-128-CCM
+        server smb3 encryption algorithms = AES-128-CCM, AES-128-GCM, AES-256-CCM, AES-256-GCM
         server smb3 signing algorithms = AES-128-CMAC, HMAC-SHA256
       SSPI_KDC_URL: tcp://localhost:10088
       RUST_LOG: debug

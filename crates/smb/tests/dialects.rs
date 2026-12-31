@@ -6,6 +6,8 @@ use smb::{
     ConnectionConfig, Directory, FileCreateArgs, ReadAt, WriteAt, connection::EncryptionMode,
 };
 use smb_fscc::*;
+#[cfg(feature = "__encrypt_core")]
+use smb_msg::EncryptionCipher;
 use smb_msg::{AdditionalInfo, CreateOptions, Dialect};
 use std::sync::Arc;
 mod common;
@@ -42,6 +44,39 @@ basic_test!([Smb030, Smb0302, Smb0311], [Disabled]);
 
 basic_test!([Smb0202, Smb021], [Disabled]);
 
+/// Encrypts with each cipher in turn. The client offers only that one and requires encryption,
+/// so the connection fails unless the server uses it.
+macro_rules! cipher_test {
+    ($($cipher:ident: $feature:literal),*) => {
+        $(
+            pastey::paste! {
+                #[cfg(feature = $feature)]
+                #[test_log::test(maybe_async::test(
+                    not(feature = "async"),
+                    async(feature = "async", tokio::test(flavor = "multi_thread"))
+                ))]
+                #[serial]
+                pub async fn [<test_smbint_cipher_ $cipher:lower>]() -> Result<(), Box<dyn std::error::Error>> {
+                    test_smb_integration(
+                        ConnectionConfig::default()
+                            .with_min_dialect(Some(Dialect::Smb0311))
+                            .with_encryption_mode(EncryptionMode::Required)
+                            .with_encryption_ciphers(Some(vec![EncryptionCipher::$cipher])),
+                    )
+                    .await
+                }
+            }
+        )*
+    };
+}
+
+cipher_test!(
+    Aes128Ccm: "encrypt_aes128ccm",
+    Aes128Gcm: "encrypt_aes128gcm",
+    Aes256Ccm: "encrypt_aes256ccm",
+    Aes256Gcm: "encrypt_aes256gcm"
+);
+
 #[maybe_async::maybe_async]
 async fn test_smb_integration_dialect_encrpytion_mode(
     force_dialect: Dialect,
@@ -49,11 +84,19 @@ async fn test_smb_integration_dialect_encrpytion_mode(
 ) -> Result<(), Box<dyn std::error::Error>> {
     log::info!("Testing with dialect: {force_dialect:?}, enc? {encryption_mode:?}",);
 
-    let connection_config = ConnectionConfig::default()
-        .with_min_dialect(Some(force_dialect))
-        .with_max_dialect(Some(force_dialect))
-        .with_encryption_mode(encryption_mode);
+    test_smb_integration(
+        ConnectionConfig::default()
+            .with_min_dialect(Some(force_dialect))
+            .with_max_dialect(Some(force_dialect))
+            .with_encryption_mode(encryption_mode),
+    )
+    .await
+}
 
+#[maybe_async::maybe_async]
+async fn test_smb_integration(
+    connection_config: ConnectionConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (client, share_path) =
         make_server_connection(TestConstants::DEFAULT_SHARE, Some(connection_config)).await?;
 

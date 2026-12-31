@@ -260,7 +260,7 @@ impl Connection {
         }
 
         let encryption_algos = if !self.config.encryption_mode.is_disabled() {
-            crypto::ENCRYPTING_ALGOS.into()
+            self.config.allowed_ciphers().to_vec()
         } else {
             vec![]
         };

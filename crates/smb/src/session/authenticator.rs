@@ -5,7 +5,6 @@ use crate::connection::AuthMethodsConfig;
 use crate::connection::connection_info::ConnectionInfo;
 use crate::crypto::KeyToDerive;
 use maybe_async::maybe_async;
-use secrecy::ExposeSecret;
 use sspi::{
     AcquireCredentialsHandleResult, AuthIdentity, BufferType, ClientRequestFlags, CredentialUse,
     DataRepresentation, InitializeSecurityContextResult, Negotiate, SecurityBuffer, Sspi,
@@ -248,13 +247,7 @@ impl Authenticator for SspiAuthenticator {
     }
 
     fn session_key(&self) -> crate::Result<KeyToDerive> {
-        // Use the first 16 bytes of the session key.
-        let key_info = self.ssp.query_context_session_key()?;
-        key_info
-            .session_key
-            .expose_secret()
-            .first_chunk::<16>()
-            .copied()
+        KeyToDerive::new(self.ssp.query_context_session_key()?.session_key)
             .ok_or_else(|| Error::InvalidState("SSPI session key is shorter than 16 bytes.".into()))
     }
 }
@@ -401,7 +394,10 @@ mod tests {
                 client.authentication_completed().unwrap(),
                 server_token == ServerToken::Real
             );
-            assert_eq!(client.session_key().unwrap(), key_before_final_token);
+            assert_eq!(
+                client.session_key().unwrap().full_session_key(),
+                key_before_final_token.full_session_key()
+            );
         }
     }
 

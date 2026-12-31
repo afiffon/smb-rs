@@ -71,14 +71,14 @@ struct ScriptStep {
     /// The server token it must be called with.
     input: &'static [u8],
     output: &'static [u8],
-    key: Option<KeyToDerive>,
+    key: Option<[u8; 16]>,
     completed: bool,
 }
 
 /// Follows a script instead of a real mechanism.
 struct ScriptedAuthenticator {
     steps: VecDeque<ScriptStep>,
-    key: Option<KeyToDerive>,
+    key: Option<[u8; 16]>,
     completed: bool,
 }
 
@@ -112,7 +112,7 @@ impl Authenticator for ScriptedAuthenticator {
     }
 
     fn session_key(&self) -> crate::Result<KeyToDerive> {
-        Ok(self.key.expect("the script has no key yet"))
+        Ok(self.key.expect("the script has no key yet").into())
     }
 }
 
@@ -196,7 +196,7 @@ fn serve_setup(
                 let hash = (info.negotiation.dialect_rev == Dialect::Smb0311)
                     .then(|| hash.clone().finish().unwrap_final_hash().copied())
                     .flatten();
-                let channel = ChannelInfo::new(1, &key, &hash, &info).unwrap();
+                let channel = ChannelInfo::new(1, &key.into(), &hash, &info).unwrap();
                 let mut signer = channel.signer().unwrap().clone();
                 signer.sign_message(&mut response.header, &mut raw).unwrap();
             }

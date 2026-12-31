@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use smb_msg::{Dialect, NegotiateSecurityMode, SessionSecurityMode};
+use smb_msg::{Dialect, EncryptionCipher, NegotiateSecurityMode, SessionSecurityMode};
 use smb_transport::config::*;
 
 use crate::SecurityPolicyError;
@@ -244,6 +244,13 @@ pub struct ConnectionConfig {
     #[getset(get_copy = "pub")]
     pub(crate) encryption_mode: EncryptionMode,
 
+    /// The only ciphers to encrypt with, or `None` (the default) for all those in the build.
+    ///
+    /// SMB 3.1.1 offers them to the server in this order. SMB 3.0 and 3.0.2 always use
+    /// AES-128-CCM, so without it they can't encrypt.
+    #[getset(get = "pub")]
+    pub(crate) encryption_ciphers: Option<Vec<EncryptionCipher>>,
+
     /// Sets the signing policy for sessions on the connection.
     /// See [SigningMode] for more information.
     #[getset(get_copy = "pub")]
@@ -319,6 +326,7 @@ impl Default for ConnectionConfig {
             min_dialect: None,
             max_dialect: None,
             encryption_mode: EncryptionMode::default(),
+            encryption_ciphers: None,
             signing_mode: SigningMode::default(),
             compression: false,
             #[cfg(feature = "posix")]
@@ -374,7 +382,36 @@ impl ConnectionConfig {
                 "Default transaction size cannot be zero".to_string(),
             ));
         }
+        self._validate_ciphers()?;
         self._validate_signing(!crate::crypto::SIGNING_ALGOS.is_empty())
+    }
+
+    /// Validates that [`Self::encryption_ciphers`] has ciphers, and that the build has them.
+    fn _validate_ciphers(&self) -> crate::Result<()> {
+        let Some(ciphers) = &self.encryption_ciphers else {
+            return Ok(());
+        };
+        if ciphers.is_empty() && !self.encryption_mode.is_disabled() {
+            return Err(crate::Error::InvalidConfiguration(
+                "The list of encryption ciphers is empty; use EncryptionMode::Disabled to not encrypt"
+                    .to_string(),
+            ));
+        }
+        for cipher in ciphers {
+            if !crate::crypto::ENCRYPTING_ALGOS.contains(cipher) {
+                return Err(crate::Error::InvalidConfiguration(format!(
+                    "Encryption cipher {cipher:?} is not in this build"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The ciphers that the connection may use, if it encrypts.
+    pub(crate) fn allowed_ciphers(&self) -> &[EncryptionCipher] {
+        self.encryption_ciphers
+            .as_deref()
+            .unwrap_or(crate::crypto::ENCRYPTING_ALGOS)
     }
 
     /// Validates the signing mode against what the build can sign (`can_sign`: whether any
@@ -605,6 +642,36 @@ mod tests {
                 Err(e) => panic!("{mode:?}, {max_dialect:?}: unexpected error {e}"),
             };
             assert_eq!(actual, expected, "{mode:?}, {max_dialect:?}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_unusable_ciphers() {
+        let validate = |ciphers| {
+            ConnectionConfig::default()
+                .with_encryption_ciphers(ciphers)
+                ._validate_ciphers()
+        };
+        assert!(validate(None).is_ok());
+        assert!(validate(Some(vec![])).is_err());
+        assert!(
+            ConnectionConfig::default()
+                .with_encryption_mode(EncryptionMode::Disabled)
+                .with_encryption_ciphers(Some(vec![]))
+                ._validate_ciphers()
+                .is_ok()
+        );
+        for cipher in [
+            EncryptionCipher::Aes128Ccm,
+            EncryptionCipher::Aes128Gcm,
+            EncryptionCipher::Aes256Ccm,
+            EncryptionCipher::Aes256Gcm,
+        ] {
+            assert_eq!(
+                validate(Some(vec![cipher])).is_ok(),
+                crate::crypto::ENCRYPTING_ALGOS.contains(&cipher),
+                "{cipher:?}"
+            );
         }
     }
 

@@ -1,7 +1,7 @@
 use crypto_common::array::{Array, ArraySize};
 use smb_msg::*;
 
-use crate::crypto::{CryptoError, EncryptingAlgo};
+use crate::crypto::{CryptoError, EncryptingAlgo, KeyDeriver};
 
 /// Returns the nonce to be used for encryption/decryption (trimmed to the required size).
 ///
@@ -30,40 +30,35 @@ pub const ENCRYPTING_ALGOS: &[EncryptionCipher] = &[
 ];
 
 /// A factory method that instantiates a [`EncryptingAlgo`] implementation
-/// based on the provided encryption algorithm and key.
+/// based on the provided encryption algorithm, with a key of its size from `deriver`.
 pub fn make_encrypting_algo(
     encrypting_algorithm: EncryptionCipher,
-    encrypting_key: &[u8],
+    deriver: &KeyDeriver,
+    label: &[u8],
+    context: &[u8],
 ) -> Result<Box<dyn EncryptingAlgo>, CryptoError> {
     if !ENCRYPTING_ALGOS.contains(&encrypting_algorithm) {
         return Err(CryptoError::UnsupportedEncryptionAlgorithm(
             encrypting_algorithm,
         ));
     }
-    if cfg!(feature = "__debug-dump-keys") {
-        log::debug!(
-            "Using encryption algorithm {:?} with key {:02x?}",
-            encrypting_algorithm,
-            encrypting_key
-        );
-    }
     match encrypting_algorithm {
         #[cfg(feature = "encrypt_aes128ccm")]
-        EncryptionCipher::Aes128Ccm => Ok(super::encrypt_ccm::Aes128CcmEncryptor::build(
-            encrypting_key,
-        )?),
+        EncryptionCipher::Aes128Ccm => super::encrypt_ccm::Aes128CcmEncryptor::build(
+            &deriver.derive::<aes::Aes128>(label, context)?,
+        ),
         #[cfg(feature = "encrypt_aes256ccm")]
-        EncryptionCipher::Aes256Ccm => Ok(super::encrypt_ccm::Aes256CcmEncryptor::build(
-            encrypting_key,
-        )?),
+        EncryptionCipher::Aes256Ccm => super::encrypt_ccm::Aes256CcmEncryptor::build(
+            &deriver.derive::<aes::Aes256>(label, context)?,
+        ),
         #[cfg(feature = "encrypt_aes128gcm")]
-        EncryptionCipher::Aes128Gcm => Ok(super::encrypt_gcm::Aes128GcmEncryptor::build(
-            encrypting_key,
-        )?),
+        EncryptionCipher::Aes128Gcm => super::encrypt_gcm::Aes128GcmEncryptor::build(
+            &deriver.derive::<aes::Aes128>(label, context)?,
+        ),
         #[cfg(feature = "encrypt_aes256gcm")]
-        EncryptionCipher::Aes256Gcm => Ok(super::encrypt_gcm::Aes256GcmEncryptor::build(
-            encrypting_key,
-        )?),
+        EncryptionCipher::Aes256Gcm => super::encrypt_gcm::Aes256GcmEncryptor::build(
+            &deriver.derive::<aes::Aes256>(label, context)?,
+        ),
         #[allow(unreachable_patterns)]
         _ => unreachable!("No algorithms should reach the disabled module instead."),
     }
@@ -78,13 +73,15 @@ mod tests {
     /// not a panic; the bytes the cipher uses are still covered by the tag.
     #[test]
     fn test_ccm_decrypt_ignores_reserved_nonce_bytes() {
-        let key = [0x11; 16];
+        let key = [0x11; 16].into();
+        let deriver = KeyDeriver::new(&key);
         let header_data = [0x22; 32];
         let plaintext = b"some SMB2 message".to_vec();
         let mut nonce: EncryptionNonce = [0; 16];
         nonce[..11].copy_from_slice(&[0x33; 11]);
 
-        let mut algo = make_encrypting_algo(EncryptionCipher::Aes128Ccm, &key).unwrap();
+        let mut algo =
+            make_encrypting_algo(EncryptionCipher::Aes128Ccm, &deriver, b"", b"").unwrap();
         let mut payload = plaintext.clone();
         let signature = algo
             .encrypt(&mut payload, &header_data, &nonce)
