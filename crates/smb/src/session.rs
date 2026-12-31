@@ -112,7 +112,10 @@ impl Session {
                 },
             ));
         }
-        // A channel binds only to the session's own server.
+        // A channel binds only to the session's own server. A 3.x client disconnects a
+        // connection whose ServerGuid differs from the one known for that server
+        // (MS-SMB2 3.2.5.2). The GUID is a consistency check, not authentication
+        // (MS-SMB2 2.2.4): the signed binding exchange proves the server holds the key.
         if self.conn_info.negotiation.server_guid != conn_info.negotiation.server_guid {
             return Err(Error::SessionBindRejected(
                 BindRejection::ServerGuidMismatch {
@@ -430,12 +433,21 @@ impl Drop for SessionMessageHandler {
 }
 
 #[cfg(test)]
-#[maybe_async]
-impl Session {
+pub(crate) mod tests {
+    use super::channel::tests::channel_for_test;
+    use super::{Session, SessionAndChannel, SessionInfo, SessionMessageHandler};
+    use crate::connection::{SigningMode, transformer::tests::conn_info};
+    use crate::error::BindRejection;
+    use crate::msg_handler::HandlerReference;
+    use crate::sync_helpers::{Arc, RwLock};
+    use crate::{Error, tree::Tree};
+    use smb_dtyp::Guid;
+    use std::sync::atomic::AtomicU32;
+
     /// A session that was never set up, on a connection with no worker, for tests that
     /// never send.
-    pub(crate) async fn for_test(session_id: u64) -> Session {
-        use crate::connection::transformer::tests::conn_info;
+    #[maybe_async::maybe_async]
+    pub(crate) async fn session_for_test(session_id: u64) -> Session {
         const FIRST_CHANNEL_ID: u32 = 1;
         let info = Arc::new(conn_info(SigningMode::Disabled));
         let session_info = Arc::new(RwLock::new(SessionInfo::new(session_id)));
@@ -445,7 +457,7 @@ impl Session {
         )));
         let upstream = crate::connection::tests::handler_without_worker();
         let primary_channel =
-            Channel::for_test(FIRST_CHANNEL_ID, &upstream, &info, &setup, session_id);
+            channel_for_test(FIRST_CHANNEL_ID, &upstream, &info, &setup, session_id);
         let session_handler =
             HandlerReference::new(SessionMessageHandler::new(primary_channel.handler.clone()));
         Session {
@@ -456,26 +468,20 @@ impl Session {
         }
     }
 
-    /// A disk tree on this session that is already disconnected, so dropping it sends
+    /// A disk tree on `session` that is already disconnected, so dropping it sends
     /// nothing.
-    pub(crate) fn tree_for_test(&self) -> Tree {
-        crate::tree::tests::tree_for_test(&self.session_handler, &self.primary_channel.conn_info)
+    pub(crate) fn tree_on_session_for_test(session: &Session) -> Tree {
+        crate::tree::tests::tree_for_test(
+            &session.session_handler,
+            &session.primary_channel.conn_info,
+        )
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Session;
-    use crate::connection::{SigningMode, transformer::tests::conn_info};
-    use crate::error::BindRejection;
-    use crate::{Error, sync_helpers::Arc};
-    use smb_dtyp::Guid;
 
     /// A channel is bound only to a connection to the session's own server, as its
     /// ServerGuid identifies it. The check comes before anything is sent.
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn bind_rejects_another_server_guid() {
-        let session = Session::for_test(1).await;
+        let session = session_for_test(1).await;
         let mut other = conn_info(SigningMode::Disabled);
         other.negotiation.server_guid = Guid::MAX;
         let identity = sspi::AuthIdentity {

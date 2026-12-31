@@ -1151,6 +1151,7 @@ impl MultiChannelUtils {
 mod tests {
     use super::*;
     use crate::connection::worker::tests::{frame, message, response};
+    use crate::session::tests::{session_for_test, tree_on_session_for_test};
     use crate::{FileAccessMask, connection::SigningMode};
     use smb_dtyp::{Guid, binrw_util::prelude::FileTime};
     use smb_msg::{
@@ -1249,8 +1250,8 @@ mod tests {
         share: &UncPath,
         identity: &AuthIdentity,
     ) -> Arc<Tree> {
-        let session = Arc::new(Session::for_test(1).await);
-        let tree = Arc::new(session.tree_for_test());
+        let session = Arc::new(session_for_test(1).await);
+        let tree = Arc::new(tree_on_session_for_test(&session));
         let address = "127.0.0.1:1".parse().unwrap();
         let connected = ClientConectedTree {
             connection: ConnectionKey::new(share.server(), address, &client.config.connection),
