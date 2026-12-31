@@ -186,3 +186,27 @@ fn aces_are_bounded_by_acl_size() {
     assert_eq!(acl.ace.len(), 1);
     assert_eq!(cursor.position(), bytes.len() as u64);
 }
+
+/// MS-DTYP 2.4.6: the parts are found by their offsets, in any order.
+#[test]
+fn sd_parts_are_read_by_offset() {
+    let dacl = acl_bytes(&[access_allowed_ace(1, 0, 0x001F_01FF, &[])], &[]);
+    let mut audit = access_allowed_ace(5, 18, 1, &[]);
+    audit[0] = AceType::SystemAudit as u8;
+    let sacl = acl_bytes(&[audit], &[]);
+    let mut sd = vec![1u8, 0];
+    let control = SecurityDescriptorControl::new()
+        .with_self_relative(true)
+        .with_sacl_present(true)
+        .with_dacl_present(true);
+    sd.extend(control.into_bytes());
+    sd.extend([0; 8]); // no owner, no group
+    sd.extend((20 + dacl.len() as u32).to_le_bytes()); // OffsetSacl
+    sd.extend(20u32.to_le_bytes()); // OffsetDacl
+    sd.extend(&dacl);
+    sd.extend(&sacl);
+
+    let parsed = SecurityDescriptor::read_le(&mut binrw::io::Cursor::new(&sd)).unwrap();
+    assert_eq!(parsed.dacl, Some(read_acl(&dacl).unwrap()));
+    assert_eq!(parsed.sacl, Some(read_acl(&sacl).unwrap()));
+}
