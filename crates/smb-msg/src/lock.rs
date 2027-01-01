@@ -15,6 +15,7 @@ pub struct LockRequest {
     /// Number of SMB2_LOCK_ELEMENT structures in the locks array.
     /// Must be greater than or equal to 1.
     #[bw(try_calc = locks.len().try_into())]
+    #[br(temp)]
     lock_count: u16,
     /// Lock sequence information for the request.
     pub lock_sequence: LockSequence,

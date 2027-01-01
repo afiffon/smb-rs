@@ -47,6 +47,7 @@ pub struct QueryDirectoryRequest {
     /// Length in bytes of the search pattern.
     /// Set to zero if no search pattern is provided.
     #[bw(try_calc = file_name.size().try_into())]
+    #[br(temp)]
     file_name_length: u16, // in bytes.
     /// The maximum number of bytes the server is allowed to return in the response.
     #[br(assert((file_name_offset.value == 0) == (file_name_length == 0)))]
