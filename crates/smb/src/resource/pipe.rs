@@ -229,12 +229,21 @@ impl PipeRpcConnection {
     pub const PACKED_DREP: u32 = 0x10;
 
     /// Parses a received PDU and checks what every reply needs: the packed
-    /// DREP this crate encodes ([C706] 14.1), and a single fragment
+    /// DREP this crate encodes ([C706] 14.1), a single fragment
+    /// ([C706] 12.6.3.1), and the `call_id` of the request it answers
     /// ([C706] 12.6.3.1).
     ///
     /// [C706]: https://pubs.opengroup.org/onlinepubs/9629399/chap12.htm
-    fn _parse_reply(data: &[u8]) -> Result<DceRpcCoResponsePkt, SmbRpcError> {
+    fn _parse_reply(data: &[u8], call_id: u32) -> Result<DceRpcCoResponsePkt, SmbRpcError> {
         let reply = DceRpcCoResponsePkt::try_from(data).map_err(SmbRpcError::ParsePdu)?;
+
+        if reply.call_id() != call_id {
+            return Err(InvalidPdu::CallIdMismatch {
+                expected: call_id,
+                actual: reply.call_id(),
+            }
+            .into());
+        }
 
         if reply.packed_drep() != Self::PACKED_DREP {
             return Err(InvalidPdu::UnsupportedPackedDrep {
@@ -313,7 +322,7 @@ impl PipeRpcConnection {
             )
             .await?;
         let content = read_result.message.content.to_read()?;
-        Ok(Self::_parse_reply(content.buffer.as_ref())?)
+        Ok(Self::_parse_reply(content.buffer.as_ref(), call_id)?)
     }
 
     pub fn pipe(&self) -> &Pipe {
@@ -339,9 +348,10 @@ impl BoundRpcConnection for PipeRpcConnection {
             stub_data: stub_input.to_vec(),
         }
         .into();
+        let call_id = self.next_call_id;
         let req = DceRpcCoRequestPkt::new(
             req,
-            self.next_call_id,
+            call_id,
             DceRpcCoPktFlags::new()
                 .with_first_frag(true)
                 .with_last_frag(true),
@@ -361,7 +371,7 @@ impl BoundRpcConnection for PipeRpcConnection {
             .await
             .map_err(|e| SmbRpcError::Transport(Box::new(e)))?;
 
-        let response = match Self::_parse_reply(res.as_ref())?.into_content() {
+        let response = match Self::_parse_reply(res.as_ref(), call_id)?.into_content() {
             DcRpcCoPktResponseContent::Response(dc_rpc_co_pkt_response) => dc_rpc_co_pkt_response,
             content => {
                 return Err(InvalidPdu::UnexpectedType {
@@ -402,8 +412,9 @@ impl DerefMut for Pipe {
 mod tests {
     use super::{
         BindError, DcRpcCoPktBindAck, DcRpcCoPktBindAckReason, DcRpcCoPktBindAckResult,
-        DceRpcCoPktBindAckDefResult, DceRpcSyntaxId, NdrSyntax, NdrSyntaxes, OfferedSyntax,
-        PipeRpcConnection, SyntaxResult,
+        DcRpcCoPktResponse, DceRpcCoPktBindAckDefResult, DceRpcCoPktFlags, DceRpcCoResponsePkt,
+        DceRpcSyntaxId, InvalidPdu, NdrSyntax, NdrSyntaxes, OfferedSyntax, PipeRpcConnection,
+        SmbRpcError, SyntaxResult,
     };
     use DcRpcCoPktBindAckReason::*;
     use DceRpcCoPktBindAckDefResult::*;
@@ -460,6 +471,39 @@ mod tests {
         };
         let offered = PipeRpcConnection::offered_syntaxes(offered);
         PipeRpcConnection::check_bind_results(&bind_ack, &offered)
+    }
+
+    /// A reply answers the request with the same `call_id`.
+    #[test]
+    fn test_parse_reply_checks_call_id() {
+        let reply: Vec<u8> = DceRpcCoResponsePkt::new(
+            DcRpcCoPktResponse {
+                context_id: 0,
+                cancel_count: 0,
+                stub_data: vec![1, 2, 3],
+            }
+            .into(),
+            7,
+            DceRpcCoPktFlags::new()
+                .with_first_frag(true)
+                .with_last_frag(true),
+            PipeRpcConnection::PACKED_DREP,
+        )
+        .try_into()
+        .unwrap();
+
+        assert!(PipeRpcConnection::_parse_reply(&reply, 7).is_ok());
+        let result = PipeRpcConnection::_parse_reply(&reply, 8);
+        assert!(
+            matches!(
+                result,
+                Err(SmbRpcError::InvalidPdu(InvalidPdu::CallIdMismatch {
+                    expected: 8,
+                    actual: 7
+                }))
+            ),
+            "expected CallIdMismatch, got {result:?}"
+        );
     }
 
     #[test]

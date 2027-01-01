@@ -1050,7 +1050,16 @@ impl ResourceHandle {
     #[maybe_async]
     #[inline]
     /// Sends an SMB2 CANCEL for the pending async request `ids` (MS-SMB2 3.2.4.24).
+    ///
+    /// Fails with [`Error::InvalidState`] without sending anything while `ids` are still
+    /// unset, before the request's interim response has arrived: a CANCEL for an unknown
+    /// MessageId is a protocol error the server may answer by dropping the connection.
     pub async fn send_cancel(&self, ids: AsyncIds) -> crate::Result<SendMessageResult> {
+        if ids == AsyncIds::NONE {
+            return Err(Error::InvalidState(
+                "No interim response yet: the request has no AsyncId to cancel".to_string(),
+            ));
+        }
         let mut outgoing_message = OutgoingMessage::new(CancelRequest {}.into());
         outgoing_message.message.header.message_id = ids.msg_id;
         outgoing_message.message.header.to_async(ids.async_id);
@@ -1241,5 +1250,26 @@ pub(crate) mod tests {
                 "unexpected result: {result:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    // Not `super::*`: its `maybe_async::*` would make `#[test]` ambiguous in sync builds.
+    use super::tests::closed_handle_for_test;
+    use crate::{Error, msg_handler::AsyncIds};
+
+    /// A CANCEL before the interim response has no ids to carry, so it is refused
+    /// before anything is sent.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_send_cancel_without_async_ids_is_refused() {
+        let handle = closed_handle_for_test("cancel").await;
+        let result = handle.send_cancel(AsyncIds::NONE).await;
+        assert!(
+            // The test tree is closed, so a CANCEL that got as far as the tree would fail
+            // with a different `InvalidState`.
+            matches!(result, Err(Error::InvalidState(ref m)) if m.contains("no AsyncId")),
+            "expected the no-AsyncId error, got {result:?}"
+        );
     }
 }

@@ -748,7 +748,6 @@ pub struct AppInstanceId {
 #[smb_request_response(size = 24)]
 pub struct AppInstanceVersion {
     reserved: u16,
-    reserved: u16,
     reserved: u32,
     /// Most significant value of the version
     pub app_instance_version_high: u64,
@@ -1010,6 +1009,143 @@ mod tests {
             0000000000001000000000000000490100000c000000090000000c0000009800000058000000200000001000040000001800080000
             004d7841630000000000000000ff011f000000000010000400000018002000000051466964000000002ae7010000000400d9cf17b0
             0000000000000000000000000000000000000000"
+    }
+
+    // A CREATE request that smb-rs sent to Samba 4.22.11 (SMB 3.1.1), captured with
+    // tcpdump. tshark decodes the SMB2_CREATE_APP_INSTANCE_VERSION context as Struct
+    // Size 24, Reserved 0, Padding 0, version 1.2, and Samba opened the file.
+    test_request! {
+        app_instance_version: Create {
+            requested_oplock_level: OplockLevel::None,
+            impersonation_level: ImpersonationLevel::Impersonation,
+            desired_access: FileAccessMask::from_bytes(0x0012019fu32.to_le_bytes()),
+            file_attributes: FileAttributes::new(),
+            share_access: ShareAccessFlags::new()
+                .with_read(true)
+                .with_write(true)
+                .with_delete(true),
+            create_disposition: CreateDisposition::OverwriteIf,
+            create_options: CreateOptions::new(),
+            name: "probe_appinst.bin".into(),
+            contexts: vec![
+                DurableHandleRequestV2 {
+                    timeout: 0,
+                    flags: DurableHandleV2Flags::new(),
+                    create_guid: 0x11112222333344445555666677778888u128.to_le_bytes().into(),
+                }
+                .into(),
+                AppInstanceId {
+                    app_instance_id: 0x99990000aaaabbbbccccddddeeeeffffu128.to_le_bytes().into(),
+                }
+                .into(),
+                AppInstanceVersion {
+                    app_instance_version_high: 1,
+                    app_instance_version_low: 2,
+                }
+                .into(),
+            ]
+            .into(),
+        } => "3900000002000000000000000000000000000000000000009f0112000000000007000000050000000000000078002200a000
+        0000a8000000700072006f00620065005f0061007000700069006e00730074002e00620069006e00000000000000380000001000
+        04000000180020000000444832510000000000000000000000000000000000000000888877776666555544443333222211113800
+        000010001000000020001400000045bca66aefa7f74a9008fa462e144d7414000000ffffeeeeddddccccbbbbaaaa000099990000
+        000000000000100010000000200018000000b982d0b73b56074fa07b524a8116a01018000000000000000100000000000000020000
+        0000000000"
+    }
+
+    // CREATE requests from Samba's own client (libsmb, through its Python bindings)
+    // asking for an exclusive and a batch oplock, and Samba 4.22.11's responses
+    // granting them, captured with tcpdump. tshark decodes the oplock levels as
+    // "Exclusive oplock (0x08)" and "Batch oplock (0x09)". Read-only: with no create
+    // contexts, Samba sends CreateContextsOffset 0 and smb-rs writes a nonzero one.
+    test_request_read! {
+        samba_exclusive_oplock: Create {
+            requested_oplock_level: OplockLevel::Exclusive,
+            impersonation_level: ImpersonationLevel::Impersonation,
+            desired_access: FileAccessMask::from_bytes(0x0012019fu32.to_le_bytes()),
+            file_attributes: FileAttributes::new(),
+            share_access: ShareAccessFlags::new(),
+            create_disposition: CreateDisposition::OverwriteIf,
+            create_options: CreateOptions::new(),
+            name: "oplock_excl.txt".into(),
+            contexts: vec![].into(),
+        } => "3900000802000000000000000000000000000000000000009f0112000000000000000000050000000000000078001e00
+        00000000000000006f0070006c006f0063006b005f006500780063006c002e007400780074000000"
+    }
+
+    test_response_read! {
+        samba_exclusive_oplock: Create {
+            oplock_level: OplockLevel::Exclusive,
+            flags: CreateResponseFlags::new(),
+            create_action: CreateAction::Created,
+            creation_time: 0x01dd996adebfb42a.into(),
+            last_access_time: 0x01dd996adebfb42a.into(),
+            last_write_time: 0x01dd996adebfb42a.into(),
+            change_time: 0x01dd996adebfb42a.into(),
+            allocation_size: 0,
+            endof_file: 0,
+            file_attributes: FileAttributes::new().with_archive(true),
+            file_id: [
+                0xd4, 0x34, 0x33, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x6c, 0x99, 0x08, 0x13, 0x00, 0x00,
+                0x00, 0x00,
+            ]
+            .into(),
+            create_contexts: vec![].into(),
+        } => "59000800020000002ab4bfde6a99dd012ab4bfde6a99dd012ab4bfde6a99dd012ab4bfde6a99dd010000000000000000
+        00000000000000002000000000000000d43433b0000000006c990813000000000000000000000000"
+    }
+
+    test_request_read! {
+        samba_batch_oplock: Create {
+            requested_oplock_level: OplockLevel::Batch,
+            impersonation_level: ImpersonationLevel::Impersonation,
+            desired_access: FileAccessMask::from_bytes(0x0012019fu32.to_le_bytes()),
+            file_attributes: FileAttributes::new(),
+            share_access: ShareAccessFlags::new(),
+            create_disposition: CreateDisposition::OverwriteIf,
+            create_options: CreateOptions::new(),
+            name: "oplock_batch.txt".into(),
+            contexts: vec![].into(),
+        } => "3900000902000000000000000000000000000000000000009f0112000000000000000000050000000000000078002000
+        00000000000000006f0070006c006f0063006b005f00620061007400630068002e00740078007400"
+    }
+
+    test_response_read! {
+        samba_batch_oplock: Create {
+            oplock_level: OplockLevel::Batch,
+            flags: CreateResponseFlags::new(),
+            create_action: CreateAction::Created,
+            creation_time: 0x01dd996adebfb756.into(),
+            last_access_time: 0x01dd996adebfb756.into(),
+            last_write_time: 0x01dd996adebfb756.into(),
+            change_time: 0x01dd996adebfb756.into(),
+            allocation_size: 0,
+            endof_file: 0,
+            file_attributes: FileAttributes::new().with_archive(true),
+            file_id: [
+                0x41, 0x0e, 0xb1, 0x53, 0x00, 0x00, 0x00, 0x00, 0x6b, 0x1b, 0x92, 0x43, 0x00, 0x00,
+                0x00, 0x00,
+            ]
+            .into(),
+            create_contexts: vec![].into(),
+        } => "590009000200000056b7bfde6a99dd0156b7bfde6a99dd0156b7bfde6a99dd0156b7bfde6a99dd010000000000000000
+        00000000000000002000000000000000410eb153000000006b1b9243000000000000000000000000"
+    }
+
+    /// Samba 4.22.11's CREATE response granting a lease (OplockLevel 0xFF) to a
+    /// request from smb-rs, captured with tcpdump; tshark decodes "Lease (0xff)" and a
+    /// LEASE_V2 context. Only the oplock level is checked here.
+    #[cfg(feature = "client")]
+    #[test]
+    fn test_create_response_samba_lease_oplock_level() {
+        let body = smb_tests::hex_to_u8_array! {
+            "5900ff00030000000f3587526b99dd010f3587526b99dd01d261fb626b99dd01d261fb626b99dd010000000000000000
+            000000000000000020000000000000003cd65b440000000037139f7100000000980000004c0000000000000010000400
+            000018003400000052714c73000000007766554433221100efcdab896745230107000000000000000000000000000000
+            0000000000000000000000000000000001000000"
+        };
+        let response = read_create_body::<CreateResponse>(&body).unwrap();
+        assert_eq!(response.oplock_level, OplockLevel::Lease);
     }
 
     /// Reads a CREATE body that follows a (zeroed) 64-byte SMB2 header, because the
