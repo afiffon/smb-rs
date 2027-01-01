@@ -47,6 +47,83 @@ pub struct SetSecurityCmd {
     pub force: bool,
 }
 
+impl SetSecurityCmd {
+    /// Applies `--remove-dacl`, then `--add-dacl`, to `dacl`.
+    ///
+    /// An added entry whose SID already has an explicit allow or deny ACE is
+    /// skipped, unless `--force` is set: then every explicit ACE for the SID
+    /// is removed, and one new ACE with no flags is inserted. Inherited ACEs
+    /// are left alone. Returns the number of skipped entries.
+    fn apply_dacl(&self, dacl: &mut ACL) -> usize {
+        fn ace_sid(ace: &ACE) -> Option<&SID> {
+            match &ace.value {
+                AceValue::AccessAllowed(ace) => Some(&ace.sid),
+                AceValue::AccessDenied(ace) => Some(&ace.sid),
+                _ => None,
+            }
+        }
+        let is_explicit_for =
+            |ace: &ACE, sid: &SID| !ace.ace_flags.inherited() && ace_sid(ace) == Some(sid);
+
+        // Remove DACLs. Warn if SID not found
+        for sid in &self.remove_dacl {
+            let initial_len = dacl.ace.len();
+            dacl.ace.retain(|ace| ace_sid(ace) != Some(sid));
+            if dacl.ace.len() == initial_len {
+                log::warn!("No ACE found for SID {}, cannot remove", sid);
+            }
+            log::debug!(
+                "Removed {} DACL entries for SID {}",
+                initial_len - dacl.ace.len(),
+                sid
+            );
+        }
+
+        // Add DACLs
+        let mut skipped = 0;
+        for entry in &self.add_dacl {
+            let access_ace_value_inner = AccessAce {
+                access_mask: entry.mask,
+                sid: entry.sid.clone(),
+            };
+            let value = match entry.allow {
+                AceType::AccessAllowed => AceValue::AccessAllowed(access_ace_value_inner),
+                AceType::AccessDenied => AceValue::AccessDenied(access_ace_value_inner),
+                _ => unimplemented!("Unsupported ACE type"),
+            };
+
+            if dacl.ace.iter().any(|ace| is_explicit_for(ace, &entry.sid)) {
+                if !self.force {
+                    log::warn!(
+                        "ACE for SID {} with mask {:x?} already exists, skipping (use --force to overwrite)",
+                        entry.sid,
+                        entry.mask
+                    );
+                    skipped += 1;
+                    continue;
+                }
+                log::debug!(
+                    "ACE for SID {} already exists, overwriting (mask {:x?})",
+                    entry.sid,
+                    entry.mask
+                );
+                dacl.ace.retain(|ace| !is_explicit_for(ace, &entry.sid));
+            } else {
+                log::debug!(
+                    "Adding ACE for SID {} with mask {:x?}",
+                    entry.sid,
+                    entry.mask
+                );
+            }
+            dacl.insert_ace(ACE {
+                ace_flags: AceFlags::new(),
+                value,
+            });
+        }
+        skipped
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DaclEntryArg {
     pub allow: AceType,
@@ -177,79 +254,14 @@ pub async fn set_security(
     log::debug!("Current security info: {:#?}", current_security_info);
 
     let mut new_security_info = current_security_info.clone();
+    let mut skipped = 0;
     if write_dacl {
         let new_dacl = new_security_info.dacl.as_mut().ok_or_else(|| {
             log::error!("No DACL present on the object, cannot add entries");
             "No DACL present on the object"
         })?;
 
-        // Remove DACLs. Warn if SID not found
-        for sid in &cmd.remove_dacl {
-            let initial_len = new_dacl.ace.len();
-            new_dacl.ace.retain(|ace| match &ace.value {
-                AceValue::AccessAllowed(ace) => &ace.sid != sid,
-                AceValue::AccessDenied(ace) => &ace.sid != sid,
-                _ => true,
-            });
-            if new_dacl.ace.len() == initial_len {
-                log::warn!("No ACE found for SID {}, cannot remove", sid);
-            }
-            log::debug!(
-                "Removed {} DACL entries for SID {}",
-                initial_len - new_dacl.ace.len(),
-                sid
-            );
-        }
-
-        // Add DACLs
-        for entry in &cmd.add_dacl {
-            // Make value
-            let access_ace_value_inner = AccessAce {
-                access_mask: entry.mask,
-                sid: entry.sid.clone(),
-            };
-            let value = match entry.allow {
-                AceType::AccessAllowed => AceValue::AccessAllowed(access_ace_value_inner),
-                AceType::AccessDenied => AceValue::AccessDenied(access_ace_value_inner),
-                _ => unimplemented!("Unsupported ACE type"),
-            };
-
-            // Locate existing entry with same SID
-            let existing_ace_to_update = new_dacl.ace.iter_mut().find(|ace| match &ace.value {
-                AceValue::AccessAllowed(ace) => ace.sid == entry.sid,
-                AceValue::AccessDenied(ace) => ace.sid == entry.sid,
-                _ => false,
-            });
-            if let Some(ace) = existing_ace_to_update {
-                if !cmd.force {
-                    log::warn!(
-                        "ACE for SID {} with mask {:x?} already exists, skipping (use --force to overwrite)",
-                        entry.sid,
-                        entry.mask
-                    );
-                    continue;
-                }
-                log::debug!(
-                    "ACE for SID {} already exists, overwriting (mask {:x?})",
-                    entry.sid,
-                    entry.mask
-                );
-                // Update
-                ace.value = value;
-                new_dacl.order_aces();
-            } else {
-                // Insert
-                log::debug!(
-                    "Adding ACE for SID {} with mask {:x?}",
-                    entry.sid,
-                    entry.mask
-                );
-                new_dacl.insert_ace(ACE {
-                    ace_flags: AceFlags::new(),
-                    value,
-                })
-            }
-        }
+        skipped = cmd.apply_dacl(new_dacl);
     }
 
     log::debug!("New security info to set: {:#?}", new_security_info);
@@ -257,5 +269,94 @@ pub async fn set_security(
         .set_security_info(new_security_info, to_set)
         .await?;
     resource_handle.close().await?;
+    if skipped > 0 {
+        return Err(format!(
+            "{skipped} DACL entries were skipped because an ACE for their SID exists (use --force to overwrite)"
+        )
+        .into());
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SID_A: &str = "S-1-5-21-1-2-3-1001";
+    const SID_B: &str = "S-1-5-21-1-2-3-1002";
+
+    fn sid(s: &str) -> SID {
+        s.parse().unwrap()
+    }
+
+    fn mask(m: u32) -> AccessMask {
+        AccessMask::from_bytes(m.to_le_bytes())
+    }
+
+    fn ace(allow: bool, sid_str: &str, m: u32, ace_flags: AceFlags) -> ACE {
+        let inner = AccessAce {
+            access_mask: mask(m),
+            sid: sid(sid_str),
+        };
+        ACE {
+            ace_flags,
+            value: if allow {
+                AceValue::AccessAllowed(inner)
+            } else {
+                AceValue::AccessDenied(inner)
+            },
+        }
+    }
+
+    /// SID A has two explicit ACEs (one of them inherit-only) and an
+    /// inherited one; SID B has one explicit ACE.
+    fn dacl() -> ACL {
+        let mut dacl = ACL {
+            acl_revision: AclRevision::Nt4,
+            ace: vec![
+                ace(false, SID_A, 0x1, AceFlags::new().with_inherit_only(true)),
+                ace(true, SID_A, 0x2, AceFlags::new()),
+                ace(true, SID_A, 0x4, AceFlags::new().with_inherited(true)),
+                ace(true, SID_B, 0x8, AceFlags::new()),
+            ],
+        };
+        dacl.order_aces();
+        dacl
+    }
+
+    fn add_cmd(force: bool) -> SetSecurityCmd {
+        SetSecurityCmd {
+            add_dacl: vec![DaclEntryArg {
+                allow: AceType::AccessAllowed,
+                sid: sid(SID_A),
+                mask: mask(0x10),
+            }],
+            remove_dacl: vec![],
+            force,
+        }
+    }
+
+    #[test]
+    fn test_force_replaces_every_explicit_ace_for_sid() {
+        let mut dacl = dacl();
+        assert_eq!(add_cmd(true).apply_dacl(&mut dacl), 0);
+
+        // The new ACE goes last among the explicit allow ACEs.
+        let expected = ACL {
+            acl_revision: AclRevision::Nt4,
+            ace: vec![
+                ace(true, SID_B, 0x8, AceFlags::new()),
+                ace(true, SID_A, 0x10, AceFlags::new()),
+                ace(true, SID_A, 0x4, AceFlags::new().with_inherited(true)),
+            ],
+        };
+        assert_eq!(dacl, expected);
+    }
+
+    #[test]
+    fn test_existing_sid_without_force_is_skipped() {
+        let mut dacl = dacl();
+        assert_eq!(add_cmd(false).apply_dacl(&mut dacl), 1);
+        assert_eq!(dacl, self::dacl());
+    }
 }

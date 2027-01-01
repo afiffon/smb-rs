@@ -61,7 +61,10 @@ pub async fn info(cmd: &InfoCmd, cli: &Cli) -> Result<(), Box<dyn Error>> {
         let shares_info = client.list_shares(cmd.path.server()).await?;
         log::info!("Available shares on {}: ", cmd.path.server());
         for share in shares_info {
-            log::info!("  - {}", share.netname.as_ref().unwrap());
+            log::info!(
+                "  - {}",
+                share.netname.as_ref().unwrap().to_string().escape_debug()
+            );
         }
         return Ok(());
     }
@@ -98,7 +101,7 @@ pub async fn info(cmd: &InfoCmd, cli: &Cli) -> Result<(), Box<dyn Error>> {
                     ea_info.iter().for_each(|ea| {
                         log::info!(
                             "       - name='{}', size={} bytes, flags={:?}",
-                            ea.ea_name,
+                            ea.ea_name.to_string().escape_debug(),
                             ea.ea_value.len(),
                             ea.flags
                         );
@@ -144,11 +147,17 @@ fn display_item_info(info: &DirectoryInfoQueryType, dir_path: &UncPath) {
     }
 
     match info.file_attributes.directory() {
-        true => log::info!("  - {} {dir_path}/{}/", "(D)", info.file_name),
+        true => log::info!(
+            "  - {} {}/{}/",
+            "(D)",
+            dir_path.to_string().escape_debug(),
+            info.file_name.to_string().escape_debug()
+        ),
         false => log::info!(
-            "  - {} {dir_path}/{} ~{}",
+            "  - {} {}/{} ~{}",
             "(F)",
-            info.file_name,
+            dir_path.to_string().escape_debug(),
+            info.file_name.to_string().escape_debug(),
             get_size_string(info.end_of_file)
         ),
     }
@@ -272,7 +281,11 @@ async fn handle_iteration_item(
         .await;
 
     if let Err(e) = dir_result {
-        log::warn!("Failed to open directory {}: {}", path_of_subdir, e);
+        log::warn!(
+            "Failed to open directory {}: {}",
+            path_of_subdir.to_string().escape_debug(),
+            e
+        );
         return None;
     }
 
@@ -283,7 +296,7 @@ async fn handle_iteration_item(
         Err(e) => {
             log::warn!(
                 "Failed to convert resource to directory {}: {}",
-                path_of_subdir,
+                path_of_subdir.to_string().escape_debug(),
                 e.0
             );
             return None;

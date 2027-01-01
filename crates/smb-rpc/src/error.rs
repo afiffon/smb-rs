@@ -121,6 +121,16 @@ pub enum InvalidPdu {
         /// The context ID in the Response.
         actual: u16,
     },
+
+    /// The reply carries a `call_id` other than the request's: a reply
+    /// belongs to the call with the same `call_id` (C706 12.6.3.1).
+    #[error("Reply call ID {actual} does not match the request call ID {expected}")]
+    CallIdMismatch {
+        /// The call ID of the request.
+        expected: u32,
+        /// The call ID in the reply.
+        actual: u32,
+    },
 }
 
 /// A bind that the server refused, or whose BindAck selects no usable

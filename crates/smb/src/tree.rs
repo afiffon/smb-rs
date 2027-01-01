@@ -349,11 +349,13 @@ impl MessageHandler for TreeMessageHandler {
         mut msg: crate::msg_handler::OutgoingMessage,
     ) -> crate::Result<crate::msg_handler::SendMessageResult> {
         self.info()?;
+        // An async header (a CANCEL of a pending request) has no TreeId, but on an
+        // encrypted share it must be encrypted all the same (MS-SMB2 3.2.4.1.8).
         if !msg.message.header.flags.async_command() {
             msg.message.header.tree_id = self.tree_id.load(Ordering::SeqCst).into();
-            if self.info.share_flags.encrypt_data() {
-                msg.encrypt = true;
-            }
+        }
+        if self.info.share_flags.encrypt_data() {
+            msg.encrypt = true;
         }
 
         self.upstream.sendo(msg).await
@@ -437,6 +439,29 @@ pub(crate) mod tests {
     };
     use smb_msg::{Dialect, SessionFlags, ShareFlags, ShareType};
 
+    /// A connected disk tree with id `tree_id` on `upstream`.
+    pub(crate) fn tree_for_test(upstream: &Upstream, tree_id: u32) -> Tree {
+        Tree {
+            handler: TreeMessageHandler::new(
+                upstream,
+                tree_id,
+                "test".into(),
+                TreeConnectInfo {
+                    share_type: ShareType::Disk,
+                    share_flags: ShareFlags::new(),
+                },
+            ),
+            conn_info: std::sync::Arc::new(
+                crate::connection::connection_info::tests::conn_info_for_test(Default::default()),
+            ),
+        }
+    }
+
+    /// Whether `tree` was disconnected, or a disconnect was attempted.
+    pub(crate) fn is_disconnected(tree: &Tree) -> bool {
+        tree.handler.info().is_err()
+    }
+
     /// A disk tree handler that is already disconnected, so dropping it sends nothing.
     pub(crate) fn handler_for_test(upstream: &Upstream) -> HandlerReference<TreeMessageHandler> {
         TreeMessageHandler::new(
@@ -451,7 +476,7 @@ pub(crate) mod tests {
     }
 
     /// A disk tree on `upstream` that is already disconnected, so dropping it sends nothing.
-    pub(crate) fn tree_for_test(
+    pub(crate) fn disconnected_tree_for_test(
         upstream: &Upstream,
         conn_info: &std::sync::Arc<crate::connection::connection_info::ConnectionInfo>,
     ) -> Tree {

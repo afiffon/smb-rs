@@ -176,7 +176,7 @@ pub struct AsyncIds {
 
 impl AsyncIds {
     /// The value before an interim response has arrived.
-    const NONE: AsyncIds = AsyncIds {
+    pub(crate) const NONE: AsyncIds = AsyncIds {
         msg_id: u64::MAX,
         async_id: u64::MAX,
     };

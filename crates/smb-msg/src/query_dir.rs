@@ -47,6 +47,7 @@ pub struct QueryDirectoryRequest {
     /// Length in bytes of the search pattern.
     /// Set to zero if no search pattern is provided.
     #[bw(try_calc = file_name.size().try_into())]
+    #[br(temp)]
     file_name_length: u16, // in bytes.
     /// The maximum number of bytes the server is allowed to return in the response.
     #[br(assert((file_name_offset.value == 0) == (file_name_length == 0)))]
@@ -77,10 +78,13 @@ pub struct QueryDirectoryFlags {
     pub return_single_entry: bool,
     /// The server is requested to return entries beginning at the byte number specified by FileIndex.
     pub index_specified: bool,
-    /// The server is requested to restart the enumeration from the beginning, and the search pattern is to be changed.
+    #[skip]
+    __: bool,
+    /// The server is requested to restart the enumeration from the beginning, and the search pattern
+    /// is to be changed (`SMB2_REOPEN`, 0x10).
     pub reopen: bool,
     #[skip]
-    __: B4,
+    __: B3,
 }
 
 /// SMB2 QUERY_DIRECTORY Response packet containing directory enumeration results.
@@ -134,7 +138,30 @@ impl QueryDirectoryResponse {
 mod tests {
     use time::macros::datetime;
 
+    use crate::*;
+
     use super::*;
+
+    // A QUERY_DIRECTORY request that smb-rs sent to Samba 4.22.11 (SMB 3.1.1),
+    // captured with tcpdump; tshark decodes the Flags as "Reopen" (0x10). The open
+    // had listed "a*" to its end, and a "b*" request without the flag got
+    // STATUS_NO_MORE_FILES; Samba answered this one with "b1.txt", the entry
+    // matching the new pattern.
+    test_request! {
+        reopen: QueryDirectory {
+            file_information_class: QueryDirectoryInfoClass::NamesInformation,
+            flags: QueryDirectoryFlags::new().with_reopen(true),
+            file_index: 0,
+            file_id: [
+                0xe1, 0xef, 0xbf, 0x4d, 0x00, 0x00, 0x00, 0x00, 0xc4, 0x00, 0x7d, 0x44, 0x00, 0x00,
+                0x00, 0x00,
+            ]
+            .into(),
+            output_buffer_length: 0x10000,
+            file_name: "b*".into(),
+        } => "21000c1000000000e1efbf4d00000000c4007d4400000000600004000000010062002a00"
+    }
+
     #[cfg(feature = "client")]
     #[test]
     fn search_pattern_offset_and_length_agree() {

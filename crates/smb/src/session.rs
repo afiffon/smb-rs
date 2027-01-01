@@ -277,11 +277,10 @@ impl SessionMessageHandler {
         }
     }
 
+    /// Logs off the session. Once this succeeds, later calls do nothing; after a
+    /// failure, the session stays as it was and a later call tries again.
     pub async fn logoff(&self) -> crate::Result<()> {
-        if self
-            .dropping
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
+        if self.dropping.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
 
@@ -290,6 +289,8 @@ impl SessionMessageHandler {
             let state = state.session.read().await?;
             if !state.is_ready() {
                 log::trace!("Session not ready, or logged-off already, skipping logoff.");
+                self.dropping
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 return Ok(());
             }
         }
@@ -297,6 +298,8 @@ impl SessionMessageHandler {
         log::debug!("Logging off session.");
 
         let _response = self.send_recv(LogoffRequest {}.into()).await?;
+        self.dropping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
 
         // This also invalidates the session object.
         log::info!("Session logged off.");
@@ -471,7 +474,7 @@ pub(crate) mod tests {
     /// A disk tree on `session` that is already disconnected, so dropping it sends
     /// nothing.
     pub(crate) fn tree_on_session_for_test(session: &Session) -> Tree {
-        crate::tree::tests::tree_for_test(
+        crate::tree::tests::disconnected_tree_for_test(
             &session.session_handler,
             &session.primary_channel.conn_info,
         )
@@ -506,5 +509,34 @@ pub(crate) mod tests {
             ),
             "{result:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod logoff_tests {
+    use super::{ChannelMessageHandler, SessionMessageHandler};
+    use crate::{
+        connection::transformer::tests::{conn_info, ready_session},
+        msg_handler::HandlerReference,
+    };
+    use smb_msg::SessionFlags;
+
+    /// A failed LOGOFF leaves the session as it was, so a retry fails again instead of
+    /// reporting success for a session that is still logged on.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_logoff_failure_is_not_remembered() {
+        let info = conn_info(crate::connection::SigningMode::Disabled);
+        let setup = ready_session(1, SessionFlags::new(), &info);
+        // No worker: the LOGOFF can't be sent.
+        let connection = crate::connection::tests::handler_without_worker();
+        let channel = ChannelMessageHandler::make_for_setup(&setup, &connection, false)
+            .await
+            .expect("session info is readable");
+        let session = SessionMessageHandler::new(HandlerReference::new(channel));
+
+        let first = session.logoff().await;
+        assert!(first.is_err(), "logoff without a connection must fail");
+        let retry = session.logoff().await;
+        assert!(retry.is_err(), "a retry must try again, got {retry:?}");
     }
 }

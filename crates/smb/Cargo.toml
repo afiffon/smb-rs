@@ -67,6 +67,8 @@ lz4_flex = { workspace = true, features = ["std"], optional = true }
 smb-msg = { workspace = true, features = ["server"] }
 test-log = { workspace = true }
 serial_test = { workspace = true }
+# `channel_binding.rs` binds channels with `Connection::bind_session`, which takes an identity.
+sspi = { workspace = true }
 temp-env = { workspace = true, features = ["async_closure"] }
 # Standalone integration tests use tokio::test(flavor = "multi_thread").
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
