@@ -1334,8 +1334,13 @@ mod tests {
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn other_transport_never_reuses_a_tcp_connection() {
         let client = smb202_client();
-        let address = serve_negotiates();
-        let tcp = client.connect_to_address("server", address).await.unwrap();
+        // Nothing listens there, so a new connection fails at once. A server that only
+        // answers SMB2 NEGOTIATE would leave the NetBIOS session request unanswered.
+        let address = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let tcp = add_connection(&client, "server", address).await;
 
         let transports = [
             #[cfg(feature = "netbios-transport")]
