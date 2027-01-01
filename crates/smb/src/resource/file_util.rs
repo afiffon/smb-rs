@@ -1013,6 +1013,86 @@ mod tests {
         }
     }
 
+    /// Records the channel of every read and write it gets. Clones share
+    /// the record, so the test keeps one while the copy owns another.
+    #[derive(Clone, Default)]
+    struct ChannelLog(Arc<Mutex<Vec<Option<u32>>>>);
+
+    impl ReadAtChannel for ChannelLog {
+        #[maybe_async]
+        async fn read_at_channel(
+            &self,
+            buf: &mut [u8],
+            _offset: u64,
+            channel: Option<u32>,
+        ) -> crate::Result<usize> {
+            self.0.lock().unwrap().push(channel);
+            Ok(buf.len())
+        }
+    }
+
+    impl WriteAtChannel for ChannelLog {
+        #[maybe_async]
+        async fn write_at_channel(
+            &self,
+            buf: &[u8],
+            _offset: u64,
+            channel: Option<u32>,
+        ) -> crate::Result<usize> {
+            self.0.lock().unwrap().push(channel);
+            Ok(buf.len())
+        }
+    }
+
+    impl GetLen for ChannelLog {
+        #[maybe_async]
+        async fn get_len(&self) -> crate::Result<u64> {
+            Ok(SOURCE_LEN)
+        }
+    }
+
+    impl SetLen for ChannelLog {
+        #[maybe_async]
+        async fn set_len(&self, _len: u64) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A copy over given channels reads and writes every block on one of
+    /// them, never on the default channel (`None`).
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_block_copy_channel_uses_the_given_channels() {
+        let reads = ChannelLog::default();
+        let writes = ChannelLog::default();
+
+        #[cfg(not(feature = "single_threaded"))]
+        let channels = [3, 7];
+        #[cfg(not(feature = "single_threaded"))]
+        super::block_copy_channel(
+            reads.clone(),
+            writes.clone(),
+            &std::collections::HashMap::from([(3, 2), (7, 2)]),
+        )
+        .await
+        .unwrap();
+
+        // `single_threaded` copies over one channel.
+        #[cfg(feature = "single_threaded")]
+        let channels = [7];
+        #[cfg(feature = "single_threaded")]
+        super::block_copy_channel_progress(reads.clone(), writes.clone(), None, Some(7)).unwrap();
+
+        let blocks = SOURCE_LEN.div_ceil(2u64.pow(16)) as usize;
+        for (what, log) in [("read", &reads), ("write", &writes)] {
+            let log = log.0.lock().unwrap();
+            assert_eq!(log.len(), blocks, "{what}s: {log:?}");
+            assert!(
+                log.iter().all(|c| c.is_some_and(|c| channels.contains(&c))),
+                "every {what} must use one of the channels {channels:?}, got {log:?}"
+            );
+        }
+    }
+
     /// A panic in a copy task or thread is an error, not a panic in the
     /// caller. `single_threaded` runs the copy on the caller's thread, so a
     /// panic there is the caller's own.

@@ -36,12 +36,17 @@ pub struct SecurityDescriptor {
     #[br(temp)]
     offset_dacl: PosMarker<u32>,
 
+    // MS-DTYP 2.4.6: each part is found by its offset from the start of the
+    // descriptor, and the parts may be in any order. Writing puts them in
+    // this order.
     #[br(if(offset_owner.value != 0))]
+    #[br(seek_before = _sd_begin.seek_from_if(offset_owner.value as u64, offset_owner.value != 0))]
     #[bw(if(owner_sid.is_some()))]
     #[bw(write_with = PosMarker::write_roff_b, args(&offset_owner, &_sd_begin))]
     pub owner_sid: Option<SID>,
 
     #[br(if(offset_group.value != 0))]
+    #[br(seek_before = _sd_begin.seek_from_if(offset_group.value as u64, offset_group.value != 0))]
     #[bw(if(group_sid.is_some()))]
     #[bw(write_with = PosMarker::write_roff_b, args(&offset_group, &_sd_begin))]
     pub group_sid: Option<SID>,
@@ -51,6 +56,7 @@ pub struct SecurityDescriptor {
     #[bw(if(sacl.is_some()))]
     #[bw(write_with = PosMarker::write_roff_b, args(&offset_sacl, &_sd_begin))]
     #[br(if(offset_sacl.value != 0))]
+    #[br(seek_before = _sd_begin.seek_from_if(offset_sacl.value as u64, offset_sacl.value != 0))]
     pub sacl: Option<ACL>,
 
     #[bw(assert(dacl.is_some() == control.dacl_present()))]
@@ -58,6 +64,7 @@ pub struct SecurityDescriptor {
     #[bw(if(dacl.is_some()))]
     #[bw(write_with = PosMarker::write_roff_b, args(&offset_dacl, &_sd_begin))]
     #[br(if(offset_dacl.value != 0))]
+    #[br(seek_before = _sd_begin.seek_from_if(offset_dacl.value as u64, offset_dacl.value != 0))]
     pub dacl: Option<ACL>,
 }
 

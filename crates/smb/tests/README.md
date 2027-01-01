@@ -54,7 +54,7 @@ The [workflow](../../../.github/workflows/build.yml) runs the tests above in eve
 threading mode. It also runs them, in async only, against:
 
 - **Samba with other settings**: AES-128-CCM and AES-128-CMAC rather than GCM and GMAC,
-  through `SMB_TESTS_EXTRA_GLOBAL_CONFIG`, and the `test-multichannel` test.
+  through `SMB_TESTS_EXTRA_GLOBAL_CONFIG`, the `test-multichannel` test included.
 - **Windows Server**: the runner's own SMB server, with NTLM. These don't run there:
 
 | Not run on Windows | Reason |
@@ -63,6 +63,54 @@ threading mode. It also runs them, in async only, against:
 | `test_basic_guest` | It needs `PublicShare` and guest access, which Windows disables |
 | `test_basic_integration_netbios` | Windows doesn't listen on port 139 of the loopback address |
 | `test_shares_enum_ndr64_only_rejected_by_samba` | Windows supports NDR64 |
+
+## Multichannel
+
+The server has `server multi channel support = yes` ([`smb.conf`](smb.conf)). Two files
+test channels bound to a session:
+
+| File | What | Where it runs |
+| --- | --- | --- |
+| `channel_binding.rs` | Binds channels over new connections to the server's own address, does I/O on them, and block-copies a file over three channels, byte-exact | With the other tests, in every mode, in CI too |
+| `multichannel.rs` | Lets the client find the server's other interfaces and bind to them, then does I/O on each channel | Only with the `test-multichannel` feature, from the server's network; in CI, in every mode |
+
+`multichannel.rs` must reach the server at an address the server lists as one of its
+interfaces, so it doesn't work through the port that `docker compose` publishes on
+`localhost`. On Linux, use the container's address:
+
+```bash
+export SMB_RUST_TESTS_SERVER=$(docker compose exec -T tests hostname -i | cut -d ' ' -f 1)
+cargo test -p smb --features test-multichannel --test multichannel
+```
+
+On macOS and Windows, the container's network isn't reachable from the host; run the
+test in the `dev` service of `docker-compose.yml`, which is on both of the server's
+networks.
+
+### Copy throughput over channels
+
+`test_perf_block_copy_channels` in `channel_binding.rs` copies a file on the share to
+another with `block_copy_channel`, over 1 to N channels, and prints the throughput of
+each, so that N channels can be compared with N times one. It is not a pass/fail test,
+and it runs only when asked, with `SMB_RUST_TESTS_PERF` set (CI runs the ignored tests
+for Kerberos, and skips it that way). It doesn't exist in `single_threaded`, where a
+copy has one channel.
+
+```bash
+SMB_RUST_TESTS_PERF=1 cargo test --release -p smb --test channel_binding perf -- --include-ignored --nocapture
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SMB_RUST_TESTS_PERF_MB` | `256` | The size of the file, in MiB |
+| `SMB_RUST_TESTS_PERF_CHANNELS` | `4` | N, the most channels, the primary one included |
+| `SMB_RUST_TESTS_PERF_JOBS` | `4` | Copy jobs per channel |
+| `SMB_RUST_TESTS_PERF_ADDRESSES` | (the server's) | `IP:PORT,...`: the server addresses of the extra channels, in turn |
+
+All channels to one address share one network path, so against the local container the
+throughput stops growing early: there, the channels are bound by the CPU, not a link.
+To measure what channels add, use a server with several interfaces, on separate links,
+and list the others in `SMB_RUST_TESTS_PERF_ADDRESSES`.
 
 ## POSIX extensions
 

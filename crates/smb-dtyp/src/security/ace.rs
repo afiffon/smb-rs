@@ -87,6 +87,9 @@ macro_rules! access_mask {
 #[binrw::binrw]
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct ACE {
+    #[bw(calc = PosMarker::default())]
+    #[br(temp)]
+    _ace_begin: PosMarker<()>,
     #[bw(calc = value.get_type())]
     #[br(temp)]
     pub ace_type: AceType,
@@ -100,6 +103,33 @@ pub struct ACE {
     #[br(map_stream = |s| s.take_seek(_ace_size.value as u64 - Self::HEADER_SIZE))]
     #[bw(write_with = PosMarker::write_size_plus, args(&_ace_size, Self::HEADER_SIZE))]
     pub value: AceValue,
+    // MS-DTYP 2.4.4.1: the next ACE starts AceSize bytes after this one, so
+    // any bytes the value leaves are skipped. They must be zero: anything
+    // else would be data this ACE doesn't show.
+    #[bw(calc = ())]
+    #[br(temp)]
+    #[br(parse_with = read_zero_slack, args(_ace_begin.pos.get().copied().unwrap_or_default() + _ace_size.value as u64))]
+    _slack: (),
+}
+
+/// Reads the bytes up to `end`, the end of the ACE, and fails unless each is
+/// zero.
+#[binrw::parser(reader, endian)]
+fn read_zero_slack(end: u64) -> BinResult<()> {
+    let start = reader.stream_position()?;
+    for pos in start..end {
+        let byte = u8::read_options(reader, endian, ())?;
+        if byte != 0 {
+            return Err(binrw::Error::AssertFail {
+                pos,
+                message: format!(
+                    "the {} bytes after the ACE value, up to AceSize, must be zero, found {byte:#04x}",
+                    end - start
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl ACE {
