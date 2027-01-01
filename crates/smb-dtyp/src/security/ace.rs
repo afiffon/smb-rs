@@ -108,8 +108,28 @@ pub struct ACE {
     // else would be data this ACE doesn't show.
     #[bw(calc = ())]
     #[br(temp)]
-    #[br(parse_with = read_padding_to, args(_ace_begin.pos.get().copied().unwrap_or_default() + _ace_size.value as u64, true))]
+    #[br(parse_with = read_zero_slack, args(_ace_begin.pos.get().copied().unwrap_or_default() + _ace_size.value as u64))]
     _slack: (),
+}
+
+/// Reads the bytes up to `end`, the end of the ACE, and fails unless each is
+/// zero.
+#[binrw::parser(reader, endian)]
+fn read_zero_slack(end: u64) -> BinResult<()> {
+    let start = reader.stream_position()?;
+    for pos in start..end {
+        let byte = u8::read_options(reader, endian, ())?;
+        if byte != 0 {
+            return Err(binrw::Error::AssertFail {
+                pos,
+                message: format!(
+                    "the {} bytes after the ACE value, up to AceSize, must be zero, found {byte:#04x}",
+                    end - start
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl ACE {
