@@ -242,3 +242,42 @@ async fn test_smb_integration(
 
     Ok(())
 }
+
+#[test_log::test(maybe_async::test(
+    not(feature = "async"),
+    async(feature = "async", tokio::test(flavor = "multi_thread"))
+))]
+#[serial]
+async fn adaptive_io_advances_by_confirmed_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    let (client, share) = make_server_connection(TestConstants::DEFAULT_SHARE, None).await?;
+    let file = client
+        .create_file(
+            &share.with_path("adaptive.bin"),
+            &FileCreateArgs::make_create_new(FileAttributes::new(), CreateOptions::new()),
+        )
+        .await?
+        .unwrap_file();
+    file.set_info(FileDispositionInformation::default()).await?;
+
+    let data: Vec<u8> = (0..=250).cycle().take((1 << 20) + 1).collect();
+    let mut offset = 0;
+    while offset < data.len() {
+        let n = file
+            .write_block_adaptive(&data[offset..], offset as u64, None)
+            .await?;
+        assert!(n > 0);
+        offset += n;
+    }
+    let mut buf = vec![0; data.len()];
+    offset = 0;
+    while offset < buf.len() {
+        let n = file
+            .read_block_adaptive(&mut buf[offset..], offset as u64, None, false)
+            .await?;
+        assert!(n > 0);
+        offset += n;
+    }
+    assert!(buf == data);
+    file.close().await?;
+    Ok(())
+}

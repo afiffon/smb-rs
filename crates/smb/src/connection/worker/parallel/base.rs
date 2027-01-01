@@ -226,12 +226,32 @@ where
             return Ok(());
         }
 
+        let mut state = self.state.lock()?;
+        // A buffered reply can only be superseded by a matching async response.
+        // Validate before counting its grant, even if the caller hasn't polled yet.
+        let msg = match state.pending.remove(&msg_id) {
+            Some(Ok(early)) => msg.and_then(|next| {
+                let first = &early.message.header;
+                let later = &next.message.header;
+                if first.status != smb_msg::Status::Pending as u32
+                    || first.async_id.unwrap_or(0) == 0
+                    || first.async_id != later.async_id
+                    || !later.flags.async_command()
+                    || first.session_id != later.session_id
+                    || first.command != later.command
+                {
+                    return Err(Error::InvalidMessage("Mismatched pending response".into()));
+                }
+                Ok(next)
+            }),
+            Some(Err(error)) => Err(error),
+            None => msg,
+        };
         if let Ok(msg) = &msg {
             self.credits.response_received(&msg.message.header);
         }
 
         // Update the state: If awaited, wake up the task. Else, store it if it may still be.
-        let mut state = self.state.lock()?;
         let message_waiter = state.awaiting.remove(&msg_id);
         match message_waiter {
             Some(tx) => {

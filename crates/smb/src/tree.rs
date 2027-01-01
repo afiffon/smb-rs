@@ -333,6 +333,34 @@ impl TreeMessageHandler {
         Self::_disconnect(self.upstream.clone(), tree_id, encrypt).await
     }
 
+    fn prepare_outgoing(&self, msg: &mut OutgoingMessage) -> crate::Result<()> {
+        self.info()?;
+        if !msg.message.header.flags.async_command() {
+            msg.message.header.tree_id = self.tree_id.load(Ordering::SeqCst).into();
+            if self.info.share_flags.encrypt_data() {
+                msg.encrypt = true;
+            }
+        }
+
+        Ok(())
+    }
+
+    #[maybe_async]
+    pub(crate) async fn adaptive_io(
+        self: &Arc<Self>,
+        mut msg: OutgoingMessage,
+        data: Option<&[u8]>,
+    ) -> crate::Result<(crate::msg_handler::IncomingMessage, usize)> {
+        self.prepare_outgoing(&mut msg)?;
+        let options = crate::msg_handler::ReceiveOptions::default()
+            .with_cmd(Some(msg.message.header.command))
+            .with_allow_async(true)
+            .with_channel_id(msg.channel_id);
+        let (sent, length) = self.upstream.send_adaptive(msg, data).await?;
+        let response = self.recvo(options.with_msg_id(sent.msg_id)).await?;
+        Ok((response, length))
+    }
+
     pub fn info(&self) -> crate::Result<&TreeConnectInfo> {
         if self.tree_id.load(Ordering::Relaxed) == Self::INVALID_TREE_ID {
             return Err(Error::InvalidState("Tree is closed".to_string()));
@@ -348,14 +376,7 @@ impl MessageHandler for TreeMessageHandler {
         &self,
         mut msg: crate::msg_handler::OutgoingMessage,
     ) -> crate::Result<crate::msg_handler::SendMessageResult> {
-        self.info()?;
-        if !msg.message.header.flags.async_command() {
-            msg.message.header.tree_id = self.tree_id.load(Ordering::SeqCst).into();
-            if self.info.share_flags.encrypt_data() {
-                msg.encrypt = true;
-            }
-        }
-
+        self.prepare_outgoing(&mut msg)?;
         self.upstream.sendo(msg).await
     }
 
@@ -436,6 +457,13 @@ pub(crate) mod tests {
         msg_handler::HandlerReference,
     };
     use smb_msg::{Dialect, SessionFlags, ShareFlags, ShareType};
+
+    #[cfg(feature = "async")]
+    pub(crate) fn open_tree(upstream: &Upstream) -> HandlerReference<TreeMessageHandler> {
+        let tree = handler_for_test(upstream);
+        tree.tree_id.store(1, std::sync::atomic::Ordering::SeqCst);
+        tree
+    }
 
     /// A disk tree handler that is already disconnected, so dropping it sends nothing.
     pub(crate) fn handler_for_test(upstream: &Upstream) -> HandlerReference<TreeMessageHandler> {

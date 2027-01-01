@@ -149,6 +149,15 @@ impl Semaphore {
         Ok(SemaphorePermit { sem: self, count })
     }
 
+    pub(crate) fn try_acquire_many(&self, count: u32) -> Result<SemaphorePermit<'_>, AcquireError> {
+        let mut guard = self.lock();
+        if guard.closed || guard.permits < count {
+            return Err(AcquireError);
+        }
+        guard.permits -= count;
+        Ok(SemaphorePermit { sem: self, count })
+    }
+
     /// Adds `count` permits. The count saturates at [`u32::MAX`].
     pub fn add_permits(&self, count: usize) {
         let count = u32::try_from(count).unwrap_or(u32::MAX);
