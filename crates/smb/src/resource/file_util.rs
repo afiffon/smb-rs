@@ -215,6 +215,141 @@ mod impls {
 #[cfg(feature = "std-fs-impls")]
 pub use impls::*;
 
+/// A local file for [`block_copy`] and the other copy functions, read and
+/// written with positional I/O (`pread`/`pwrite` on Unix,
+/// `seek_read`/`seek_write` on Windows).
+///
+/// Unlike the `Mutex<File>` implementations, concurrent copy jobs don't
+/// wait on a lock or a seek, and nothing is buffered, so each write's result
+/// is final. In `async` builds each call runs on tokio's blocking pool.
+#[cfg(all(feature = "std-fs-impls", any(unix, windows)))]
+#[derive(Debug, Clone)]
+pub struct LocalFile(std::sync::Arc<std::fs::File>);
+
+#[cfg(all(feature = "std-fs-impls", any(unix, windows)))]
+mod local_file {
+    use super::*;
+    use std::fs::File;
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+
+    impl LocalFile {
+        pub fn new(file: File) -> Self {
+            Self(std::sync::Arc::new(file))
+        }
+
+        /// Runs `op` on the file: on tokio's blocking pool in `async` builds,
+        /// in place otherwise.
+        #[cfg(feature = "async")]
+        async fn run<R: Send + 'static>(
+            &self,
+            op: impl FnOnce(&File) -> std::io::Result<R> + Send + 'static,
+        ) -> crate::Result<R> {
+            let file = self.0.clone();
+            Ok(tokio::task::spawn_blocking(move || op(&file))
+                .await
+                .map_err(std::io::Error::other)??)
+        }
+
+        #[cfg(not(feature = "async"))]
+        fn run<R>(&self, op: impl FnOnce(&File) -> std::io::Result<R>) -> crate::Result<R> {
+            Ok(op(&self.0)?)
+        }
+    }
+
+    impl From<File> for LocalFile {
+        fn from(file: File) -> Self {
+            Self::new(file)
+        }
+    }
+
+    fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        #[cfg(unix)]
+        return file.read_at(buf, offset);
+        #[cfg(windows)]
+        return file.seek_read(buf, offset);
+    }
+
+    fn write_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+        #[cfg(unix)]
+        return file.write_at(buf, offset);
+        #[cfg(windows)]
+        return file.seek_write(buf, offset);
+    }
+
+    impl ReadAtChannel for LocalFile {
+        #[cfg(feature = "async")]
+        async fn read_at_channel(
+            &self,
+            buf: &mut [u8],
+            offset: u64,
+            _channel: Option<u32>,
+        ) -> crate::Result<usize> {
+            // The blocking pool needs an owned buffer.
+            let len = buf.len();
+            let (data, read) = self
+                .run(move |file| {
+                    let mut data = vec![0; len];
+                    let read = read_at(file, &mut data, offset)?;
+                    Ok((data, read))
+                })
+                .await?;
+            buf[..read].copy_from_slice(&data[..read]);
+            Ok(read)
+        }
+
+        #[cfg(not(feature = "async"))]
+        fn read_at_channel(
+            &self,
+            buf: &mut [u8],
+            offset: u64,
+            _channel: Option<u32>,
+        ) -> crate::Result<usize> {
+            self.run(|file| read_at(file, buf, offset))
+        }
+    }
+
+    impl WriteAtChannel for LocalFile {
+        #[cfg(feature = "async")]
+        async fn write_at_channel(
+            &self,
+            buf: &[u8],
+            offset: u64,
+            _channel: Option<u32>,
+        ) -> crate::Result<usize> {
+            // The blocking pool needs an owned buffer.
+            let data = buf.to_vec();
+            self.run(move |file| write_at(file, &data, offset)).await
+        }
+
+        #[cfg(not(feature = "async"))]
+        fn write_at_channel(
+            &self,
+            buf: &[u8],
+            offset: u64,
+            _channel: Option<u32>,
+        ) -> crate::Result<usize> {
+            self.run(|file| write_at(file, buf, offset))
+        }
+    }
+
+    impl GetLen for LocalFile {
+        #[maybe_async]
+        async fn get_len(&self) -> crate::Result<u64> {
+            self.run(|file| Ok(file.metadata()?.len())).await
+        }
+    }
+
+    impl SetLen for LocalFile {
+        #[maybe_async]
+        async fn set_len(&self, len: u64) -> crate::Result<()> {
+            self.run(move |file| file.set_len(len)).await
+        }
+    }
+}
+
 /// Fills `buf` from `offset`, reading again after a short read.
 ///
 /// A read of zero bytes before `buf` is full is an unexpected EOF, and a read
@@ -906,5 +1041,27 @@ mod tests {
             ),
             "expected a join error, got {result:?}"
         );
+    }
+
+    /// A copy between two `LocalFile`s is byte-exact, including the partial
+    /// last chunk, and sizes the destination.
+    #[cfg(all(feature = "std-fs-impls", any(unix, windows)))]
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_block_copy_local_file() {
+        use super::LocalFile;
+        let dir = std::env::temp_dir().join(format!("smb-local-file-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        std::fs::write(&src, expected_copy()).unwrap();
+        let from = LocalFile::new(std::fs::File::open(&src).unwrap());
+        let to = LocalFile::new(std::fs::File::create(&dst).unwrap());
+        #[cfg(not(feature = "single_threaded"))]
+        let result = block_copy(from, to, 0).await;
+        #[cfg(feature = "single_threaded")]
+        let result = block_copy(from, to);
+        let copied = std::fs::read(&dst).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        result.unwrap();
+        assert!(copied == expected_copy(), "copy differs from the source");
     }
 }
