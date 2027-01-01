@@ -90,8 +90,8 @@ User-facing background is in `crates/smb/docs/threading_models.md` and
 - **Unit tests**: `#[cfg(test)] mod tests` inside source files. Message
   crates rely heavily on `smb-tests` `binrw` macros against hex fixtures. No
   network is needed.
-- **Integration tests**: `crates/smb/tests/*.rs` (`basic`, `closes`,
-  `dialects`, `info_query`, `long_dir`, `multichannel`, `notify`, `posix`,
+- **Integration tests**: `crates/smb/tests/*.rs` (`basic`, `channel_binding`,
+  `closes`, `dialects`, `info_query`, `long_dir`, `multichannel`, `notify`, `posix`,
   `rpc`, `share_access`; shared helpers in `common.rs`). These run against a
   Samba server. See `crates/smb/tests/README.md`.
   - Server image: `crates/smb/tests/Dockerfile`, built and run through the
@@ -141,10 +141,11 @@ cargo test -p smb-msg --features both --no-default-features
   build, a minimal-features `cargo check -p smb --no-default-features
   --features <mode>` (builds without optional features, #205), the `smb-msg`
   server/both tests, the full `cargo test` (NTLM), the integration tests again
-  with Kerberos, and `cargo doc`.
+  with Kerberos, the `test-multichannel` test against the container's own
+  address, and `cargo doc`.
 - `test-samba-alternative` job: the integration tests against Samba settings the
-  `test` job's server doesn't have (AES-CCM, AES-CMAC), and the multichannel
-  test. Async only: a job that varies the server doesn't vary the mode.
+  `test` job's server doesn't have (AES-CCM, AES-CMAC), the multichannel
+  test included. Async only: a job that varies the server doesn't vary the mode.
 - `test-windows` job: the integration tests with NTLM against the Windows
   runner's own SMB server. Async only. It skips the Samba-only tests by name;
   the reasons are in the workflow and in `crates/smb/tests/README.md`.
