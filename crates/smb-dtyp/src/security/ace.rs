@@ -328,15 +328,51 @@ pub struct SystemResourceAttributeAce {
     pub attribute_data: ClaimSecurityAttributeRelativeV1,
 }
 
-/// CLAIM_SECURITY_ATTRIBUTE_RELATIVE_V1 (MS-DTYP 2.4.10.1)
-///
-/// Kept as raw bytes: the name and the values are found by offsets from the
-/// start of the structure, so the bytes are read and written unchanged.
 #[binrw::binrw]
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct ClaimSecurityAttributeRelativeV1 {
+    #[bw(calc = PosMarker::default())]
+    #[br(temp)]
+    _name: PosMarker<u32>, // TODO: Figure out what this is.
+    pub value_type: ClaimSecurityAttributeType,
+    #[bw(calc = 0)]
+    #[br(temp)]
+    _reserved: u16,
+    pub flags: FciClaimSecurityAttributes,
+    value_count: u32,
     #[br(parse_with = binrw::helpers::until_eof)]
-    pub data: Vec<u8>,
+    pub value: Vec<u8>, // TODO: Use concrete types
+}
+
+#[binrw::binrw]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[brw(repr(u16))]
+pub enum ClaimSecurityAttributeType {
+    None = 0,
+    Int64 = 1,
+    Uint64 = 2,
+    String = 3,
+    SID = 4,
+    Boolean = 5,
+    OctetString = 6,
+}
+
+#[mbitfield]
+pub struct FciClaimSecurityAttributes {
+    pub non_inheritable: bool,
+    pub value_case_sensitive: bool,
+    pub use_for_deny_only: bool,
+    pub disabled_by_default: bool,
+
+    pub disabled: bool,
+    pub mandatory: bool,
+    #[skip]
+    __: B2,
+
+    pub manual: bool,
+    pub policy_derived: bool,
+    #[skip]
+    __: B6,
 }
 
 #[binrw::binrw]

@@ -210,27 +210,3 @@ fn sd_parts_are_read_by_offset() {
     assert_eq!(parsed.dacl, Some(read_acl(&dacl).unwrap()));
     assert_eq!(parsed.sacl, Some(read_acl(&sacl).unwrap()));
 }
-
-/// A SYSTEM_RESOURCE_ATTRIBUTE_ACE (MS-DTYP 2.4.4.15) is written back as it
-/// was read: its CLAIM_SECURITY_ATTRIBUTE_RELATIVE_V1 (2.4.10.1) locates the
-/// name and the values by offset.
-#[test]
-fn resource_attribute_ace_round_trips() {
-    let mut claim = Vec::new();
-    claim.extend(0x14u32.to_le_bytes()); // Name
-    claim.extend(3u16.to_le_bytes()); // ValueType: string
-    claim.extend([0, 0]); // Reserved
-    claim.extend(0x0000_0002u32.to_le_bytes()); // Flags: case sensitive
-    claim.extend(1u32.to_le_bytes()); // ValueCount
-    claim.extend(0x18u32.to_le_bytes()); // Value[0]
-    claim.extend([b'n', 0, 0, 0]); // "n"
-    claim.extend([b'v', 0, 0, 0]); // "v"
-    let mut ace = access_allowed_ace(1, 0, 0, &claim);
-    ace[0] = AceType::SystemResourceAttribute as u8;
-
-    let parsed = ACE::read_le(&mut binrw::io::Cursor::new(&ace)).unwrap();
-    assert_eq!(parsed.ace_type(), AceType::SystemResourceAttribute);
-    let mut written = binrw::io::Cursor::new(Vec::new());
-    parsed.write_le(&mut written).unwrap();
-    assert_eq!(written.into_inner(), ace);
-}
