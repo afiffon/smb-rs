@@ -82,6 +82,15 @@ jobs:
           SMB_RUST_TESTS_AUTH: kerberos
         run: |
           cargo test -p smb --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" --test "*" -- --nocapture --include-ignored
+      # Binds the channels the client finds by querying the server's interfaces
+      # (channel_binding.rs, in the steps above, binds them to one address).
+      # Connects to the container's own address, since the server lists its
+      # interfaces, and the client must be able to reach them.
+      - name: Multichannel test/${{ matrix.compile_features }}
+        run: |
+          SMB_RUST_TESTS_SERVER=$(docker compose exec -T tests hostname -i | cut -d ' ' -f 1)
+          export SMB_RUST_TESTS_SERVER
+          cargo test -p smb --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES},test-multichannel" --test multichannel -- --nocapture
       - name: Doc/${{ matrix.compile_features }}
         run: |
           cargo doc --no-default-features --features "${{ matrix.compile_features }},${COMMON_FEATURES}" --no-deps
@@ -119,8 +128,8 @@ jobs:
           SMB_RUST_TESTS_AUTH: kerberos
         run: |
           cargo test -p smb --no-default-features --features "async,${COMMON_FEATURES}" --test "*" -- --nocapture --include-ignored
-      # Connects to the container's own address, since the server lists its
-      # interfaces, and the client must be able to reach them.
+      # As in the test job, with this job's signing and encryption algorithms
+      # on the bound channels.
       - name: Multichannel test
         run: |
           SMB_RUST_TESTS_SERVER=$(docker compose exec -T tests hostname -i | cut -d ' ' -f 1)
