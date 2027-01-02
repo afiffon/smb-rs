@@ -227,7 +227,12 @@ enum SessionInfoState {
         protection: SessionProtection,
     },
     /// The session is invalid, and should not be used anymore.
-    Invalid,
+    ///
+    /// Keeps the protection the session had when it was ready, so that messages that still
+    /// arrive for it are held to the same rules: invalidating a session never relaxes them.
+    Invalid {
+        protection: Option<SessionProtection>,
+    },
 }
 
 /// How a ready session protects its messages. [`SessionInfo::ready`] decides it once.
@@ -443,7 +448,20 @@ impl SessionInfo {
     /// so it can no longer be used.
     pub fn invalidate(&mut self) {
         log::debug!("Invalidating session {}", self.session_id);
-        self.state = Some(SessionInfoState::Invalid);
+        let protection = self.protection();
+        self.state = Some(SessionInfoState::Invalid { protection });
+    }
+
+    /// How the session protects its messages: decided when it became ready, and kept after
+    /// it is invalidated. `None` for a session that never became ready.
+    pub(crate) fn protection(&self) -> Option<SessionProtection> {
+        match &self.state {
+            Some(SessionInfoState::Ready { protection, .. })
+            | Some(SessionInfoState::Invalid {
+                protection: Some(protection),
+            }) => Some(*protection),
+            _ => None,
+        }
     }
 
     /// Returns whether the session is only initialized (i.e. in the initial state).
@@ -463,7 +481,7 @@ impl SessionInfo {
 
     /// Returns whether the session was invalidated (by calling [`SessionInfo::invalidate`]).
     pub fn is_invalid(&self) -> bool {
-        matches!(self.state, Some(SessionInfoState::Invalid))
+        matches!(self.state, Some(SessionInfoState::Invalid { .. }))
     }
 
     /// Returns whether every message on this session is encrypted, because the server or

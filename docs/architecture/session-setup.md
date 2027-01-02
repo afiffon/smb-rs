@@ -55,20 +55,33 @@ when `Authenticator::authentication_completed()`.
 
 The signature can't be checked earlier, because its key may depend on the
 token inside the same response. So the transformer
-(`Transformer::verify_plain_incoming`) passes every `SUCCESS` SESSION_SETUP
-response on **unverified**, with `form.signed` unset. `complete_setup` is the
-only code that accepts one. Elsewhere it fails the usual checks (a ready
-session treats it as `UnexpectedSessionSetupResponse`).
+(`Transformer::verify_plain_incoming`) passes a `SUCCESS` SESSION_SETUP
+response on **unverified**, with `form.signed` unset, but only for a setup in
+progress (`Transformer::is_in_setup`): a session ID with no registered session
+(a new session registers last, below), a registered session that isn't ready,
+or a binding in progress (`SessionAndChannel::binding`, set by the binding setup
+and cleared when it installs the new channel). `complete_setup` is the only code
+that accepts one. On a ready session it answers no request, so the transformer
+verifies it like any other response, and judges it against the session's
+protection (see section 3 of [signing.md](signing.md)): an unprotected one is a
+`SecurityViolation::UnsignedMessage` (or `UnencryptedMessage`). A protected one
+is `UnexpectedSessionSetupResponse` in the session's handler.
 
 The signature covers the header as the server sent it, so step 5 reads it from
 the raw message. The worker changes the parsed one: it adds the credits of an
 earlier `STATUS_PENDING` response.
 
 A new session is registered last because its ID comes from the server.
-`Transformer::session_started` also refuses an ID that another ready session
-has, since even an accepted guest response isn't signed. `session_ended` removes
-only the very session it is given. `SessionSetup::registered` tells the cleanup
-whether there is something to remove.
+`Transformer::session_started` also refuses an ID that another session object
+still uses, since even an accepted guest response isn't signed: a ready one, or
+one that ended (logged off, or closed by the server) while a handler still holds
+it. Otherwise the old session's handlers would find the new session's keys under
+their ID. `session_ended` removes only the very session it is given, and keeps a
+weak reference to it for that check. This is stricter than MS-SMB2 3.2.5.3, which
+handles a response with an ID no longer in `Connection.SessionTable` as a new
+authentication (see "Where smb-rs is stricter than MS-SMB2" in
+[signing.md](signing.md)). `SessionSetup::registered` tells the cleanup whether
+there is something to remove.
 
 Until it is registered, the worker doesn't know the session. An encrypted
 message for it is then a `SecurityViolation::UnknownEncryptedSession`, which
@@ -93,8 +106,9 @@ reported with its real status.
 the ready primary session:
 
 - The setup starts with the primary's channel, registered on the new
-  connection. It signs the requests, and the transformer verifies interim
-  responses with it (`Session.SigningKey`, 3.2.5.1.3).
+  connection and marked as a binding in progress
+  (`SessionAndChannel::binding`). It signs the requests, and the transformer
+  verifies interim responses with it (`Session.SigningKey`, 3.2.5.1.3).
 - The final response is signed with the new channel's key (3.3.5.5.3), and
   verified in `complete_setup` like any other.
 - A guest or anonymous flag fails the binding (3.2.5.3.3).

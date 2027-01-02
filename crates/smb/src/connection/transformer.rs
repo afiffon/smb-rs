@@ -1,11 +1,15 @@
-use crate::session::{SessionAndChannel, SessionInfo};
+use crate::session::{SessionAndChannel, SessionInfo, SessionProtection};
 use crate::sync_helpers::*;
 use crate::{SecurityViolation, compression::*, msg_handler::*};
 use binrw::prelude::*;
 use maybe_async::*;
 use smb_msg::*;
 use smb_transport::IoVec;
-use std::{collections::HashMap, io::Cursor, sync::Arc};
+use std::{
+    collections::HashMap,
+    io::Cursor,
+    sync::{Arc, Weak},
+};
 
 use super::connection_info::ConnectionInfo;
 
@@ -19,6 +23,17 @@ pub struct Transformer {
     // This structure is performance-critical, so it uses RwLock to allow concurrent reads.
     // Writes are only done when a session is started or ended - which is *very* rare in high-performance scenarios.
     sessions: RwLock<HashMap<u64, Arc<RwLock<SessionAndChannel>>>>,
+
+    /// Sessions that ended (see [`Transformer::session_ended`]), by ID. While such a
+    /// session object is still alive, its ID is not given to another one: the old session's
+    /// handlers would otherwise find the new session's keys under the same ID.
+    ended: RwLock<HashMap<u64, Weak<RwLock<SessionAndChannel>>>>,
+
+    /// The session of each request sent that still waits for its final response, by
+    /// message ID: MS-SMB2 3.2.5.1.3 judges a response by the session of its request
+    /// (`Request.Message`), not by the SessionId in the response's header. Held only
+    /// for one map operation, never across an await.
+    outstanding: std::sync::Mutex<HashMap<u64, u64>>,
 
     config: RwLock<TransformerConfig>,
 }
@@ -62,8 +77,10 @@ impl Transformer {
 
     /// Notifies that a session has started.
     ///
-    /// Fails if another ready session has the same ID. The ID comes from the server, and
-    /// taking it over would leave that session without its keys.
+    /// Fails if another session object that was set up has the same ID and is still in use:
+    /// a ready one, or one that ended (logged off, or closed by the server) while anything
+    /// still holds it. The ID comes from the server, and taking it over would leave the old
+    /// session's handlers with the new session's keys.
     pub async fn session_started(
         &self,
         session: &Arc<RwLock<SessionAndChannel>>,
@@ -79,12 +96,25 @@ impl Transformer {
         let mut sessions = self.sessions.write().await?;
         if let Some(existing) = sessions.get(&session_id)
             && !Arc::ptr_eq(existing, session)
-            && existing.read().await?.session.read().await?.is_ready()
+        {
+            let existing_info = existing.read().await?.session.read().await?.protection();
+            // The map holds one reference; any other is a handler still using it.
+            if existing_info.is_some() && Arc::strong_count(existing) > 1 {
+                return Err(crate::Error::InvalidState(format!(
+                    "Session {session_id} already exists on this connection!",
+                )));
+            }
+        }
+        let mut ended = self.ended.write().await?;
+        if let Some(old) = ended.get(&session_id).and_then(Weak::upgrade)
+            && !Arc::ptr_eq(&old, session)
         {
             return Err(crate::Error::InvalidState(format!(
-                "Session {session_id} already exists on this connection!",
+                "Session {session_id} ended, but is still in use on this connection!",
             )));
         }
+        ended.remove(&session_id);
+        drop(ended);
         sessions.insert(session_id, session.clone());
         drop(sessions);
 
@@ -113,7 +143,14 @@ impl Transformer {
             )));
         }
         sessions.remove(&session_id);
+        let mut ended = self.ended.write().await?;
+        ended.retain(|_, old| old.strong_count() > 0);
+        ended.insert(session_id, Arc::downgrade(session));
+        drop(ended);
         drop(sessions);
+        // Its requests get no response it accepts anymore (their waiters are failed).
+        self._outstanding()
+            .retain(|_, request_session| *request_session != session_id);
 
         log::trace!(
             "Session {} ended and removed from worker {:p}.",
@@ -122,6 +159,27 @@ impl Transformer {
         );
 
         Ok(())
+    }
+
+    /// (Internal)
+    ///
+    /// [`Self::outstanding`], locked. A panic while it was held leaves a map that is
+    /// still whole, so a poisoned lock is taken as is.
+    fn _outstanding(&self) -> std::sync::MutexGuard<'_, HashMap<u64, u64>> {
+        self.outstanding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// (Internal)
+    ///
+    /// The session currently registered with `session_id`, if any.
+    #[maybe_async]
+    async fn _session(
+        &self,
+        session_id: u64,
+    ) -> crate::Result<Option<Arc<RwLock<SessionAndChannel>>>> {
+        Ok(self.sessions.read().await?.get(&session_id).cloned())
     }
 
     /// (Internal)
@@ -179,6 +237,9 @@ impl Transformer {
         }
         let should_sign = msg.message.header.flags.signed();
         let session_id = msg.message.header.session_id;
+        let message_id = msg.message.header.message_id;
+        // A CANCEL reuses the MessageId of the request it cancels, and gets no response.
+        let expects_response = msg.message.content.as_cancel().is_err();
 
         let mut outgoing_data = IoVec::default();
         // Plain header + content
@@ -270,6 +331,10 @@ impl Transformer {
             encrypted_header.write(&mut Cursor::new(write_encryption_header))?;
         }
 
+        if expects_response {
+            self._outstanding().insert(message_id, session_id);
+        }
+
         Ok(outgoing_data)
     }
 
@@ -282,27 +347,31 @@ impl Transformer {
         // 3. Decrypt. MS-SMB2 3.2.5.1.1.1 requires a disconnect when any step fails; the
         // worker drops the connection on the `SecurityViolation`s returned here.
         let mut transform_session_id = None;
+        // The session whose keys decrypted the message, or verified its signature.
+        let mut authenticated_by = None;
         let (message, raw) = if let Response::Encrypted(encrypted_message) = message {
             let session_id = encrypted_message.header.session_id;
             transform_session_id = Some(session_id);
-            if !self.sessions.read().await?.contains_key(&session_id) {
+            let Some(session) = self._session(session_id).await? else {
                 return Err(SecurityViolation::UnknownEncryptedSession { session_id }.into());
-            }
+            };
 
-            let mut decryptor = self
-                ._with_session(session_id, |session| {
-                    let decryptor = session.decryptor()?.ok_or(crate::Error::TranformFailed(
-                        TransformError {
+            let mut decryptor = {
+                let session = session.read().await?;
+                let session = session.session.read().await?;
+                let decryptor =
+                    session
+                        .decryptor()?
+                        .ok_or(crate::Error::TranformFailed(TransformError {
                             outgoing: false,
                             phase: TransformPhase::EncryptDecrypt,
                             session_id: Some(session_id),
                             why: "Message is required to be encrypted, but no decryptor is set up!",
                             msg_id: None,
-                        },
-                    ))?;
-                    Ok(decryptor.clone())
-                })
-                .await?;
+                        }))?;
+                decryptor.clone()
+            };
+            authenticated_by = Some(session);
             form.encrypted = true;
             decryptor.decrypt_message(encrypted_message).map_err(|e| {
                 log::error!("Failed to decrypt a message for session {session_id:#x}: {e}");
@@ -366,7 +435,8 @@ impl Transformer {
             .verify_plain_incoming(&mut message, &iovec, &mut form)
             .await
         {
-            Ok(_) => {}
+            Ok(Some(session)) => authenticated_by = Some(session),
+            Ok(None) => {}
             Err(e @ crate::Error::SecurityViolation(_)) => return Err(e),
             Err(e) => {
                 log::error!("Failed to verify incoming message: {e:?}",);
@@ -380,7 +450,92 @@ impl Transformer {
             }
         };
 
-        Ok(IncomingMessage::new(message, iovec, form))
+        self.check_protection(&message, &form).await?;
+        // The final response ends the request (MS-SMB2 3.2.5.1.8); an interim one doesn't.
+        if message.header.status != Status::Pending as u32 {
+            self._outstanding().remove(&message.header.message_id);
+        }
+
+        let mut incoming = IncomingMessage::new(message, iovec, form);
+        incoming.authenticated_by = authenticated_by.map(AuthenticatingSession);
+        Ok(incoming)
+    }
+
+    /// (Internal)
+    ///
+    /// Judges how a response arrived against the protection of the session it names,
+    /// before the worker passes it to the request it answers or counts its credits. A
+    /// response that the session's policy doesn't accept never reaches a caller as a
+    /// status: it is a [`SecurityViolation`], which by default drops the connection.
+    ///
+    /// The session's own handler checks it again (`ChannelMessageHandler::_verify_protection`),
+    /// including that the keys that authenticated it are the session's. This check covers
+    /// what the worker does with a response before that handler sees it.
+    ///
+    /// Not judged here, and left to the handlers:
+    /// - a message for no registered session, or one that never became ready;
+    /// - a session binding in progress, whose SESSION_SETUP responses are signed, not
+    ///   encrypted (see `ChannelMessageHandler::_verify_protection`);
+    /// - unsolicited messages, which are never signed (MS-SMB2 3.2.5.1.3), and must be
+    ///   encrypted on a session that encrypts (`ChannelMessageHandler::notify`);
+    /// - `STATUS_PENDING` on a session that signs: 3.2.5.1.3 doesn't verify interim
+    ///   responses;
+    /// - `STATUS_USER_SESSION_DELETED` and `STATUS_NETWORK_SESSION_EXPIRED`, which a server
+    ///   may send for a session whose keys it no longer has (see
+    ///   `ChannelMessageHandler::_check_session_status`).
+    #[maybe_async]
+    async fn check_protection(
+        &self,
+        message: &PlainResponse,
+        form: &MessageForm,
+    ) -> crate::Result<()> {
+        let header = &message.header;
+        if header.message_id == UNSOLICITED_MESSAGE_ID
+            || header.status == Status::NetworkSessionExpired as u32
+            || header.status == Status::UserSessionDeleted as u32
+        {
+            return Ok(());
+        }
+        // MS-SMB2 3.2.5.1.3: the session of the request, except for SESSION_SETUP, whose
+        // response names the session (a new one gets its ID from it). A response that
+        // names another session than its request's wasn't protected by the request's
+        // session: its keys, if any, are the other session's.
+        let request_session_id = match header.command {
+            Command::SessionSetup => None,
+            _ => self._outstanding().get(&header.message_id).copied(),
+        };
+        let (session_id, form) = match request_session_id {
+            Some(id) if id != header.session_id => (id, &MessageForm::default()),
+            Some(id) => (id, form),
+            None => (header.session_id, form),
+        };
+        let Some(session) = self._session(session_id).await? else {
+            return Ok(());
+        };
+        let protection = {
+            let session = session.read().await?;
+            if session.binding {
+                return Ok(());
+            }
+            session.session.read().await?.protection()
+        };
+        let command = header.command;
+        let violation = match protection {
+            Some(SessionProtection::Encrypted) if !form.encrypted => {
+                SecurityViolation::UnencryptedMessage { command }
+            }
+            Some(SessionProtection::Signed)
+                if !form.signed_or_encrypted() && header.status != Status::Pending as u32 =>
+            {
+                SecurityViolation::UnsignedMessage { command }
+            }
+            _ => return Ok(()),
+        };
+        log::error!(
+            "Message #{} for session {session_id:#x} is not protected as the session requires: {violation}",
+            header.message_id,
+        );
+        Err(violation.into())
     }
 
     /// (Internal)
@@ -389,49 +544,57 @@ impl Transformer {
     /// This method is used to verify the signature of the incoming message,
     /// if such verification is required.
     #[maybe_async]
+    ///
+    /// Returns the session whose key verified the signature, if one was verified.
     async fn verify_plain_incoming(
         &self,
         message: &mut PlainResponse,
         raw: &IoVec,
         form: &mut MessageForm,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<Option<Arc<RwLock<SessionAndChannel>>>> {
         // Check if signing check is required.
         if form.encrypted
             || message.header.message_id == UNSOLICITED_MESSAGE_ID
             || message.header.status == Status::Pending as u32
             || !(message.header.flags.signed() || self.is_message_signed_ksmbd(message).await)
         {
-            return Ok(());
+            return Ok(None);
         }
 
-        // A successful SESSION_SETUP response is signed with keys that may depend on its own
-        // token (Kerberos: the AP-REP carries the subkey), so it can't be verified here. It
-        // is passed on with `form.signed` unset, and `SessionSetup::complete_setup`, the only
-        // code that accepts such a response, verifies it once it has the keys.
+        let session_id = message.header.session_id;
+        let session = self._session(session_id).await?;
+
+        // The final SESSION_SETUP response of a setup is signed with keys that may depend on
+        // its own token (Kerberos: the AP-REP carries the subkey), so it can't be verified
+        // here. It is passed on with `form.signed` unset, and `SessionSetup::complete_setup`,
+        // the only code that accepts such a response, verifies it once it has the keys.
+        // Only a setup gets one: a new session, which is not registered or ready yet, or a
+        // binding. On a ready session it answers no request, and is verified as any other.
         if message.header.command == Command::SessionSetup
             && message.header.status == Status::Success as u32
+            && self.is_in_setup(session.as_ref()).await?
         {
-            return Ok(());
+            return Ok(None);
         }
 
         // Verify signature (if required, according to the spec)
-        let session_id = message.header.session_id;
-        let mut signer = self
-            ._with_channel(session_id, |session| {
-                let channel_info = session
-                    .channel
-                    .as_ref()
-                    .ok_or(crate::Error::TranformFailed(TransformError {
-                        outgoing: false,
-                        phase: TransformPhase::SignVerify,
-                        session_id: Some(session_id),
-                        why: "Message is required to be signed, but no channel is set up!",
-                        msg_id: Some(message.header.message_id),
-                    }))?;
-
-                Ok(channel_info.signer()?.clone())
-            })
-            .await?;
+        let session = session.ok_or(crate::Error::InvalidState(format!(
+            "Session {session_id} not found!",
+        )))?;
+        let mut signer = {
+            let session = session.read().await?;
+            let channel_info = session
+                .channel
+                .as_ref()
+                .ok_or(crate::Error::TranformFailed(TransformError {
+                    outgoing: false,
+                    phase: TransformPhase::SignVerify,
+                    session_id: Some(session_id),
+                    why: "Message is required to be signed, but no channel is set up!",
+                    msg_id: Some(message.header.message_id),
+                }))?;
+            channel_info.signer()?.clone()
+        };
 
         signer.verify_signature(&mut message.header, raw)?;
         log::debug!(
@@ -440,7 +603,28 @@ impl Transformer {
             message.header.signature
         );
         form.signed = true;
-        Ok(())
+        Ok(Some(session))
+    }
+
+    /// (Internal)
+    ///
+    /// Whether `session`, registered for a message's session ID, is still being set up: no
+    /// session yet (a new session registers once it is ready), one that isn't ready, or a
+    /// binding in progress.
+    #[maybe_async]
+    async fn is_in_setup(
+        &self,
+        session: Option<&Arc<RwLock<SessionAndChannel>>>,
+    ) -> crate::Result<bool> {
+        let Some(session) = session else {
+            return Ok(true);
+        };
+        let session = session.read().await?;
+        if session.binding {
+            return Ok(true);
+        }
+        let info = session.session.read().await?;
+        Ok(info.is_initial() || info.is_setting_up())
     }
 
     /// (Internal)
@@ -745,6 +929,50 @@ pub(crate) mod tests {
                 }
                 (result, expected) => panic!("{name}: got {result:?}, expected {expected:?}"),
             }
+        }
+    }
+
+    /// MS-SMB2 3.2.5.1.3: a response is judged by the session of its request, not by the
+    /// SessionId in its own header. An unsigned response to a signed session's request
+    /// used to pass the transformer when its header named no session, or one the
+    /// connection doesn't know, so the worker granted its credits and recorded its
+    /// AsyncId before the session's handler rejected it.
+    #[cfg(feature = "sign_cmac")]
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn response_is_judged_by_its_requests_session() {
+        use crate::{
+            Error, SecurityViolation,
+            connection::worker::tests::{echo, message},
+            msg_handler::OutgoingMessage,
+        };
+        const SESSION: u64 = 0x31;
+        let info = conn_info(SigningMode::Required);
+        let session = signing_session(SESSION, &info);
+        let transformer = transformer_with(&info, &[&session]).await;
+
+        // name, response's session ID
+        let cases = [
+            ("names the request's session", SESSION),
+            ("names no session", 0),
+            ("names an unknown session", 0x77),
+        ];
+        for (msg_id, (name, response_session)) in (1..).zip(cases) {
+            let mut request = OutgoingMessage::new(EchoRequest::default().into());
+            request.message.header.session_id = SESSION;
+            request.message.header.message_id = msg_id;
+            request.message.header.flags.set_signed(true);
+            transformer.transform_outgoing(request).await.unwrap();
+
+            let result = transformer
+                .transform_incoming(message(&echo(msg_id, response_session)))
+                .await;
+            let expected = SecurityViolation::UnsignedMessage {
+                command: Command::Echo,
+            };
+            assert!(
+                matches!(&result, Err(Error::SecurityViolation(v)) if *v == expected),
+                "{name}: {result:?}"
+            );
         }
     }
 

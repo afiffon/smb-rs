@@ -1,3 +1,5 @@
+use crate::session::SessionAndChannel;
+use crate::sync_helpers::RwLock;
 use maybe_async::*;
 use smb_msg::{Command, PlainRequest, PlainResponse, RequestContent, ResponseContent, Status};
 use smb_transport::IoVec;
@@ -116,6 +118,28 @@ pub struct IncomingMessage {
     pub form: MessageForm,
 
     pub source_channel_id: Option<u32>,
+
+    /// The session whose keys verified the signature or decrypted the message, if either
+    /// was done. A session accepts a message's protection only if this is the same session
+    /// object as its own: the session ID in the header alone may since name another one.
+    pub(crate) authenticated_by: Option<AuthenticatingSession>,
+}
+
+/// The session object that authenticated an [`IncomingMessage`].
+#[derive(Clone)]
+pub(crate) struct AuthenticatingSession(pub(crate) Arc<RwLock<SessionAndChannel>>);
+
+impl AuthenticatingSession {
+    /// Whether this is `session`, the same object and not just the same ID.
+    pub(crate) fn is(&self, session: &Arc<RwLock<SessionAndChannel>>) -> bool {
+        Arc::ptr_eq(&self.0, session)
+    }
+}
+
+impl std::fmt::Debug for AuthenticatingSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AuthenticatingSession({:p})", Arc::as_ptr(&self.0))
+    }
 }
 
 impl IncomingMessage {
@@ -148,6 +172,7 @@ impl IncomingMessage {
             raw,
             form,
             source_channel_id: None,
+            authenticated_by: None,
         }
     }
 }

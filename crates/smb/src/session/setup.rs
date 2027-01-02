@@ -127,7 +127,11 @@ where
             setup.set_session(session).await?;
             // The primary channel signs the binding requests, and verifies the responses
             // until the final one.
-            setup.session_state()?.write().await?.set_channel(channel);
+            {
+                let mut state = setup.session_state()?.write().await?;
+                state.set_channel(channel);
+                state.binding = true;
+            }
             setup.register_session().await?;
         }
 
@@ -251,8 +255,13 @@ where
             }
         }
 
-        // The response is authentic: the session may now be used.
-        self.session_state()?.write().await?.set_channel(channel);
+        // The response is authentic: the session may now be used. A binding is complete:
+        // its channel answers no more SESSION_SETUP requests.
+        {
+            let mut state = self.session_state()?.write().await?;
+            state.set_channel(channel);
+            state.binding = false;
+        }
         self.flags = Some(flags);
         // Before registering, because it may still reject the session.
         T::on_setup_success(self).await?;

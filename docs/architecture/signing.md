@@ -114,16 +114,76 @@ Accessors on `SessionInfo`:
 
 | Layer | Function | Checks |
 | --- | --- | --- |
-| Transformer | `verify_plain_incoming` (`connection/transformer.rs`) | Verifies the signature when the `SIGNED` flag is set. Skips `UNSOLICITED_MESSAGE_ID` (`0xFFFFFFFFFFFFFFFF`, `msg_handler.rs`), `STATUS_PENDING`, and messages that were decrypted (MS-SMB2 3.2.5.1.3). Leaves a successful SESSION_SETUP response to the session setup ([session-setup.md](session-setup.md)). |
-| Session | `_verify_protection` (`session/channel.rs`) | Session ID matches; encrypted if the session encrypts; signed or encrypted if `signing_required()`, except an unsolicited message (`UNSOLICITED_MESSAGE_ID`, MS-SMB2 3.2.5.1.3). A binding SESSION_SETUP response must be signed, and need not be encrypted; any other SESSION_SETUP response on a ready session is a violation (section 4). |
+| Transformer | `verify_plain_incoming` (`connection/transformer.rs`) | Verifies the signature when the `SIGNED` flag is set. Skips `UNSOLICITED_MESSAGE_ID` (`0xFFFFFFFFFFFFFFFF`, `msg_handler.rs`), `STATUS_PENDING`, and messages that were decrypted (MS-SMB2 3.2.5.1.3). Leaves a successful SESSION_SETUP response of a setup in progress to the session setup ([session-setup.md](session-setup.md)). Records the session object whose keys verified or decrypted the message (`IncomingMessage::authenticated_by`). |
+| Transformer | `check_protection` (`connection/transformer.rs`) | Judges a response against the protection of the session of its request (MS-SMB2 3.2.5.1.3; for SESSION_SETUP, the session its header names), before the worker hands it to a waiter or counts its credits: encrypted if the session encrypts, signed or encrypted if it signs. See below for what it leaves to the session. |
+| Session | `_verify_protection` (`session/channel.rs`) | The session is ready (a session that ended accepts nothing); session ID matches; encrypted if the session encrypts; signed or encrypted if `signing_required()`, except an unsolicited message (`UNSOLICITED_MESSAGE_ID`, MS-SMB2 3.2.5.1.3). Signed or encrypted counts only if `authenticated_by` is this session's own object. A binding SESSION_SETUP response must be signed, and need not be encrypted; any other SESSION_SETUP response on a ready session is a violation (section 4). |
 
-Reason for the split: the transformer has the keys but not the policy, and the
-session has the policy but not the keys. The transformer marks
-`form.signed`/`form.encrypted`, and the session judges them. A message that
-fails the policy is `SecurityViolation::UnsignedMessage` (or
-`UnencryptedMessage` on a session that encrypts), and a bad signature is
-`SecurityViolation::InvalidSignature`. See section 6 for what a violation does
-to the connection.
+Reason for the split: the transformer has the keys, and the session has the
+policy. The transformer marks `form.signed`/`form.encrypted`, and the session
+judges them. A message that fails the policy is
+`SecurityViolation::UnsignedMessage` (or `UnencryptedMessage` on a session that
+encrypts), and a bad signature is `SecurityViolation::InvalidSignature`. See
+section 6 for what a violation does to the connection.
+
+The transformer also reads the policy of the session it finds
+(`SessionInfo::protection`), because the worker acts on a response before any
+session sees it: it wakes the request with that MessageId, adds the credits,
+and stores an `AsyncId` from an interim response. An injected message that
+passed would fail the waiting request with whatever its command or status says,
+and the real response would be dropped. `check_protection` makes it a violation
+instead.
+
+The session it judges is the request's, as 3.2.5.1.3 says (`Request.Message`):
+`transform_outgoing` records the SessionId of each request it sends, except
+CANCEL, which gets no response (`Transformer::outstanding`), and
+`transform_incoming` forgets it at the final response. A response whose header
+names another session than its request's counts as unprotected for the
+request's session: whatever keys verified it were the other session's.
+SESSION_SETUP is judged by the session its header names, since a new session
+gets its ID from that response. A response with no recorded request is judged
+by its header too.
+
+It leaves these to the session's handler:
+
+- a session ID with no registered session, or a session that never became
+  ready (setup responses, [session-setup.md](session-setup.md));
+- a binding in progress (`SessionAndChannel::binding`): its responses are
+  signed, not encrypted (section 4);
+- unsolicited messages: never signed, and checked by
+  `ChannelMessageHandler::notify`;
+- `STATUS_PENDING` on a session that signs: 3.2.5.1.3 doesn't verify interim
+  responses (encrypted ones are still required on a session that encrypts);
+- `STATUS_USER_SESSION_DELETED` and `STATUS_NETWORK_SESSION_EXPIRED`, which a
+  server may send for a session whose keys it no longer has
+  (`ChannelMessageHandler::_check_session_status`).
+
+Why `authenticated_by`: the transformer finds the keys by the header's
+SessionId, and a SessionId can name another session object than the
+handler's (see "Session lifecycle" below). The handler compares the objects
+(`Arc::ptr_eq`), not the IDs.
+
+### Session lifecycle
+
+A session that ended keeps its rules. `SessionInfo::invalidate` keeps the
+protection the session had when ready (`SessionInfoState::Invalid`), so
+`check_protection` still applies it, and `_verify_protection` fails for any
+session that is not ready. A session ends in two ways:
+
+- **Logoff** (`SessionMessageHandler::logoff`): once the server answers, the
+  session is invalidated, and the requests of its channels that still wait for a
+  response fail (`Worker::fail_session_requests`, `Error::InvalidState`); a
+  response that arrives for them later is dropped. The session is removed from
+  every connection it has a channel on (`ChannelMessageHandler::end_session`,
+  MS-SMB2 3.2.5.4).
+- **SmbNotifySessionClosed** (`ChannelMessageHandler::_invalidate`): accepted
+  unsigned (section 4), it invalidates the session, fails its waiting requests,
+  and removes it from the transformer (`Worker::session_ended`). A notification
+  for a session that already ended does nothing (one may arrive until the
+  LOGOFF response, 3.2.5.20).
+
+Either way, later sends fail (`sendo` checks `is_invalid()`), and the ID is
+not given to another session while a handler still holds the old one
+(`Transformer::session_started`, [session-setup.md](session-setup.md)).
 
 ## 4. Exceptions, kept with their request
 
@@ -250,8 +310,8 @@ signing or encryption rule. A refusal by the client's own policy is a
 | `DecryptionFailed`: decryption or authentication fails | `Transformer::transform_incoming` | 3.2.5.1.1.1 |
 | `EncryptedSessionIdMismatch`: decrypted header's SessionId differs from the transform header's | `Transformer::transform_incoming` | 3.2.5.1.1.1 |
 | `InvalidSignature` | `MessageSigner::verify_signature`, from the transformer or `SessionSetup::complete_setup` | 3.2.5.1.3 |
-| `UnsignedMessage` | `ChannelMessageHandler::_verify_protection` and `recvo_session_setup`, `SessionSetup::complete_setup` | 3.2.5.1.3, 3.2.5.3.1 |
-| `UnencryptedMessage` | `ChannelMessageHandler::_verify_protection` | `Session.EncryptData` (set in 3.2.5.3.1) |
+| `UnsignedMessage` | `Transformer::check_protection`, `ChannelMessageHandler::_verify_protection` and `recvo_session_setup`, `SessionSetup::complete_setup` | 3.2.5.1.3, 3.2.5.3.1 |
+| `UnencryptedMessage` | `Transformer::check_protection`, `ChannelMessageHandler::_verify_protection` | `Session.EncryptData` (set in 3.2.5.3.1) |
 | `UnexpectedSessionSetupResponse`: a SESSION_SETUP response on a ready session outside a binding | `ChannelMessageHandler::_verify_protection` | none: smb-rs sent no request it answers |
 
 **Default: every violation drops the connection.** The request that saw it,
@@ -297,7 +357,9 @@ connection is dropped:
   returned.
 - Under `minimal-security-checks`, an `InvalidSignature` names its message
   ID (`Error::associated_msg_id`), so `ParallelWorker` passes it to the one
-  waiting request only.
+  waiting request only. An `UnsignedMessage` or `UnencryptedMessage` from
+  `check_protection` names none: `ParallelWorker` discards the message, and the
+  request still waits for its real response (3.2.5.1.3).
 
 ## 7. ksmbd compatibility
 
@@ -310,8 +372,24 @@ unchanged by the signing-mode work.
 
 - **Compound responses** are not parsed as compounds, so only the
   single-message SessionId rule of 3.2.5.1.1.1 applies after decryption.
-- **Session closed notifications:** `_invalidate`
-  (`session/channel.rs`) removes the session from the transformer through
-  `Worker::session_ended`, but does not mark `SessionInfo` invalid. `sendo`'s
-  `is_invalid()` check still passes; a later signed or encrypted send fails in
-  the transformer (session not found), and an unsigned one is sent.
+- **Unsigned interim responses** on a session that signs are accepted, as
+  3.2.5.1.3 allows: such a response can still set the request's `AsyncId`
+  and grant credits. On a session that encrypts, a plaintext one is rejected.
+- **Lost-session statuses** (`STATUS_USER_SESSION_DELETED`,
+  `STATUS_NETWORK_SESSION_EXPIRED`) are reported without being signed or
+  encrypted, because the server may no longer have the session's keys. A
+  forged one fails its request with that status. MS-SMB2 3.2.5.1.3 has no such
+  exception: it would discard an unsigned one on a session that signs.
+- **Responses with no recorded request** are judged by the SessionId in their
+  header, and their credits are counted. 3.2.5.1.2 discards them first.
+
+### Where smb-rs is stricter than MS-SMB2
+
+- **A session that encrypts** rejects a plaintext response. 3.2.5.3.1 sets
+  `Session.SigningRequired` to FALSE when `Session.EncryptData` is set, and
+  3.2.5.1.3 then verifies nothing; the spec has no client rule that discards
+  an unencrypted response. The server encrypts them all (3.3.4.1.4).
+- **A SessionId stays taken** while a handler still holds the session object
+  that had it, even after the session ended (`Transformer::session_started`).
+  3.2.5.3 would handle a SESSION_SETUP response with that ID as a new
+  authentication.
