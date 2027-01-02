@@ -240,6 +240,11 @@ pub struct ReceiveOptions<'a> {
     /// session protection has been verified. This does not skip authentication.
     pub(crate) skip_status_check: bool,
 
+    /// Whether the request was signed whatever the session's signing policy, so that its
+    /// response must be signed or encrypted: the server signs its response to a signed
+    /// request (MS-SMB2 3.3.4.1.1). The channel checks it. Defaults to false.
+    pub(crate) signed_request: bool,
+
     /// If set, this command will be checked against the received command.
     /// If not set, no check will be performed.
     pub(crate) cmd: Option<Command>,
@@ -285,6 +290,7 @@ impl<'a> Default for ReceiveOptions<'a> {
         ReceiveOptions {
             status: &[Status::Success],
             skip_status_check: false,
+            signed_request: false,
             cmd: None,
             msg_id: 0,
             allow_async: false,
@@ -412,6 +418,9 @@ pub(crate) trait FsctlHandler: MessageHandler {
     /// Sends an FSCTL request on `file_id` and parses its response. Use [`FileId::FULL`]
     /// for an FSCTL that isn't for an open file.
     ///
+    /// A `signed` request is signed whatever the session's signing policy, and its final
+    /// response must then be signed or encrypted (`ReceiveOptions::signed_request`).
+    ///
     /// The server may answer any request asynchronously (MS-SMB2 3.3.4.2), so this waits
     /// for the final response.
     async fn fsctl<R: FsctlRequest>(
@@ -419,22 +428,24 @@ pub(crate) trait FsctlHandler: MessageHandler {
         file_id: FileId,
         request: R,
         max_output_response: u32,
+        signed: bool,
     ) -> crate::Result<R::Response> {
         const NO_INPUT_IN_RESPONSE: u32 = 0;
+        let mut message = OutgoingMessage::new(RequestContent::Ioctl(IoctlRequest {
+            ctl_code: R::FSCTL_CODE as u32,
+            file_id,
+            max_input_response: NO_INPUT_IN_RESPONSE,
+            max_output_response,
+            flags: IoctlRequestFlags::new().with_is_fsctl(true),
+            buffer: request.into(),
+        }));
+        message.message.header.flags.set_signed(signed);
+        let options = ReceiveOptions::default()
+            .with_cmd(Some(Command::Ioctl))
+            .with_allow_async(true)
+            .with_signed_request(signed);
         let response = self
-            .send_recvo(
-                RequestContent::Ioctl(IoctlRequest {
-                    ctl_code: R::FSCTL_CODE as u32,
-                    file_id,
-                    max_input_response: NO_INPUT_IN_RESPONSE,
-                    max_output_response,
-                    flags: IoctlRequestFlags::new().with_is_fsctl(true),
-                    buffer: request.into(),
-                }),
-                ReceiveOptions::default()
-                    .with_cmd(Some(Command::Ioctl))
-                    .with_allow_async(true),
-            )
+            .sendo_recvo(message, options)
             .await?
             .message
             .content
@@ -507,10 +518,12 @@ mod tests {
     const MESSAGE_ID: u64 = 7;
     const OUTPUT: &[u8] = b"output";
 
-    /// Keeps the request it is sent, and answers it with [`OUTPUT`].
+    /// Keeps the request it is sent and the options it is received with, and answers it
+    /// with [`OUTPUT`].
     #[derive(Default)]
     struct FsctlServer {
         sent: Mutex<Option<OutgoingMessage>>,
+        signed_request: Mutex<Option<bool>>,
     }
 
     impl MessageHandler for FsctlServer {
@@ -525,6 +538,7 @@ mod tests {
             assert_eq!(options.msg_id, MESSAGE_ID);
             assert_eq!(options.cmd, Some(Command::Ioctl));
             assert!(options.allow_async, "the server may answer asynchronously");
+            *self.signed_request.lock().unwrap() = Some(options.signed_request);
             let content = IoctlResponse {
                 ctl_code: FsctlCodes::PipeTransceive as u32,
                 file_id: FileId::FULL,
@@ -542,28 +556,33 @@ mod tests {
     impl FsctlHandler for FsctlServer {}
 
     /// The FSCTL goes out with the caller's file ID, input and output limit, and its
-    /// output is parsed from the response.
+    /// output is parsed from the response. A signed FSCTL is sent signed and requires a
+    /// signed response; another leaves signing to the session.
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn fsctl_sends_request_and_parses_response() {
-        let file_id = FileId::from([3; 16]);
-        let handler = HandlerReference::new(FsctlServer::default());
+        for signed in [false, true] {
+            let file_id = FileId::from([3; 16]);
+            let handler = HandlerReference::new(FsctlServer::default());
 
-        let input = PipeTransceiveRequest::from(smb_msg::IoctlBuffer::from(b"input".to_vec()));
-        let output = handler.fsctl(file_id, input, 1234).await.unwrap();
-        assert_eq!(output.to_vec(), OUTPUT);
+            let input = PipeTransceiveRequest::from(smb_msg::IoctlBuffer::from(b"input".to_vec()));
+            let output = handler.fsctl(file_id, input, 1234, signed).await.unwrap();
+            assert_eq!(output.to_vec(), OUTPUT, "signed: {signed}");
 
-        let sent = handler.sent.lock().unwrap().take().unwrap();
-        let RequestContent::Ioctl(request) = sent.message.content else {
-            panic!("not an IOCTL request: {:?}", sent.message.content);
-        };
-        assert_eq!(request.ctl_code, FsctlCodes::PipeTransceive as u32);
-        assert_eq!(request.file_id, file_id);
-        assert_eq!(request.max_input_response, 0);
-        assert_eq!(request.max_output_response, 1234);
-        assert!(request.flags.is_fsctl());
-        let IoctlReqData::FsctlPipeTransceive(data) = request.buffer else {
-            panic!("not a pipe transceive: {:?}", request.buffer);
-        };
-        assert_eq!(data.to_vec(), b"input");
+            let sent = handler.sent.lock().unwrap().take().unwrap();
+            assert_eq!(sent.message.header.flags.signed(), signed);
+            assert_eq!(*handler.signed_request.lock().unwrap(), Some(signed));
+            let RequestContent::Ioctl(request) = sent.message.content else {
+                panic!("not an IOCTL request: {:?}", sent.message.content);
+            };
+            assert_eq!(request.ctl_code, FsctlCodes::PipeTransceive as u32);
+            assert_eq!(request.file_id, file_id);
+            assert_eq!(request.max_input_response, 0);
+            assert_eq!(request.max_output_response, 1234);
+            assert!(request.flags.is_fsctl());
+            let IoctlReqData::FsctlPipeTransceive(data) = request.buffer else {
+                panic!("not a pipe transceive: {:?}", request.buffer);
+            };
+            assert_eq!(data.to_vec(), b"input");
+        }
     }
 }

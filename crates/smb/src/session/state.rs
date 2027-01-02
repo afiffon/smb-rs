@@ -46,7 +46,7 @@ impl SessionAlgosFactory {
         preauth_hash: &Option<PreauthHashValue>,
         info: &ConnectionInfo,
     ) -> crate::Result<SessionAlgos> {
-        if (info.negotiation.dialect_rev == Dialect::Smb0311) != preauth_hash.is_some() {
+        if (info.negotiation.selected_dialect == Dialect::Smb0311) != preauth_hash.is_some() {
             return Err(crate::Error::InvalidMessage(
                 "Preauth hash must be present for SMB3.1.1, and not present for SMB3.0.2 or older revisions."
                     .to_string(),
@@ -56,13 +56,13 @@ impl SessionAlgosFactory {
         if cfg!(feature = "__debug-dump-keys") {
             log::debug!(
                 "Building session algorithms for dialect {:?} with session key {:02x?} and preauth hash {:02x?}",
-                info.negotiation.dialect_rev,
+                info.negotiation.selected_dialect,
                 session_key.full_session_key(),
                 preauth_hash.as_ref().map(|h| h.as_ref())
             );
         }
 
-        if info.negotiation.dialect_rev.is_smb3() {
+        if info.negotiation.selected_dialect.is_smb3() {
             Self::smb3xx_make_ciphers(session_key, preauth_hash, info)
         } else {
             Ok(SessionAlgos {
@@ -78,7 +78,7 @@ impl SessionAlgosFactory {
         info: &ConnectionInfo,
     ) -> crate::Result<ChannelAlgos> {
         let deriver = KeyDeriver::new(channel_session_key);
-        let signer = if info.negotiation.dialect_rev.is_smb3() {
+        let signer = if info.negotiation.selected_dialect.is_smb3() {
             Self::smb3xx_make_signer(
                 &deriver,
                 info.signing_algorithm(),
@@ -96,7 +96,7 @@ impl SessionAlgosFactory {
         session_key: &KeyToDerive,
         info: &ConnectionInfo,
     ) -> Result<MessageSigner, CryptoError> {
-        debug_assert!(info.negotiation.dialect_rev < Dialect::Smb030);
+        debug_assert!(info.negotiation.selected_dialect < Dialect::Smb030);
         Ok(MessageSigner::new(make_signing_algo(
             SigningAlgorithmId::HmacSha256,
             session_key.session_key(),
@@ -164,7 +164,7 @@ impl SessionAlgosFactory {
         }
 
         // If dialect is 3.1.1, then cipher is taken from negotiation.
-        let cipher = if info.negotiation.dialect_rev == Dialect::Smb0311 {
+        let cipher = if info.negotiation.selected_dialect == Dialect::Smb0311 {
             match info.negotiation.encryption_cipher {
                 Some(x) => x,
                 None => return Ok(None),
@@ -400,7 +400,7 @@ impl SessionInfo {
         can_encrypt: bool,
     ) -> crate::Result<SessionProtection> {
         let mode = conn_info.config.signing_mode;
-        let server_requires_signing = conn_info.negotiation.server_requires_signing;
+        let server_requires_signing = conn_info.negotiation.server_requires_signing();
         let guest = flags.is_guest_or_null_session();
         if guest && mode == SigningMode::Required {
             return Err(SecurityPolicyError::GuestSessionRejected.into());
@@ -597,7 +597,9 @@ mod tests {
         ];
         for (mode, flags, server_requires_signing, can_encrypt, expected) in cases {
             let mut info = conn_info(mode);
-            info.negotiation.server_requires_signing = server_requires_signing;
+            info.negotiation
+                .security_mode
+                .set_signing_required(server_requires_signing);
             let actual = match SessionInfo::_determine_protection(&info, flags, can_encrypt) {
                 Ok(protection) => Ok(protection),
                 Err(Error::SecurityPolicy(SecurityPolicyError::EncryptionUnavailable {
@@ -625,7 +627,9 @@ mod tests {
         for mode in [Disabled, Enabled, RequiredUnlessGuest, Required] {
             for server_requires_signing in [false, true] {
                 let mut info = conn_info(mode);
-                info.negotiation.server_requires_signing = server_requires_signing;
+                info.negotiation
+                    .security_mode
+                    .set_signing_required(server_requires_signing);
                 let mut session = SessionInfo::new(1);
                 assert!(session.should_sign().is_err(), "not set up yet");
                 session.setup(&[0x11; 16].into(), &None, &info).unwrap();
@@ -649,7 +653,7 @@ mod tests {
         let mut required = conn_info(SigningMode::Required);
         required.config.encryption_mode = EncryptionMode::Required;
         let mut smb21 = conn_info(SigningMode::Enabled);
-        smb21.negotiation.dialect_rev = Dialect::Smb021;
+        smb21.negotiation.selected_dialect = Dialect::Smb021;
         smb21.dialect = DialectImpl::new(Dialect::Smb021);
 
         #[rustfmt::skip]

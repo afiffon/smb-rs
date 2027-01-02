@@ -98,7 +98,7 @@ impl File {
             flags.set_read_compressed(true);
         }
 
-        if unbuffered && self.handle.conn_info.negotiation.dialect_rev >= Dialect::Smb0302 {
+        if unbuffered && self.handle.conn_info.negotiation.selected_dialect >= Dialect::Smb0302 {
             flags.set_read_unbuffered(true);
         }
 

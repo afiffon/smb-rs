@@ -14,7 +14,7 @@ use crate::sync_helpers::*;
 use crate::{Error, crypto, error::BindRejection, msg_handler::*, session::Session};
 use binrw::prelude::*;
 pub use config::*;
-use connection_info::{ConnectionInfo, NegotiatedProperties};
+use connection_info::{ClientNegotiation, ConnectionInfo, NegotiatedProperties};
 use maybe_async::*;
 use notification_job::{NotificationJob, NotificationJobImpl};
 use rand::RngCore;
@@ -82,7 +82,7 @@ impl Connection {
 
         // MS-SMB2 3.3.5.5: the server binds only on an SMB 3.x connection that supports
         // multichannel.
-        let dialect = conn_info.negotiation.dialect_rev;
+        let dialect = conn_info.negotiation.selected_dialect;
         if !dialect.is_smb3() {
             return Err(Error::SessionBindRejected(BindRejection::DialectNotSmb3(
                 dialect,
@@ -266,47 +266,42 @@ impl Connection {
         };
 
         // Send SMB2 negotiate request
+        let request = self._make_smb2_neg_request(
+            dialects,
+            crypto::SIGNING_ALGOS.to_vec(),
+            encryption_algos,
+            compression::SUPPORTED_ALGORITHMS.to_vec(),
+        );
+        let client = ClientNegotiation::from(&request);
         let (request_status, response) = self
             .handler
-            .sendor_recv(
-                OutgoingMessage::new(
-                    self._make_smb2_neg_request(
-                        dialects,
-                        crypto::SIGNING_ALGOS.to_vec(),
-                        encryption_algos,
-                        compression::SUPPORTED_ALGORITHMS.to_vec(),
-                    )
-                    .into(),
-                )
-                .with_return_raw_data(true),
-            )
+            .sendor_recv(OutgoingMessage::new(request.into()).with_return_raw_data(true))
             .await?;
 
         let smb2_negotiate_response = response.message.content.to_negotiate()?;
 
-        // well, only 3.1 is supported for starters.
-        let dialect_rev = smb2_negotiate_response.dialect_revision.try_into()?;
-        if dialect_rev > max_dialect || dialect_rev < min_dialect {
-            return Err(Error::NegotiationError(
-                "Server selected an unsupported dialect.".into(),
-            ));
+        let selected_dialect = smb2_negotiate_response.dialect_revision.try_into()?;
+        if !client.supported_dialects.contains(&selected_dialect) {
+            return Err(Error::NegotiationError(format!(
+                "Server selected {selected_dialect:?}, which the client did not offer."
+            )));
         }
 
-        let dialect_impl = DialectImpl::new(dialect_rev);
+        let dialect_impl = DialectImpl::new(selected_dialect);
         let mut negotiation = NegotiatedProperties {
+            selected_dialect,
             server_guid: smb2_negotiate_response.server_guid,
             caps: smb2_negotiate_response.capabilities,
+            security_mode: smb2_negotiate_response.security_mode,
             max_transact_size: smb2_negotiate_response.max_transact_size,
             max_read_size: smb2_negotiate_response.max_read_size,
             max_write_size: smb2_negotiate_response.max_write_size,
             auth_buffer: smb2_negotiate_response.buffer.clone(),
             signing_algo: None,
-            server_requires_signing: smb2_negotiate_response.security_mode.signing_required(),
             encryption_cipher: None,
             compression: None,
             #[cfg(feature = "posix")]
             posix_version: PosixVersion::Unsupported,
-            dialect_rev,
         };
 
         dialect_impl.process_negotiate_request(
@@ -325,7 +320,7 @@ impl Connection {
 
         log::trace!(
             "Negotiated SMB results: dialect={:?}, state={:?}",
-            dialect_rev,
+            selected_dialect,
             negotiation
         );
 
@@ -342,12 +337,12 @@ impl Connection {
         };
 
         Ok(ConnectionInfo {
+            client,
             negotiation,
             dialect: dialect_impl,
             config: self.config.clone(),
             server_name: self.server_name.clone(),
             preauth_hash,
-            client_guid: self.handler.client_guid,
             server_address,
         })
     }
@@ -757,7 +752,7 @@ impl MessageHandler for ConnectionMessageHandler {
     #[maybe_async]
     async fn sendo(&self, mut msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
         let priority_value = match self.conn_info.get() {
-            Some(neg_info) => match neg_info.negotiation.dialect_rev {
+            Some(neg_info) => match neg_info.negotiation.selected_dialect {
                 Dialect::Smb0311 => 1,
                 _ => 0,
             },

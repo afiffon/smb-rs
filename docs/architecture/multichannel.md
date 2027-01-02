@@ -12,7 +12,7 @@ How a session gets more channels, and how I/O picks one.
 - The server grants the capability only if the client asked for it in its
   NEGOTIATE, which it does when `ConnectionConfig::multichannel` is enabled.
   A bound connection needs the primary connection's client GUID; copying the
-  primary's `ConnectionInfo` (`server_name`, `server_address`, `client_guid`,
+  primary's `ConnectionInfo` (`server_name`, `server_address`, `client.guid`,
   `config`) gives a matching one.
 - `Client::share_connect` binds by itself when multichannel is enabled: it
   queries the server's interfaces over `IPC$`, and binds a channel for each

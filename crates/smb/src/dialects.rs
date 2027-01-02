@@ -344,18 +344,18 @@ mod tests {
             ),
         };
         let mut state = NegotiatedProperties {
+            selected_dialect: Dialect::Smb0311,
             server_guid: response.server_guid,
             caps: response.capabilities,
+            security_mode: NegotiateSecurityMode::new(),
             max_transact_size: 0,
             max_read_size: 0,
             max_write_size: 0,
             auth_buffer: vec![],
             signing_algo: None,
-            server_requires_signing: false,
             encryption_cipher: None,
             compression: None,
             posix_version: PosixVersion::Unsupported,
-            dialect_rev: Dialect::Smb0311,
         };
         Smb311.process_negotiate_request(
             &response,

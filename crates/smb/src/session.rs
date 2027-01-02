@@ -97,18 +97,18 @@ impl Session {
         conn_info: &Arc<ConnectionInfo>,
     ) -> crate::Result<u32> {
         // The server fails a binding on these (MS-SMB2 3.3.5.5).
-        let session_dialect = self.conn_info.negotiation.dialect_rev;
-        if session_dialect != conn_info.negotiation.dialect_rev {
+        let session_dialect = self.conn_info.negotiation.selected_dialect;
+        if session_dialect != conn_info.negotiation.selected_dialect {
             return Err(Error::SessionBindRejected(BindRejection::DialectMismatch {
                 session: session_dialect,
-                connection: conn_info.negotiation.dialect_rev,
+                connection: conn_info.negotiation.selected_dialect,
             }));
         }
-        if self.conn_info.client_guid != conn_info.client_guid {
+        if self.conn_info.client.guid != conn_info.client.guid {
             return Err(Error::SessionBindRejected(
                 BindRejection::ClientGuidMismatch {
-                    session: self.conn_info.client_guid,
-                    connection: conn_info.client_guid,
+                    session: self.conn_info.client.guid,
+                    connection: conn_info.client.guid,
                 },
             ));
         }
@@ -251,6 +251,13 @@ impl SessionMessageHandler {
     /// The session's state, shared by all of its channels.
     pub(crate) fn session_state(&self) -> &Arc<RwLock<SessionAndChannel>> {
         self.primary_channel.session_state()
+    }
+
+    /// Reports a [`SecurityViolation`] found in a message for this session to the
+    /// connection's worker, which drops the connection if the violation should end it.
+    /// Returns the error for the caller.
+    pub(crate) async fn report_violation(&self, violation: SecurityViolation) -> Error {
+        self.primary_channel.report_violation(violation).await
     }
 
     pub fn new(primary_channel: HandlerReference<ChannelMessageHandler>) -> Self {

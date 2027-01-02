@@ -67,7 +67,7 @@ async fn bind_channels(
         let connection = Connection::build(
             &info.server_name,
             address,
-            info.client_guid,
+            info.client.guid,
             info.config.clone(),
         )?;
         connection.connect().await?;

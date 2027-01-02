@@ -37,20 +37,28 @@ when `Authenticator::authentication_completed()`.
 
 `complete_setup` follows the order of MS-SMB2 3.2.5.3.1:
 
-1. An unsigned response is a `SecurityViolation::UnsignedMessage`, unless its
-   flags make a **new** session a guest or anonymous one. A binding's response
-   is always signed, whatever its flags. Encryption doesn't replace the
-   signature: the new session has no keys yet, so only another session's keys
-   could have decrypted the response.
-2. Finalize the preauthentication hash. It ends with the last request: the
+1. The flags must give the kind of session the client logged on for
+   (MS-SMB2 2.2.6): guest or anonymous (`IS_GUEST`, `IS_NULL`) exactly when
+   the client logs on as `/GUEST` or anonymously
+   (`Authenticator::is_guest_or_anonymous`). Otherwise setup fails with
+   `SecurityViolation::SessionKindMismatch`, signed or not: anyone on the path
+   could set the flags of an unsigned response, and no server gives a named
+   user a signed guest session. A server that maps a named user to its guest
+   account is therefore refused; log on as `/GUEST` instead.
+2. An unsigned response is a `SecurityViolation::UnsignedMessage`, unless it
+   sets up a **new** guest or anonymous session. A binding's response is always
+   signed, whatever its flags. Encryption doesn't replace the signature: the
+   new session has no keys yet, so only another session's keys could have
+   decrypted the response.
+3. Finalize the preauthentication hash. It ends with the last request: the
    successful response is not part of it.
-3. Give the response's token to the context. It must complete, with nothing
+4. Give the response's token to the context. It must complete, with nothing
    more to send.
-4. Take the session key, and derive the session's and the channel's keys.
+5. Take the session key, and derive the session's and the channel's keys.
    AES-256 ciphers use all of the authentication's key, everything else its
    first 16 bytes. Kerberos gives a 32-byte key, so the two differ.
-5. Verify the response's signature with the new channel's key.
-6. Only now install the channel, make the session ready (which may still
+6. Verify the response's signature with the new channel's key.
+7. Only now install the channel, make the session ready (which may still
    reject it, for example a guest), and register it with the worker.
 
 The signature can't be checked earlier, because its key may depend on the
@@ -60,7 +68,7 @@ response on **unverified**, with `form.signed` unset. `complete_setup` is the
 only code that accepts one. Elsewhere it fails the usual checks (a ready
 session treats it as `UnexpectedSessionSetupResponse`).
 
-The signature covers the header as the server sent it, so step 5 reads it from
+The signature covers the header as the server sent it, so step 6 reads it from
 the raw message. The worker changes the parsed one: it adds the credits of an
 earlier `STATUS_PENDING` response.
 
@@ -97,7 +105,9 @@ the ready primary session:
   responses with it (`Session.SigningKey`, 3.2.5.1.3).
 - The final response is signed with the new channel's key (3.3.5.5.3), and
   verified in `complete_setup` like any other.
-- A guest or anonymous flag fails the binding (3.2.5.3.3).
+- A guest or anonymous flag fails the binding: for a named user as a
+  `SessionKindMismatch`, otherwise with `BindRejection::GuestOrAnonymousSession`
+  (3.2.5.3.3).
 - A failure never touches the primary session.
 
 ## 5. SSPI flags
@@ -111,8 +121,13 @@ The flag had a side effect: it made SSPI require the server's SPNEGO MIC, which
 proves that the server knows the password. Without it, SSPI requires the MIC for
 NTLM only if the server's challenge has `supportedMech`.
 `SspiAuthenticator::_check_ntlm_mic` closes that gap: it fails if NTLM completes
-before the server's last token, except for the `/GUEST` user. It matters for
-guest sessions, whose final response has no signature.
+before the server's last token, except for a `/GUEST` or anonymous logon, which
+has no password to prove.
+
+The MIC covers only the SPNEGO mechanism list, not the SMB response around it,
+so it does not authenticate the session flags. That is why the flags must match
+the logon (section 2). For a guest or anonymous logon, nothing authenticates the
+server.
 
 **With both methods enabled, Kerberos is not guaranteed.** SSPI falls back to
 NTLM if it can't get a ticket, for example because the KDC is unreachable, and

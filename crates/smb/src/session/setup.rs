@@ -69,7 +69,7 @@ where
     /// the channel's signer (MS-SMB2 3.2.5.3.1), and checks the server's signed final
     /// response with it. Without it, setup would fail only after sending credentials.
     fn _check_signing(conn_info: &ConnectionInfo) -> crate::Result<()> {
-        if conn_info.negotiation.server_requires_signing
+        if conn_info.negotiation.server_requires_signing()
             && conn_info.config.signing_mode == SigningMode::Disabled
         {
             return Err(SecurityPolicyError::ServerRequiresSigning.into());
@@ -208,18 +208,30 @@ where
     /// here, nothing it says is used except its token, which the security context
     /// authenticates by itself, and nothing outside this setup changes.
     ///
-    /// Only a new guest or anonymous session has no signature to verify.
+    /// First, the server must have set up the kind of session the client logged on for
+    /// ([`Authenticator::is_guest_or_anonymous`]). Then only a new guest or anonymous session
+    /// has no signature to verify.
     async fn complete_setup(&mut self, response: IncomingMessage) -> crate::Result<()> {
         let setup_response = response.message.content.as_sessionsetup()?;
         let flags = setup_response.session_flags;
         self.ensure_session(response.message.header.session_id)
             .await?;
 
+        // MS-SMB2 2.2.6, 3.2.5.3.1: the guest and null session flags make a session without
+        // keys. A named user never gets one, and a guest or anonymous logon never gets
+        // another. The flags aren't verified yet, so a mismatch isn't trusted either way:
+        // it fails the setup, whether the response is signed or not.
+        let guest_or_null = flags.is_guest_or_null_session();
+        if guest_or_null != self.authenticator.is_guest_or_anonymous() {
+            let violation = SecurityViolation::SessionKindMismatch { guest_or_null };
+            return Err(self.setup_handler()?.report_violation(violation).await);
+        }
+
         // MS-SMB2 3.2.5.3.1: the final response of an authenticated session is signed.
         // So is that of any binding, whatever its flags (3.3.5.5.3). Encryption doesn't replace
         // the signature here: this session has no keys yet, so another one's decrypted it.
         let signed = self.is_signed(&response);
-        if !signed && (T::BINDING || !flags.is_guest_or_null_session()) {
+        if !signed && (T::BINDING || !guest_or_null) {
             let violation = SecurityViolation::UnsignedMessage {
                 command: Command::SessionSetup,
             };
@@ -689,10 +701,12 @@ mod tests {
                 signing_mode: mode,
                 ..Default::default()
             });
-            info.negotiation.dialect_rev = dialect;
+            info.negotiation.selected_dialect = dialect;
             info.dialect = crate::dialects::DialectImpl::new(dialect);
             info.negotiation.signing_algo = negotiated;
-            info.negotiation.server_requires_signing = server_requires_signing;
+            info.negotiation
+                .security_mode
+                .set_signing_required(server_requires_signing);
             let algorithm = negotiated.unwrap_or(info.dialect.default_signing_algo());
 
             let actual = SessionSetup::<SmbSessionNew>::_check_signing(&info);

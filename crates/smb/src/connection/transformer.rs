@@ -558,7 +558,7 @@ pub(crate) mod tests {
             signing_mode,
             ..Default::default()
         });
-        info.negotiation.dialect_rev = Dialect::Smb0302;
+        info.negotiation.selected_dialect = Dialect::Smb0302;
         info.dialect = DialectImpl::new(Dialect::Smb0302);
         info.preauth_hash = PreauthHashState::unsupported();
         info
