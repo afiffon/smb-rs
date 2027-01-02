@@ -390,8 +390,26 @@ impl MessageHandler for ChannelMessageHandler {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::ChannelMessageHandler;
+pub(crate) mod tests {
+    use super::{Channel, ChannelMessageHandler, ChannelUpstream};
+    use crate::connection::connection_info::ConnectionInfo;
+    use crate::session::SessionAndChannel;
+    use crate::sync_helpers::{Arc, RwLock};
+
+    /// Channel `channel_id` of the session of `setup_result`, on `upstream`.
+    pub(crate) fn channel_for_test(
+        channel_id: u32,
+        upstream: &ChannelUpstream,
+        conn_info: &Arc<ConnectionInfo>,
+        setup_result: &Arc<RwLock<SessionAndChannel>>,
+        session_id: u64,
+    ) -> Channel {
+        Channel {
+            channel_id,
+            handler: ChannelMessageHandler::new(session_id, channel_id, upstream, setup_result),
+            conn_info: conn_info.clone(),
+        }
+    }
     use crate::{
         Error, SecurityViolation,
         connection::{

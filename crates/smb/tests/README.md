@@ -63,6 +63,7 @@ threading mode. It also runs them, in async only, against:
 | `test_basic_guest` | It needs `PublicShare` and guest access, which Windows disables |
 | `test_basic_integration_netbios` | Windows doesn't listen on port 139 of the loopback address |
 | `test_shares_enum_ndr64_only_rejected_by_samba` | Windows supports NDR64 |
+| `test_dfs_*` (`dfs.rs`) | The server has no DFS namespace, which needs a Windows Server role |
 
 ## Multichannel
 
@@ -111,6 +112,24 @@ All channels to one address share one network path, so against the local contain
 throughput stops growing early: there, the channels are bound by the CPU, not a link.
 To measure what channels add, use a server with several interfaces, on separate links,
 and list the others in `SMB_RUST_TESTS_PERF_ADDRESSES`.
+
+## DFS
+
+`DfsShare` is a DFS root ([`smb.conf`](smb.conf)), on the same server as the targets of
+its links. Samba keeps a DFS link as a symbolic link, `msdfs:SERVER\SHARE[,SERVER\SHARE...]`;
+[`entrypoint.sh`](entrypoint.sh) creates these:
+
+| Link | Targets |
+| --- | --- |
+| `link` | `MyShare` |
+| `failover` | `NoSuchShare`, which doesn't exist, then `MyShare` |
+| `broken` | `NoSuchShare` |
+
+`dfs.rs` opens files through them, with the other tests. The targets are on `localhost`,
+so the tests must reach the server by that name.
+
+Samba answers with V3 referrals, even to a client that supports V4. Windows answers
+with V4, which only a unit test in `smb-msg` covers, from a capture.
 
 ## POSIX extensions
 

@@ -152,6 +152,11 @@ The non-default `minimal-security-checks` feature enforces only what MS-SMB2 req
 it drops the connection on the encrypted-message failures of MS-SMB2 3.2.5.1.1.1, and
 otherwise discards the offending message and fails only the request it answers
 (MS-SMB2 3.2.5.1.3). See [`SecurityViolation`][crate::SecurityViolation].
+It also lets a multichannel binding go to a connection whose server reports another
+ServerGuid than the session's server: the client logs a warning and binds anyway, since
+MS-SMB2 2.2.4 does not treat the GUID as a secure identifier, and the signed binding
+exchange proves that the server has the session key. By default such a binding fails with
+[`BindRejection::ServerGuidMismatch`][crate::error::BindRejection::ServerGuidMismatch].
 <!-- markdownlint-enable reference-links-images -->
 
 ## Learn more

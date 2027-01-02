@@ -177,6 +177,13 @@ pub enum BindRejection {
     /// (MS-SMB2 3.3.5.5: the server may fail with STATUS_USER_SESSION_DELETED).
     #[error("the connection's client GUID {connection} differs from the session's {session}")]
     ClientGuidMismatch { session: Guid, connection: Guid },
+    /// The new connection's server reports another ServerGuid (MS-SMB2 2.2.4) than the
+    /// session's server: it is a different server, so the client doesn't send it the
+    /// session's credentials. Under the `minimal-security-checks` feature the client
+    /// doesn't check the ServerGuid: it logs a warning and binds anyway, since MS-SMB2
+    /// 2.2.4 does not make the GUID a secure identifier.
+    #[error("the connection's server GUID {connection} differs from the session's {session}")]
+    ServerGuidMismatch { session: Guid, connection: Guid },
     /// The session is a guest or anonymous session (MS-SMB2 3.3.5.5: STATUS_NOT_SUPPORTED).
     /// A binding request must be signed, and such a session has no signing key.
     #[error("the session is a guest or anonymous session")]
@@ -315,6 +322,11 @@ pub enum Error {
     UnsupportedOperation(String),
     #[error("Unable to perform DFS resolution: {0}")]
     DfsError(UncPath),
+    /// The share is already connected with another identity. A share connection is never
+    /// reused for different credentials (MS-SMB2 3.2.4.2); Windows fails the same way
+    /// with `ERROR_SESSION_CREDENTIAL_CONFLICT`.
+    #[error("Share {0} is already connected with different credentials")]
+    CredentialConflict(UncPath),
     #[error("Not found: {0}")]
     NotFound(String),
 

@@ -144,7 +144,7 @@ impl Tree {
     /// # Notes
     /// This function automatically handles the following:
     /// * *DFS operations*: If the share has been opened as a DFS referral share, the create operation will modify the file name to include the DFS path.
-    ///     That is, assuming it is NOT prefixed with "\\". This is rquired for a proper DFS referral file open. ("DFS normalization", MS-SMB2 2.2.13 + 3.3.5.9)
+    ///     The server removes that prefix. ("DFS normalization", MS-SMB2 2.2.13 + 3.3.5.9)
     ///
     /// In the `async` model, dropping this future doesn't stop the operation: it finishes in the
     /// background and the resource is then closed. See
@@ -319,6 +319,18 @@ impl TreeMessageHandler {
         Self::_disconnect(self.upstream.clone(), tree_id, encrypt).await
     }
 
+    /// The name to send in a CREATE with SMB2_FLAGS_DFS_OPERATIONS set: `server\share\name`,
+    /// or `server\share` for the share's root. The server removes the first two components,
+    /// whatever they are (MS-SMB2 3.3.5.9, MS-DFSC 3.2.4.1).
+    pub(crate) fn dfs_name(&self, name: &str) -> String {
+        let share = self.tree_name.trim_start_matches('\\');
+        if name.is_empty() {
+            share.to_string()
+        } else {
+            format!("{share}\\{name}")
+        }
+    }
+
     pub fn info(&self) -> crate::Result<&TreeConnectInfo> {
         if self.tree_id.load(Ordering::Relaxed) == Self::INVALID_TREE_ID {
             return Err(Error::InvalidState("Tree is closed".to_string()));
@@ -461,6 +473,17 @@ pub(crate) mod tests {
                 share_flags: ShareFlags::new(),
             },
         )
+    }
+
+    /// A disk tree on `upstream` that is already disconnected, so dropping it sends nothing.
+    pub(crate) fn disconnected_tree_for_test(
+        upstream: &Upstream,
+        conn_info: &std::sync::Arc<crate::connection::connection_info::ConnectionInfo>,
+    ) -> Tree {
+        Tree {
+            handler: handler_for_test(upstream),
+            conn_info: conn_info.clone(),
+        }
     }
 
     /// MS-SMB2 3.2.4.2.4: only an authenticated, unencrypted session on 3.1.1 must sign,

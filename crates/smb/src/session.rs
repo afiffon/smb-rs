@@ -112,6 +112,27 @@ impl Session {
                 },
             ));
         }
+        // A channel binds only to the session's own server. A 3.x client disconnects a
+        // connection whose ServerGuid differs from the one known for that server
+        // (MS-SMB2 3.2.5.2). The GUID is not a secure identifier (MS-SMB2 2.2.4): the
+        // signed binding exchange is what proves the server has the session key. Under
+        // `minimal-security-checks` the client skips this check.
+        if self.conn_info.negotiation.server_guid != conn_info.negotiation.server_guid {
+            if cfg!(feature = "minimal-security-checks") {
+                log::warn!(
+                    "Binding to a connection whose server GUID {} differs from the session's {}",
+                    conn_info.negotiation.server_guid,
+                    self.conn_info.negotiation.server_guid
+                );
+            } else {
+                return Err(Error::SessionBindRejected(
+                    BindRejection::ServerGuidMismatch {
+                        session: self.conn_info.negotiation.server_guid,
+                        connection: conn_info.negotiation.server_guid,
+                    },
+                ));
+            }
+        }
         // A binding request is always signed; `SigningMode::Disabled` never signs it.
         if conn_info.config.signing_mode == SigningMode::Disabled {
             return Err(SecurityPolicyError::BindingRequiresSigning.into());
@@ -420,6 +441,86 @@ impl Drop for SessionMessageHandler {
         if let Err(e) = spawned {
             log::warn!("Session {session_id} was not logged off: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::channel::tests::channel_for_test;
+    use super::{Session, SessionAndChannel, SessionInfo, SessionMessageHandler};
+    use crate::connection::{SigningMode, transformer::tests::conn_info};
+    use crate::error::BindRejection;
+    use crate::msg_handler::HandlerReference;
+    use crate::sync_helpers::{Arc, RwLock};
+    use crate::{Error, tree::Tree};
+    use smb_dtyp::Guid;
+    use std::sync::atomic::AtomicU32;
+
+    /// A session that was never set up, on a connection with no worker, for tests that
+    /// never send.
+    #[maybe_async::maybe_async]
+    pub(crate) async fn session_for_test(session_id: u64) -> Session {
+        const FIRST_CHANNEL_ID: u32 = 1;
+        let info = Arc::new(conn_info(SigningMode::Disabled));
+        let session_info = Arc::new(RwLock::new(SessionInfo::new(session_id)));
+        let setup = Arc::new(RwLock::new(SessionAndChannel::new(
+            session_id,
+            session_info,
+        )));
+        let upstream = crate::connection::tests::handler_without_worker();
+        let primary_channel =
+            channel_for_test(FIRST_CHANNEL_ID, &upstream, &info, &setup, session_id);
+        let session_handler =
+            HandlerReference::new(SessionMessageHandler::new(primary_channel.handler.clone()));
+        Session {
+            primary_channel,
+            alt_channels: Default::default(),
+            channel_counter: AtomicU32::new(FIRST_CHANNEL_ID + 1),
+            session_handler,
+        }
+    }
+
+    /// A disk tree on `session` that is already disconnected, so dropping it sends
+    /// nothing.
+    pub(crate) fn tree_on_session_for_test(session: &Session) -> Tree {
+        crate::tree::tests::disconnected_tree_for_test(
+            &session.session_handler,
+            &session.primary_channel.conn_info,
+        )
+    }
+
+    /// A channel is bound only to a connection to the session's own server, as its
+    /// ServerGuid identifies it. The check comes before anything is sent. Under
+    /// `minimal-security-checks` the client skips it, so the bind fails later instead.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn bind_rejects_another_server_guid() {
+        let session = session_for_test(1).await;
+        let mut other = conn_info(SigningMode::Disabled);
+        other.negotiation.server_guid = Guid::MAX;
+        let identity = sspi::AuthIdentity {
+            username: sspi::Username::parse("user").unwrap(),
+            password: "password".to_string().into(),
+        };
+
+        let result = session
+            .bind(
+                identity,
+                &crate::connection::tests::handler_without_worker(),
+                &Arc::new(other),
+            )
+            .await;
+
+        let guid_mismatch = matches!(
+            result,
+            Err(Error::SessionBindRejected(
+                BindRejection::ServerGuidMismatch { .. }
+            ))
+        );
+        assert_eq!(
+            guid_mismatch,
+            !cfg!(feature = "minimal-security-checks"),
+            "{result:?}"
+        );
     }
 }
 

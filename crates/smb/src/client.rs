@@ -1,6 +1,8 @@
 //! High-level SMB client interface.
 
 mod config;
+mod connections;
+mod shares;
 mod smb_client;
 mod unc_path;
 

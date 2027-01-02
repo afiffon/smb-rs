@@ -181,10 +181,11 @@ jobs:
       # - test_basic_integration_netbios: Windows doesn't listen on port 139 of
       #   the loopback address.
       # - test_shares_enum_ndr64_only_rejected_by_samba: Windows supports NDR64.
+      # - test_dfs: needs a DFS namespace, which the runner doesn't have.
       - name: Integration tests
         run: |
           $features = "async,${{ env.COMMON_FEATURES }}" -replace ",posix", ""
-          cargo test -p smb --no-default-features --features $features --test "*" --no-fail-fast -- --nocapture --skip test_basic_guest --skip test_basic_integration_netbios --skip test_shares_enum_ndr64_only_rejected_by_samba
+          cargo test -p smb --no-default-features --features $features --test "*" --no-fail-fast -- --nocapture --skip test_basic_guest --skip test_basic_integration_netbios --skip test_shares_enum_ndr64_only_rejected_by_samba --skip test_dfs
 
   build:
     strategy:

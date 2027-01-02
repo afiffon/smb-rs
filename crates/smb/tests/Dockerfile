@@ -7,7 +7,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         samba samba-ad-dc samba-ad-provision samba-vfs-modules smbclient ldb-tools && \
     rm -rf /var/lib/apt/lists/* /etc/samba/smb.conf && \
-    mkdir -p /shares/MyShare /shares/PublicShare && \
+    mkdir -p /shares/MyShare /shares/PublicShare /shares/DfsShare && \
     chmod -R 777 /shares
 
 # The realm and the domain are also in smb.conf.

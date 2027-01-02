@@ -9,6 +9,7 @@ For the connection worker and transport internals, see
 [connection-worker.md](connection-worker.md).
 For authentication and session setup, see [session-setup.md](session-setup.md).
 For the message signing policy (`SigningMode`), see [signing.md](signing.md).
+For what `Client` reuses (connections, shares, DFS targets), see [client.md](client.md).
 
 ## Crates
 
@@ -57,7 +58,9 @@ happen in `smb` (`crates/smb/src/connection/transformer.rs`).
   (AES-CCM/GCM 128/256), both on by default.
 - `minimal-security-checks` (off by default): drop the connection only on the
   security violations MS-SMB2 3.2.5.1.1.1 requires a disconnect for, not on
-  every one. CI's feature list does not include it. See
+  every one, and bind a multichannel channel despite a ServerGuid that differs
+  from the session's (a warning, not `BindRejection::ServerGuidMismatch`).
+  CI's feature list does not include it. See
   [signing.md](signing.md#6-security-violations-and-disconnect).
 - `compress` (`compress_pattern_v1`, `compress_lz4`), on by default.
 - Transports: `netbios-transport` (default), `quic`, and `rdma`. `quic` and
@@ -90,7 +93,7 @@ User-facing background is in `crates/smb/docs/threading_models.md` and
 - **Unit tests**: `#[cfg(test)] mod tests` inside source files. Message
   crates rely heavily on `smb-tests` `binrw` macros against hex fixtures. No
   network is needed.
-- **Integration tests**: `crates/smb/tests/*.rs` (`basic`, `channel_binding`,
+- **Integration tests**: `crates/smb/tests/*.rs` (`basic`, `channel_binding`, `dfs`,
   `closes`, `dialects`, `info_query`, `long_dir`, `multichannel`, `notify`, `posix`,
   `rpc`, `share_access`; shared helpers in `common.rs`). These run against a
   Samba server. See `crates/smb/tests/README.md`.

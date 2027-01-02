@@ -43,6 +43,12 @@ EOF
     useradd --no-create-home --badname "$TEST_USER"
     printf '%s\n%s\n' "$TEST_PASSWORD" "$TEST_PASSWORD" | smbpasswd -s -a "$TEST_USER"
 
+    # The DFS links, for dfs.rs. The clients reach the server as SERVICE_NAME,
+    # so the targets use that name too. NoSuchShare doesn't exist.
+    ln -s "msdfs:$SERVICE_NAME\\MyShare" /shares/DfsShare/link
+    ln -s "msdfs:$SERVICE_NAME\\NoSuchShare,$SERVICE_NAME\\MyShare" /shares/DfsShare/failover
+    ln -s "msdfs:$SERVICE_NAME\\NoSuchShare" /shares/DfsShare/broken
+
     # For the health check, which runs in this container.
     cat >/etc/krb5.conf <<EOF
 [libdefaults]
