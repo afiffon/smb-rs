@@ -1,5 +1,8 @@
 use maybe_async::*;
-use smb_msg::{Command, PlainRequest, PlainResponse, RequestContent, ResponseContent, Status};
+use smb_msg::{
+    Command, FileId, FsctlRequest, IoctlRequest, IoctlRequestFlags, PlainRequest, PlainResponse,
+    RequestContent, ResponseContent, Status,
+};
 use smb_transport::IoVec;
 #[cfg(not(feature = "async"))]
 use std::sync::atomic::AtomicBool;
@@ -402,6 +405,45 @@ pub trait MessageHandler {
     }
 }
 
+/// Sends FSCTLs. Only for the handlers that FSCTLs are sent through: a tree's and a
+/// resource's.
+#[maybe_async(AFIT)]
+pub(crate) trait FsctlHandler: MessageHandler {
+    /// Sends an FSCTL request on `file_id` and parses its response. Use [`FileId::FULL`]
+    /// for an FSCTL that isn't for an open file.
+    ///
+    /// The server may answer any request asynchronously (MS-SMB2 3.3.4.2), so this waits
+    /// for the final response.
+    async fn fsctl<R: FsctlRequest>(
+        &self,
+        file_id: FileId,
+        request: R,
+        max_output_response: u32,
+    ) -> crate::Result<R::Response> {
+        const NO_INPUT_IN_RESPONSE: u32 = 0;
+        let response = self
+            .send_recvo(
+                RequestContent::Ioctl(IoctlRequest {
+                    ctl_code: R::FSCTL_CODE as u32,
+                    file_id,
+                    max_input_response: NO_INPUT_IN_RESPONSE,
+                    max_output_response,
+                    flags: IoctlRequestFlags::new().with_is_fsctl(true),
+                    buffer: request.into(),
+                }),
+                ReceiveOptions::default()
+                    .with_cmd(Some(Command::Ioctl))
+                    .with_allow_async(true),
+            )
+            .await?
+            .message
+            .content
+            .to_ioctl()?
+            .parse_fsctl::<R::Response>()?;
+        Ok(response)
+    }
+}
+
 /// A templated shared reference to an SMB message handler.
 ///
 /// Provides a more ergonomic way to interact with the handler.
@@ -444,5 +486,84 @@ impl<T: MessageHandler> Clone for HandlerReference<T> {
         HandlerReference {
             handler: self.handler.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: its `maybe_async::*` would make `#[test]` ambiguous in sync builds.
+    use super::{
+        FsctlHandler, HandlerReference, IncomingMessage, MessageForm, MessageHandler,
+        OutgoingMessage, ReceiveOptions, SendMessageResult,
+    };
+    use crate::connection::worker::tests::response;
+    use smb_msg::{
+        Command, FileId, FsctlCodes, IoctlReqData, IoctlResponse, PipeTransceiveRequest,
+        RequestContent,
+    };
+    use smb_transport::IoVec;
+    use std::sync::Mutex;
+
+    const MESSAGE_ID: u64 = 7;
+    const OUTPUT: &[u8] = b"output";
+
+    /// Keeps the request it is sent, and answers it with [`OUTPUT`].
+    #[derive(Default)]
+    struct FsctlServer {
+        sent: Mutex<Option<OutgoingMessage>>,
+    }
+
+    impl MessageHandler for FsctlServer {
+        #[maybe_async::maybe_async]
+        async fn sendo(&self, msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
+            *self.sent.lock().unwrap() = Some(msg);
+            Ok(SendMessageResult::new(MESSAGE_ID, None))
+        }
+
+        #[maybe_async::maybe_async]
+        async fn recvo(&self, options: ReceiveOptions<'_>) -> crate::Result<IncomingMessage> {
+            assert_eq!(options.msg_id, MESSAGE_ID);
+            assert_eq!(options.cmd, Some(Command::Ioctl));
+            assert!(options.allow_async, "the server may answer asynchronously");
+            let content = IoctlResponse {
+                ctl_code: FsctlCodes::PipeTransceive as u32,
+                file_id: FileId::FULL,
+                in_buffer: vec![],
+                out_buffer: OUTPUT.to_vec(),
+            };
+            Ok(IncomingMessage::new(
+                response(Command::Ioctl, MESSAGE_ID, 0, content),
+                IoVec::default(),
+                MessageForm::default(),
+            ))
+        }
+    }
+
+    impl FsctlHandler for FsctlServer {}
+
+    /// The FSCTL goes out with the caller's file ID, input and output limit, and its
+    /// output is parsed from the response.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn fsctl_sends_request_and_parses_response() {
+        let file_id = FileId::from([3; 16]);
+        let handler = HandlerReference::new(FsctlServer::default());
+
+        let input = PipeTransceiveRequest::from(smb_msg::IoctlBuffer::from(b"input".to_vec()));
+        let output = handler.fsctl(file_id, input, 1234).await.unwrap();
+        assert_eq!(output.to_vec(), OUTPUT);
+
+        let sent = handler.sent.lock().unwrap().take().unwrap();
+        let RequestContent::Ioctl(request) = sent.message.content else {
+            panic!("not an IOCTL request: {:?}", sent.message.content);
+        };
+        assert_eq!(request.ctl_code, FsctlCodes::PipeTransceive as u32);
+        assert_eq!(request.file_id, file_id);
+        assert_eq!(request.max_input_response, 0);
+        assert_eq!(request.max_output_response, 1234);
+        assert!(request.flags.is_fsctl());
+        let IoctlReqData::FsctlPipeTransceive(data) = request.buffer else {
+            panic!("not a pipe transceive: {:?}", request.buffer);
+        };
+        assert_eq!(data.to_vec(), b"input");
     }
 }

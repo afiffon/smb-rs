@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use maybe_async::*;
-use smb_msg::{Dialect, FileId, FsctlRequest, IoctlRequest, IoctlRequestFlags};
+use smb_msg::{Dialect, FileId, FsctlRequest};
 
 use crate::FileCreateArgs;
 use crate::connection::connection_info::ConnectionInfo;
@@ -15,7 +15,7 @@ use smb_msg::{
 
 use crate::{
     Error, Resource, SecurityPolicyError,
-    msg_handler::{HandlerReference, MessageHandler},
+    msg_handler::{FsctlHandler, HandlerReference, MessageHandler},
     session::{SessionInfo, SessionMessageHandler},
 };
 mod dfs_tree;
@@ -257,30 +257,16 @@ impl Tree {
         Ok(())
     }
 
-    // TODO: Make it common with ResourceHandle::fsctl_with_options
+    /// Sends an FSCTL message that isn't for an open file on this tree.
     #[maybe_async]
     pub(crate) async fn fsctl_with_options<T: FsctlRequest>(
         &self,
         request: T,
         max_output_response: u32,
     ) -> crate::Result<T::Response> {
-        const NO_INPUT_IN_RESPONSE: u32 = 0;
-        let response = self
-            .handler
-            .send_recv(RequestContent::Ioctl(IoctlRequest {
-                ctl_code: T::FSCTL_CODE as u32,
-                file_id: FileId::FULL,
-                max_input_response: NO_INPUT_IN_RESPONSE,
-                max_output_response,
-                flags: IoctlRequestFlags::new().with_is_fsctl(true),
-                buffer: request.into(),
-            }))
-            .await?
-            .message
-            .content
-            .to_ioctl()?
-            .parse_fsctl::<T::Response>()?;
-        Ok(response)
+        self.handler
+            .fsctl(FileId::FULL, request, max_output_response)
+            .await
     }
 }
 
@@ -387,6 +373,8 @@ impl MessageHandler for TreeMessageHandler {
         Ok(msg)
     }
 }
+
+impl FsctlHandler for TreeMessageHandler {}
 
 #[cfg(not(feature = "async"))]
 impl Drop for TreeMessageHandler {
