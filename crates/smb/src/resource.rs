@@ -223,6 +223,12 @@ impl Resource {
             contexts
         };
 
+        let request_name = if is_dfs {
+            upstream.dfs_name(name)
+        } else {
+            name.to_string()
+        };
+
         let mut msg = OutgoingMessage::new(
             CreateRequest {
                 requested_oplock_level: OplockLevel::None,
@@ -232,12 +238,12 @@ impl Resource {
                 share_access,
                 create_disposition: create_args.disposition,
                 create_options: create_args.options,
-                name: name.into(),
+                name: request_name.as_str().into(),
                 contexts: contexts.into(),
             }
             .into(),
         );
-        // Make sure to set DFS if required.
+        // With this flag, the server takes the name as a DFS path: see `dfs_name`.
         msg.message.header.flags.set_dfs_operation(is_dfs);
 
         let response = upstream

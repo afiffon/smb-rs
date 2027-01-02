@@ -23,6 +23,10 @@ impl<'a> DfsRootTreeRef<'a> {
     /// Performs a DFS referral request to the server.
     /// This is used to get the referral information for a given path.
     ///
+    /// `path` starts with one backslash, unlike a UNC path: `\server\share\link`.
+    /// The response's `path_consumed` counts from it, in bytes of UTF-16. The server may
+    /// answer with entries of any version up to V4.
+    ///
     /// See [MS-DFSC](<https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dfsc/04657125-a7d5-4c62-9bec-85af601fa14c>) for more information.
     #[maybe_async]
     pub async fn dfs_get_referrals(&self, path: &str) -> crate::Result<RespGetDfsReferral> {

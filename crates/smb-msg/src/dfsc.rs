@@ -275,11 +275,11 @@ pub struct ReferralEntryFlags {
 #[derive(Debug, PartialEq, Eq)]
 #[br(import(flags: ReferralEntryFlags))]
 pub enum EntryV3Value {
-    /// The DFS path that corresponds to the DFS root or the DFS link for which target information is returned.
-    #[br(pre_assert(flags.name_list_referral()))]
-    DfsPath(EntryV3V4DfsPaths),
-    /// The DFS target that corresponds to this entry.
+    /// The DFS path and target of a root or link referral (NameListReferral is not set).
     #[br(pre_assert(!flags.name_list_referral()))]
+    DfsPath(EntryV3V4DfsPaths),
+    /// The domain or DC names of a domain or DC referral (NameListReferral is set).
+    #[br(pre_assert(flags.name_list_referral()))]
     NetworkAddress(EntryV3DCRefs),
 }
 
@@ -459,5 +459,46 @@ mod tests {
         6300730000005c004100440043002e0061007600690076002e006c006f00630061006c005c006400660073005c0044006f006300730000005c004100440
         043005c005300680061007200650073005c0044006f006300730000005c0046005300520056005c005300680061007200650073005c004d007900530068
         006100720065000000"
+    }
+
+    // From Samba 4.22, which answers a V4 request with V3 entries.
+    #[cfg(feature = "client")]
+    smb_tests::test_binrw_read! {
+        RespGetDfsReferral => _v3: RespGetDfsReferral {
+            path_consumed: 56,
+            referral_header_flags: ReferralHeaderFlags::new().with_storage_servers(true),
+            referral_entries: vec![
+                ReferralEntry {
+                    value: ReferralEntryValue::V3(ReferralEntryValueV3 {
+                        server_type: DfsServerType::NonRoot,
+                        referral_entry_flags: ReferralEntryFlags::new(),
+                        time_to_live: 600,
+                        value: EntryV3Value::DfsPath(EntryV3V4DfsPaths {
+                            dfs_path: r"\localhost\DfsShare\failover".into(),
+                            dfs_alternate_path: r"\localhost\DfsShare\failover".into(),
+                            network_address: r"\localhost\NoSuchShare".into()
+                        })
+                    })
+                },
+                ReferralEntry {
+                    value: ReferralEntryValue::V3(ReferralEntryValueV3 {
+                        server_type: DfsServerType::NonRoot,
+                        referral_entry_flags: ReferralEntryFlags::new(),
+                        time_to_live: 600,
+                        value: EntryV3Value::DfsPath(EntryV3V4DfsPaths {
+                            dfs_path: r"\localhost\DfsShare\failover".into(),
+                            dfs_alternate_path: r"\localhost\DfsShare\failover".into(),
+                            network_address: r"\localhost\MyShare".into()
+                        })
+                    })
+                },
+            ],
+        } => "380002000200000003002200000000005802000044007e00b80000000000000000000000000000000000030022000000000058020000c400fe003801
+        000000000000000000000000000000005c006c006f00630061006c0068006f00730074005c00440066007300530068006100720065005c0066006100
+        69006c006f0076006500720000005c006c006f00630061006c0068006f00730074005c00440066007300530068006100720065005c00660061006900
+        6c006f0076006500720000005c006c006f00630061006c0068006f00730074005c004e006f0053007500630068005300680061007200650000005c00
+        6c006f00630061006c0068006f00730074005c00440066007300530068006100720065005c006600610069006c006f0076006500720000005c006c00
+        6f00630061006c0068006f00730074005c00440066007300530068006100720065005c006600610069006c006f0076006500720000005c006c006f00
+        630061006c0068006f00730074005c004d007900530068006100720065000000"
     }
 }

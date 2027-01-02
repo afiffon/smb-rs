@@ -91,7 +91,7 @@ User-facing background is in `crates/smb/docs/threading_models.md` and
 - **Unit tests**: `#[cfg(test)] mod tests` inside source files. Message
   crates rely heavily on `smb-tests` `binrw` macros against hex fixtures. No
   network is needed.
-- **Integration tests**: `crates/smb/tests/*.rs` (`basic`, `channel_binding`,
+- **Integration tests**: `crates/smb/tests/*.rs` (`basic`, `channel_binding`, `dfs`,
   `closes`, `dialects`, `info_query`, `long_dir`, `multichannel`, `notify`, `posix`,
   `rpc`, `share_access`; shared helpers in `common.rs`). These run against a
   Samba server. See `crates/smb/tests/README.md`.

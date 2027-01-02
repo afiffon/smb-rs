@@ -2,7 +2,10 @@ use crate::ConnectionConfig;
 use crate::{Connection, Error, FileCreateArgs, Pipe, Resource, Session, Tree, sync_helpers::*};
 use maybe_async::maybe_async;
 use secrecy::ExposeSecret;
-use smb_msg::{NetworkInterfaceInfo, ReferralEntry, ReferralEntryValue, Status};
+use smb_msg::{
+    EntryV3Value, NetworkInterfaceInfo, ReferralEntry, ReferralEntryValue, ReferralEntryValueV3,
+    Status,
+};
 use smb_rpc::interface::{ShareInfo1, SrvSvc};
 use smb_transport::TransportConfig;
 use smb_transport::utils::TransportUtils;
@@ -1041,7 +1044,8 @@ impl<'a> DfsResolver<'a> {
     #[maybe_async]
     async fn get_dfs_refs(&self, unc: &UncPath) -> crate::Result<Vec<UncPath>> {
         log::debug!("Resolving DFS referral for {unc}");
-        let dfs_path_string = unc.to_string();
+        // One leading backslash, unlike a UNC path. PathConsumed counts from it.
+        let dfs_path_string = unc.to_string()[1..].to_string();
 
         let dfs_refs = {
             let dfs_root = &self.client.get_tree(unc).await?;
@@ -1078,7 +1082,8 @@ impl<'a> DfsResolver<'a> {
         dfs_path_string: &str,
         is_first: bool,
     ) -> crate::Result<UncPath> {
-        match &entry.value {
+        // A server may answer with a lower version than requested: Samba sends V3.
+        let network_address = match &entry.value {
             ReferralEntryValue::V4(v4) => {
                 // First? verify flags.
                 if v4.referral_entry_flags == 0 && is_first {
@@ -1086,19 +1091,25 @@ impl<'a> DfsResolver<'a> {
                         "First DFS Referral is not primary one, invalid message!".to_string(),
                     ));
                 }
-                let suffix = Self::_dfs_suffix_start(dfs_path_string, path_consumed)?;
-
-                let unc_str_dest = "\\".to_string()
-                    + &v4.refs.network_address.to_string()
-                    + &dfs_path_string[suffix..];
-                let unc_path = UncPath::from_str(&unc_str_dest)?;
-                log::debug!("Resolved DFS referral to {unc_path}",);
-                Ok(unc_path)
+                &v4.refs.network_address
             }
-            _ => Err(Error::UnsupportedOperation(
-                "Unsupported DFS referral entry type".to_string(),
-            )),
-        }
+            ReferralEntryValue::V3(ReferralEntryValueV3 {
+                value: EntryV3Value::DfsPath(paths),
+                ..
+            }) => &paths.network_address,
+            _ => {
+                return Err(Error::UnsupportedOperation(
+                    "Unsupported DFS referral entry type".to_string(),
+                ));
+            }
+        };
+        let suffix = Self::_dfs_suffix_start(dfs_path_string, path_consumed)?;
+        let unc_path = UncPath::from_str(&format!(
+            "\\{network_address}{}",
+            &dfs_path_string[suffix..]
+        ))?;
+        log::debug!("Resolved DFS referral to {unc_path}");
+        Ok(unc_path)
     }
 
     /// Returns the byte index in `dfs_path` where the part the server didn't resolve
