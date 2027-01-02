@@ -7,6 +7,9 @@ use binrw::{BinRead, BinWrite};
 use maybe_async::*;
 pub struct NetBiosTransport {
     tcp: Box<dyn SmbTransport>,
+    /// Bounds the TCP connect and the wait for the session response. Zero means no bound,
+    /// as in [`TcpTransport`].
+    timeout: Duration,
 }
 use crate::error::Result;
 
@@ -14,6 +17,39 @@ impl NetBiosTransport {
     pub fn new(timeout: Duration) -> NetBiosTransport {
         NetBiosTransport {
             tcp: Box::new(TcpTransport::new(timeout)),
+            timeout,
+        }
+    }
+
+    /// Runs [`Self::netbios_session_setup`] within the transport's timeout, so a server
+    /// that never answers the session request fails the connect with
+    /// [`TransportError::ConnectTimeout`].
+    #[cfg(feature = "async")]
+    async fn netbios_session_setup_within_timeout(&mut self) -> Result<()> {
+        let timeout = self.timeout;
+        if timeout == Duration::ZERO {
+            return self.netbios_session_setup().await;
+        }
+        tokio::time::timeout(timeout, self.netbios_session_setup())
+            .await
+            .map_err(|_| TransportError::ConnectTimeout(timeout))?
+    }
+
+    /// Runs [`Self::netbios_session_setup`] with the transport's timeout as the socket read
+    /// timeout, so a server that never answers the session request fails the connect with
+    /// [`TransportError::ConnectTimeout`]. The read timeout is cleared afterwards, as a
+    /// freshly connected [`TcpTransport`] has none; the connection worker sets its own.
+    #[cfg(not(feature = "async"))]
+    fn netbios_session_setup_within_timeout(&mut self) -> Result<()> {
+        let timeout = self.timeout;
+        if timeout == Duration::ZERO {
+            return self.netbios_session_setup();
+        }
+        self.tcp.set_read_timeout(Some(timeout))?;
+        match self.netbios_session_setup() {
+            Err(TransportError::ReadTimeout(_)) => Err(TransportError::ConnectTimeout(timeout)),
+            Err(e) => Err(e),
+            Ok(()) => self.tcp.set_read_timeout(None),
         }
     }
 
@@ -101,7 +137,7 @@ impl SmbTransport for NetBiosTransport {
         self.tcp.connect(server_name, address).await?;
 
         log::info!("Performing NetBIOS session setup...");
-        self.netbios_session_setup().await?;
+        self.netbios_session_setup_within_timeout().await?;
 
         log::debug!("NetBIOS session setup completed.");
         Ok(())
@@ -194,6 +230,39 @@ mod tests {
         drop(transport);
         server.join().unwrap();
         result
+    }
+
+    /// A server that accepts the connection but never answers the session request makes
+    /// `connect` fail with the transport's timeout, instead of waiting for the response
+    /// forever. The server gives up after a few seconds, so without the timeout the test
+    /// fails (the client sees the connection close) rather than hanging.
+    #[maybe_async::test(feature = "is_sync", async(not(feature = "is_sync"), tokio::test))]
+    async fn unanswered_session_request_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            // Reads the request and never replies. Ends when the client closes, or after
+            // the read timeout.
+            let closed = socket.read_to_end(&mut Vec::new());
+            log::debug!("Server stopped waiting: {closed:?}");
+        });
+
+        let timeout = Duration::from_millis(300);
+        let mut transport = NetBiosTransport::new(timeout);
+        let start = std::time::Instant::now();
+        let result = transport.connect("localhost", addr).await;
+        let elapsed = start.elapsed();
+        drop(transport);
+        server.join().unwrap();
+        assert!(
+            matches!(result, Err(TransportError::ConnectTimeout(t)) if t == timeout),
+            "{result:?} after {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
     }
 
     /// After a positive session response (RFC 1002 4.3.3), SMB messages are framed as
