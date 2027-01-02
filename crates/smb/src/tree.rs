@@ -2,10 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use maybe_async::*;
-use smb_msg::{
-    Command, Dialect, FileId, FsctlRequest, IoctlRequest, IoctlRequestFlags,
-    ValidateNegotiateInfoResponse,
-};
+use smb_msg::{Command, Dialect, FileId, FsctlRequest, ValidateNegotiateInfoResponse};
 
 use crate::FileCreateArgs;
 use crate::connection::SigningMode;
@@ -179,7 +176,11 @@ impl Tree {
         let request = self.conn_info.client.validate_negotiate_request();
         let max_output_response = ValidateNegotiateInfoResponse::SIZE as u32;
         let dialect = self.conn_info.negotiation.selected_dialect;
-        let validated = match self._fsctl(request, max_output_response, true).await {
+        let validated = match self
+            .handler
+            .fsctl(FileId::FULL, request, max_output_response, true)
+            .await
+        {
             Ok(validated) => validated,
             // The channel reports a lost session unverified: it proves nothing.
             Err(
@@ -350,44 +351,8 @@ impl Tree {
         max_output_response: u32,
     ) -> crate::Result<T::Response> {
         self.handler
-            .fsctl(FileId::FULL, request, max_output_response)
+            .fsctl(FileId::FULL, request, max_output_response, false)
             .await
-    }
-
-    /// Sends the FSCTL `request` on this tree and returns the server's answer. A `signed`
-    /// request is signed whatever the session's signing policy, and its response must then
-    /// be signed or encrypted.
-    #[maybe_async]
-    async fn _fsctl<T: FsctlRequest>(
-        &self,
-        request: T,
-        max_output_response: u32,
-        signed: bool,
-    ) -> crate::Result<T::Response> {
-        const NO_INPUT_IN_RESPONSE: u32 = 0;
-        let mut message = OutgoingMessage::new(RequestContent::Ioctl(IoctlRequest {
-            ctl_code: T::FSCTL_CODE as u32,
-            file_id: FileId::FULL,
-            max_input_response: NO_INPUT_IN_RESPONSE,
-            max_output_response,
-            flags: IoctlRequestFlags::new().with_is_fsctl(true),
-            buffer: request.into(),
-        }));
-        if signed {
-            message.message.header.flags.set_signed(true);
-        }
-        let options = ReceiveOptions::default()
-            .with_cmd(Some(Command::Ioctl))
-            .with_signed_request(signed);
-        let response = self
-            .handler
-            .sendo_recvo(message, options)
-            .await?
-            .message
-            .content
-            .to_ioctl()?
-            .parse_fsctl::<T::Response>()?;
-        Ok(response)
     }
 }
 

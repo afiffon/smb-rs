@@ -763,7 +763,7 @@ impl ResourceHandle {
         max_output_response: u32,
     ) -> crate::Result<T::Response> {
         self.handler
-            .fsctl(self.file_id()?, request, max_output_response)
+            .fsctl(self.file_id()?, request, max_output_response, false)
             .await
     }
 

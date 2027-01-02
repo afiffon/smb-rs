@@ -167,7 +167,8 @@ Request-specific checks belong with that request, not in the shared pipeline
   (FSCTL_VALIDATE_NEGOTIATE_INFO, MS-SMB2 3.2.5.5, 3.2.5.14.12), when the
   client offered a 3.x dialect and the session is not guest or anonymous. `Tree::_must_validate_negotiate`
   decides, and `Tree::_validate_negotiate` sends the request on the new tree
-  through `Tree::_fsctl`, signed whatever the mode, with what the client sent
+  through the shared `FsctlHandler::fsctl` with `signed` set, so it is signed
+  whatever the mode, with what the client sent
   in NEGOTIATE (`ClientNegotiation::validate_negotiate_request`). The
   response must be signed or encrypted (`UnsignedMessage`), and must equal
   `NegotiatedProperties::expected_validate_negotiate_response` (the server's
@@ -184,7 +185,9 @@ Request-specific checks belong with that request, not in the shared pipeline
   signs a request its session wouldn't sign (the 3.1.1 TREE_CONNECT, the
   VALIDATE_NEGOTIATE_INFO request) sets `ReceiveOptions::signed_request`,
   and `ChannelMessageHandler::_verify_protection` then requires the response
-  to be signed or encrypted, as for a session that requires signing.
+  to be signed or encrypted, as for a session that requires signing. An
+  interim asynchronous response (3.3.4.2) is consumed by the worker before
+  the channel sees the final one, so the check applies to the final response.
 - **Session setup responses** are checked by the setup itself, in
   `SessionSetup::complete_setup`: its flags must give the kind of session the
   client logged on for (`SecurityViolation::SessionKindMismatch`), a successful
