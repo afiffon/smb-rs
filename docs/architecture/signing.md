@@ -186,9 +186,10 @@ Request-specific checks belong with that request, not in the shared pipeline
   and `ChannelMessageHandler::_verify_protection` then requires the response
   to be signed or encrypted, as for a session that requires signing.
 - **Session setup responses** are checked by the setup itself, in
-  `SessionSetup::complete_setup`: a successful non-guest response is signed or
-  encrypted (`SecurityViolation::UnsignedMessage`, MS-SMB2 3.2.5.3.1), and its
-  signature is valid. With `SigningMode::Required`, once there is a session ID
+  `SessionSetup::complete_setup`: its flags must give the kind of session the
+  client logged on for (`SecurityViolation::SessionKindMismatch`), a successful
+  non-guest response is signed (`SecurityViolation::UnsignedMessage`, MS-SMB2
+  3.2.5.3.1), and its signature is valid. With `SigningMode::Required`, once there is a session ID
   and a key, `ChannelMessageHandler::recvo_session_setup` rejects an unsigned
   failure reply, such as a forged `STATUS_LOGON_FAILURE`, rather than trust it.
   See [session-setup.md](session-setup.md).
@@ -280,6 +281,7 @@ signing or encryption rule. A refusal by the client's own policy is a
 | `UnexpectedSessionSetupResponse`: a SESSION_SETUP response on a ready session outside a binding | `ChannelMessageHandler::_verify_protection` | none: smb-rs sent no request it answers |
 | `NegotiateValidationMismatch`: the signed VALIDATE_NEGOTIATE_INFO response differs from the NEGOTIATE response | `Tree::_validate_negotiate` | 3.2.5.14.12 |
 | `NegotiateValidationFailed`: the server answered VALIDATE_NEGOTIATE_INFO with an error status | `Tree::_validate_negotiate` | 3.2.5.14.12, 3.3.5.15.12 |
+| `SessionKindMismatch`: a guest or anonymous session for a named user, or an authenticated one for `/GUEST` or an anonymous logon | `SessionSetup::complete_setup` | 2.2.6, 3.2.5.3.1 |
 
 **Default: every violation drops the connection.** The request that saw it,
 every pending request, and every later call on the connection fail with
