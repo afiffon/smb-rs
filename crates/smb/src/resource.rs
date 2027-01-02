@@ -762,18 +762,9 @@ impl ResourceHandle {
         request: T,
         max_output_response: u32,
     ) -> crate::Result<T::Response> {
-        const NO_INPUT_IN_RESPONSE: u32 = 0;
-        let ioctl_result = self
-            ._ioctl(
-                T::FSCTL_CODE as u32,
-                request.into(),
-                NO_INPUT_IN_RESPONSE,
-                max_output_response,
-                IoctlRequestFlags::new().with_is_fsctl(true),
-            )
-            .await?
-            .parse_fsctl::<T::Response>()?;
-        Ok(ioctl_result)
+        self.handler
+            .fsctl(self.file_id()?, request, max_output_response)
+            .await
     }
 
     /// Sends an IOCTL message for the current resource (file).
@@ -791,37 +782,15 @@ impl ResourceHandle {
     ) -> crate::Result<Vec<u8>> {
         const NO_INPUT_IN_RESPONSE: u32 = 0;
         let response = self
-            ._ioctl(
-                ctl_code,
-                IoctlReqData::Ioctl(request.into()),
-                NO_INPUT_IN_RESPONSE,
-                max_output_response,
-                IoctlRequestFlags::new(),
-            )
-            .await?;
-        Ok(response.out_buffer)
-    }
-
-    /// (Internal)
-    #[maybe_async]
-    async fn _ioctl(
-        &self,
-        ctl_code: u32,
-        req_data: IoctlReqData,
-        max_in: u32,
-        max_out: u32,
-        flags: IoctlRequestFlags,
-    ) -> crate::Result<IoctlResponse> {
-        let result = self
             .handler
             .send_recvo(
                 RequestContent::Ioctl(IoctlRequest {
                     ctl_code,
                     file_id: self.file_id()?,
-                    max_input_response: max_in,
-                    max_output_response: max_out,
-                    flags,
-                    buffer: req_data,
+                    max_input_response: NO_INPUT_IN_RESPONSE,
+                    max_output_response,
+                    flags: IoctlRequestFlags::new(),
+                    buffer: IoctlReqData::Ioctl(request.into()),
                 }),
                 ReceiveOptions::default().with_allow_async(true),
             )
@@ -829,7 +798,7 @@ impl ResourceHandle {
             .message
             .content
             .to_ioctl()?;
-        Ok(result)
+        Ok(response.out_buffer)
     }
 
     /// Queries the file system information for the current file.
