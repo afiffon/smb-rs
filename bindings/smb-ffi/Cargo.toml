@@ -1,0 +1,33 @@
+[package]
+name = "smb-ffi"
+description = "Python and C++ bindings for the smb crate"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "smb_ffi"
+# lib: for the Rust benchmark in examples/.
+crate-type = ["cdylib", "staticlib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/uniffi_bindgen.rs"
+required-features = ["cli"]
+
+[dependencies]
+smb = { workspace = true, features = ["async", "sign", "encrypt", "compress"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+futures-util = { workspace = true }
+thiserror = { workspace = true }
+uniffi = { workspace = true }
+
+[features]
+# AsyncClient and AsyncFile. Python only: uniffi-bindgen-cpp has no async support.
+asyncio = []
+# The binding generator; not part of the shipped library.
+cli = ["uniffi/cli"]
