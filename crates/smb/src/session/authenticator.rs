@@ -30,21 +30,16 @@ pub(crate) trait Authenticator {
     /// The session key. Only final once [`Self::authentication_completed`].
     fn session_key(&self) -> crate::Result<KeyToDerive>;
 
-    /// Whether the client logs on as a guest or anonymously, so that it expects a session
-    /// without keys. Only then may the server's final response be unsigned: for any other
-    /// user, a guest or anonymous session in that response is not authenticated, so it is
-    /// not trusted.
-    fn logs_on_without_keys(&self) -> bool;
+    /// Whether the client logs on as a guest or anonymously: for a session without keys.
+    fn is_guest_or_anonymous(&self) -> bool;
 }
 
 /// Authenticates with NTLM or Kerberos, negotiated through SPNEGO, using [`sspi`].
 #[derive(Debug)]
 pub(crate) struct SspiAuthenticator {
     server_hostname: String,
-    /// Whether the user is [`Self::GUEST_USER`].
-    guest_user: bool,
-    /// Whether the user name is empty: an anonymous logon.
-    anonymous_user: bool,
+    /// Whether the user is [`Self::GUEST_USER`], or empty: an anonymous logon.
+    guest_or_anonymous: bool,
 
     ssp: Negotiate,
     cred_handle: AcquireCredentialsHandleResult<Option<CredentialsBuffers>>,
@@ -52,8 +47,8 @@ pub(crate) struct SspiAuthenticator {
 }
 
 impl SspiAuthenticator {
-    /// The user name that logs on as a guest. SSPI doesn't require the server's SPNEGO MIC for
-    /// it, because there is no password to prove the knowledge of.
+    /// The user name that logs on as a guest. Neither it nor an anonymous logon needs the
+    /// server's SPNEGO MIC, because there is no password to prove the knowledge of.
     const GUEST_USER: &str = "/GUEST";
 
     pub fn build(identity: AuthIdentity, conn_info: &Arc<ConnectionInfo>) -> crate::Result<Self> {
@@ -78,11 +73,11 @@ impl SspiAuthenticator {
 
         Ok(Self {
             server_hostname: conn_info.server_name.clone(),
-            guest_user: identity
-                .username
-                .inner()
-                .eq_ignore_ascii_case(Self::GUEST_USER),
-            anonymous_user: identity.username.inner().is_empty(),
+            guest_or_anonymous: identity.username.inner().is_empty()
+                || identity
+                    .username
+                    .inner()
+                    .eq_ignore_ascii_case(Self::GUEST_USER),
             ssp: negotiate_ssp,
             cred_handle,
             current_state: None,
@@ -129,11 +124,9 @@ impl SspiAuthenticator {
     }
 
     /// Fails if NTLM completed without the server's SPNEGO `mechListMIC`, which proves that
-    /// the server knows the password (RFC 4178, section 5). It does not authenticate the rest
-    /// of the server's final response: its flags are trusted only once its signature is
-    /// verified. A guest's final response isn't signed, so setup accepts one only when the
-    /// client logs on as [`Self::GUEST_USER`] (or anonymously), and then nothing
-    /// authenticates the server.
+    /// the server knows the password (RFC 4178, section 5), unless the client logs on as a
+    /// guest or anonymously. It does not authenticate the rest of the server's final
+    /// response: its flags are trusted only once its signature is verified.
     ///
     /// The server can only make the MIC after the client's AUTHENTICATE message. So NTLM must
     /// not complete in the step that makes that message, and the session key: `had_session_key`
@@ -147,7 +140,7 @@ impl SspiAuthenticator {
         if status == sspi::SecurityStatus::Ok
             && self.ssp.negotiated_protocol().is_ntlm()
             && !had_session_key
-            && !self.guest_user
+            && !self.guest_or_anonymous
         {
             return Err(Error::InvalidMessage(
                 "NTLM completed before the server could send its SPNEGO MIC, so the server is not verified.".into(),
@@ -263,8 +256,8 @@ impl Authenticator for SspiAuthenticator {
             .ok_or_else(|| Error::InvalidState("SSPI session key is shorter than 16 bytes.".into()))
     }
 
-    fn logs_on_without_keys(&self) -> bool {
-        self.guest_user || self.anonymous_user
+    fn is_guest_or_anonymous(&self) -> bool {
+        self.guest_or_anonymous
     }
 }
 
@@ -330,8 +323,7 @@ mod tests {
             .unwrap();
         let mut client = SspiAuthenticator {
             server_hostname: "127.0.0.1".into(),
-            guest_user: false,
-            anonymous_user: false,
+            guest_or_anonymous: false,
             ssp,
             cred_handle,
             current_state: None,

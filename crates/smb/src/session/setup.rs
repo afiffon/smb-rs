@@ -208,24 +208,30 @@ where
     /// here, nothing it says is used except its token, which the security context
     /// authenticates by itself, and nothing outside this setup changes.
     ///
-    /// Only a new guest or anonymous session has no signature to verify, and only when the
-    /// client logged on as a guest or anonymously: see [`Authenticator::logs_on_without_keys`].
+    /// First, the server must have set up the kind of session the client logged on for
+    /// ([`Authenticator::is_guest_or_anonymous`]). Then only a new guest or anonymous session
+    /// has no signature to verify.
     async fn complete_setup(&mut self, response: IncomingMessage) -> crate::Result<()> {
         let setup_response = response.message.content.as_sessionsetup()?;
         let flags = setup_response.session_flags;
         self.ensure_session(response.message.header.session_id)
             .await?;
 
+        // MS-SMB2 2.2.6, 3.2.5.3.1: the guest and null session flags make a session without
+        // keys. A named user never gets one, and a guest or anonymous logon never gets
+        // another. The flags aren't verified yet, so a mismatch isn't trusted either way:
+        // it fails the setup, whether the response is signed or not.
+        let guest_or_null = flags.is_guest_or_null_session();
+        if guest_or_null != self.authenticator.is_guest_or_anonymous() {
+            let violation = SecurityViolation::SessionKindMismatch { guest_or_null };
+            return Err(self.setup_handler()?.report_violation(violation).await);
+        }
+
         // MS-SMB2 3.2.5.3.1: the final response of an authenticated session is signed.
         // So is that of any binding, whatever its flags (3.3.5.5.3). Encryption doesn't replace
         // the signature here: this session has no keys yet, so another one's decrypted it.
-        // The guest and anonymous flags of an unsigned response are not authenticated, so they
-        // waive the signature only for a client that expects such a session anyway.
         let signed = self.is_signed(&response);
-        let unsigned_allowed = !T::BINDING
-            && flags.is_guest_or_null_session()
-            && self.authenticator.logs_on_without_keys();
-        if !signed && !unsigned_allowed {
+        if !signed && (T::BINDING || !guest_or_null) {
             let violation = SecurityViolation::UnsignedMessage {
                 command: Command::SessionSetup,
             };

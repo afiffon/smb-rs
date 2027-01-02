@@ -64,6 +64,16 @@ pub enum SecurityViolation {
     /// can't be validated.
     #[error("the server failed the validation of the negotiation with status {status:#x}")]
     NegotiateValidationFailed { status: u32 },
+    /// The server's final SESSION_SETUP response set up another kind of session than the
+    /// client logged on for: a guest or anonymous one (`guest_or_null`, MS-SMB2 2.2.6,
+    /// 3.2.5.3.1) for a named user, or an authenticated one for `/GUEST` or an anonymous
+    /// logon.
+    #[error(
+        "the server set up {}, but the client logged on {}",
+        if *guest_or_null { "a guest or anonymous session" } else { "an authenticated session" },
+        if *guest_or_null { "as a named user" } else { "as a guest or anonymously" }
+    )]
+    SessionKindMismatch { guest_or_null: bool },
 }
 
 /// An FSCTL_VALIDATE_NEGOTIATE_INFO response that differs from the server's NEGOTIATE
