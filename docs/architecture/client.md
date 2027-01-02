@@ -1,8 +1,37 @@
 # Client: what it reuses
 
 `Client` (`crates/smb/src/client/smb_client.rs`) keeps the connections and
-shares it opens, so later calls reuse them. This page says when it reuses
-one, and why each rule exists.
+shares it opens, so later calls reuse them. This page says how they are
+kept, when the client reuses one, and why each rule exists.
+
+## Layout
+
+- `Client` has three fields: `config`, `connections` (a `ConnectionPool`)
+  and `shares` (a `Shares`).
+- `client/connections.rs`: `ConnectionKey`, `KeyedLocks`, and
+  `ConnectionPool`, a map from `ConnectionKey` to `ConnectionEntry` (the
+  connection and its `SessionEntry`s, each with its alternate channels as
+  `AltChannelInfo`). `get_or_connect` looks a key up and opens the
+  connection on a miss; `open` makes a connection the pool does not keep
+  (alternate channels use it too); `find`, `add_session`, `with_session`,
+  `set_alt_channels` and `close_all` do the rest.
+- `client/shares.rs`: `Shares`, a map from share path to `ShareEntry`: a
+  `ConnectedShare` (connection key, session, tree) and the identity that
+  connected it. `reuse`, `insert`, `with` and `disconnect_all` work on it.
+- All connects go through one private `Client::_connect(server, address,
+  transport)`, which builds the key and calls `get_or_connect`. `connect`,
+  `connect_to_address` and `connect_transport_to_address` differ only in
+  the address and transport they pass. The full `ConnectionConfig` is
+  cloned only when a connection is opened.
+- `Client::_share_connect` connects a share in one function: it takes the
+  share's lock, reuses the share or fails with `CredentialConflict`,
+  connects, authenticates, adds the session, connects the tree and adds
+  the share. It returns the `ConnectedShare`, so `share_connect` and
+  multichannel setup use it without looking it up again.
+- `KeyedLocks<K>` keeps a `Weak` to each key's lock. `get` drops entries
+  nobody holds any more and returns the live lock, or a new one. A caller
+  holds the lock and its guard in the function that does the work, and the
+  entry goes when the last holder drops it.
 
 ## Connections
 
@@ -20,10 +49,11 @@ one, and why each rule exists.
 - **One connect per key at a time.** `KeyedLocks` serializes lookup,
   connect and insert for a key. Connections to other keys run in parallel.
 - **Alternate channels are not in the map.** A multichannel connection is
-  stored only in its session's `ClientSessionInfo`. It is closed if binding
+  stored only in its session's `SessionEntry`. It is closed if binding
   fails. It connects to the interface's IP address, with the primary
   connection's port (TCP) or the configured port (RDMA), and binding checks
-  that the server reports the session's ServerGuid.
+  that the server reports the session's ServerGuid (only a warning under
+  `minimal-security-checks`).
 
 ## Shares
 
@@ -40,6 +70,8 @@ one, and why each rule exists.
 ## DFS
 
 - A referral is followed with the identity that connected the DFS root.
+  `DfsResolver::resolve_to_dfs_file` reads the root's tree and identity in
+  one lookup, asks that tree for the referrals, and then
   `DfsResolver::create_on_referrals` connects to each target share with that
   identity, and opens the file on the tree it gets back. A target share that
   another identity holds fails like an unreachable target, so a tree is

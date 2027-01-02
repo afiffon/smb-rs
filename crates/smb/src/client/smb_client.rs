@@ -1,7 +1,5 @@
-use crate::ConnectionConfig;
 use crate::{Connection, Error, FileCreateArgs, Pipe, Resource, Session, Tree, sync_helpers::*};
 use maybe_async::maybe_async;
-use secrecy::ExposeSecret;
 use smb_msg::{
     EntryV3Value, NetworkInterfaceInfo, ReferralEntry, ReferralEntryValue, ReferralEntryValueV3,
     Status,
@@ -10,12 +8,15 @@ use smb_rpc::interface::{ShareInfo1, SrvSvc};
 use smb_transport::TransportConfig;
 use smb_transport::utils::TransportUtils;
 use sspi::AuthIdentity;
-use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::{collections::HashMap, str::FromStr};
 
-use super::{config::ClientConfig, unc_path::UncPath};
+use super::{
+    config::ClientConfig,
+    connections::{AltChannelInfo, ConnectionKey, ConnectionPool},
+    shares::{ConnectedShare, ShareEntry, Shares},
+    unc_path::UncPath,
+};
 
 /*
     Note:
@@ -68,132 +69,9 @@ use super::{config::ClientConfig, unc_path::UncPath};
 pub struct Client {
     config: ClientConfig,
     /// The primary connections, by server name, address and transport.
-    /// Alternate channels (multichannel) are not here: each session holds its own.
-    connections: RwLock<HashMap<ConnectionKey, ClientConnectionInfo>>,
-    /// Makes looking up, connecting and adding a connection one step per key.
-    connection_locks: KeyedLocks<ConnectionKey>,
-    /// shares (trees) that are currently connected.
-    share_connects: Mutex<HashMap<UncPath, ClientConectedTree>>,
-    /// Makes looking up, connecting and adding a share one step per share.
-    share_locks: KeyedLocks<UncPath>,
-}
-
-/// (Internal)
-///
-/// What makes two connections the same, so that the client reuses one: the server name
-/// (ASCII case ignored), the address with the configured port, and the transport with its
-/// settings. A connection is reused only when all three match. The name matters because
-/// sessions authenticate to it (for example, it is the Kerberos SPN), and the transport
-/// because each one secures the connection differently (QUIC uses TLS).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ConnectionKey {
-    server_name: String,
-    address: SocketAddr,
-    transport: TransportConfig,
-}
-
-impl ConnectionKey {
-    fn new(server: &str, address: SocketAddr, config: &ConnectionConfig) -> Self {
-        let mut address = address;
-        // Port 0 connects to the configured port, or else to the transport's default
-        // port, which the transport in the key determines.
-        if address.port() == 0
-            && let Some(port) = config.port
-        {
-            address.set_port(port);
-        }
-        ConnectionKey {
-            server_name: server.to_ascii_lowercase(),
-            address,
-            transport: config.transport.clone(),
-        }
-    }
-}
-
-// `TransportConfig` doesn't implement `Hash`. Hashing only the other fields keeps equal
-// keys hashing alike.
-impl Hash for ConnectionKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.server_name.hash(state);
-        self.address.hash(state);
-    }
-}
-
-/// (Internal)
-///
-/// One lock per key: work on a key runs one at a time, and work on other keys runs in
-/// parallel. Get the key's lock with [`KeyedLocks::get`], hold its guard for the work, and
-/// then pass it to [`KeyedLocks::forget`].
-struct KeyedLocks<K> {
-    locks: Mutex<HashMap<K, Arc<Mutex<()>>>>,
-}
-
-impl<K> Default for KeyedLocks<K> {
-    fn default() -> Self {
-        KeyedLocks {
-            locks: Default::default(),
-        }
-    }
-}
-
-#[maybe_async]
-impl<K: Hash + Eq + Clone> KeyedLocks<K> {
-    async fn get(&self, key: &K) -> crate::Result<Arc<Mutex<()>>> {
-        let mut locks = self.locks.lock().await?;
-        Ok(locks.entry(key.clone()).or_default().clone())
-    }
-
-    /// Drops the key's lock from the map once no other caller holds it or waits for it.
-    async fn forget(&self, key: &K, lock: Arc<Mutex<()>>) -> crate::Result<()> {
-        let mut locks = self.locks.lock().await?;
-        // One reference is the map's, and one is `lock`.
-        if Arc::strong_count(&lock) == 2 {
-            locks.remove(key);
-        }
-        Ok(())
-    }
-}
-
-/// (Internal)
-///
-/// Holds information for a connection, held by the client.
-/// This is most useful to avoid creating multiple connections to the same server,
-struct ClientConnectionInfo {
-    connection: Arc<Connection>,
-    /// Sessions owned by the connection
-    sessions: HashMap<u64, ClientSessionInfo>,
-}
-
-struct ClientSessionInfo {
-    session: Arc<Session>,
-    /// alternate channels established for this session
-    session_alt_channels: Option<HashMap<u32, AltChannelInfo>>,
-}
-
-struct ClientConectedTree {
-    /// The connection of `session`.
-    connection: ConnectionKey,
-    session: Arc<Session>,
-    tree: Arc<Tree>,
-    /// The identity that connected the tree. Only this identity may use the tree
-    /// (MS-SMB2 3.2.4.2), and DFS referrals from it connect with it.
-    identity: AuthIdentity,
-}
-
-impl ClientConectedTree {
-    /// Whether `identity` is the one that connected the tree: the same user name
-    /// (ASCII case ignored, as Windows does) and the same password.
-    fn is_connected_as(&self, identity: &AuthIdentity) -> bool {
-        self.identity
-            .username
-            .eq_ignore_ascii_case(&identity.username)
-            && self.identity.password.expose_secret() == identity.password.expose_secret()
-    }
-}
-
-#[derive(Clone)]
-pub struct AltChannelInfo {
-    connection: Arc<Connection>,
+    connections: ConnectionPool,
+    /// Shares (trees) that are currently connected.
+    shares: Shares,
 }
 
 #[maybe_async(AFIT)]
@@ -203,9 +81,7 @@ impl Client {
         Client {
             config,
             connections: Default::default(),
-            connection_locks: Default::default(),
-            share_connects: Default::default(),
-            share_locks: Default::default(),
+            shares: Default::default(),
         }
     }
 
@@ -222,45 +98,8 @@ impl Client {
     pub async fn close(&self) -> crate::Result<()> {
         // Close all opened shares. A failure doesn't stop the teardown: the error is
         // returned once the sessions and connections are closed too.
-        let mut trees = self.share_connects.lock().await?;
-        let result = Self::_disconnect_trees(trees.values().map(|t| t.tree.as_ref())).await;
-        trees.clear();
-
-        let mut connections = self.connections.write().await?;
-        // Close sessions
-        for conn in connections.values_mut() {
-            for session in conn.sessions.values_mut() {
-                // First close alternate channels
-                if let Some(alt_channels) = &mut session.session_alt_channels {
-                    for alt_conn in alt_channels.values() {
-                        alt_conn.connection.close().await.ok();
-                    }
-                    alt_channels.clear();
-                }
-                // Close primary session
-                session.session.logoff().await.ok();
-            }
-        }
-        // Close connections
-        for conn in connections.values() {
-            conn.connection.close().await.ok();
-        }
-        connections.clear();
-
-        result
-    }
-
-    /// Disconnects every tree in `trees`, also after one fails, and returns the first error.
-    async fn _disconnect_trees<'t>(trees: impl Iterator<Item = &'t Tree>) -> crate::Result<()> {
-        let mut result = Ok(());
-        for tree in trees {
-            if let Err(e) = tree.disconnect().await {
-                log::warn!("Failed to disconnect a tree while closing the client: {e}");
-                if result.is_ok() {
-                    result = Err(e);
-                }
-            }
-        }
+        let result = self.shares.disconnect_all().await;
+        self.connections.close_all().await?;
         result
     }
 
@@ -321,18 +160,15 @@ impl Client {
         user_name: &str,
         password: String,
     ) -> crate::Result<()> {
-        let identity = AuthIdentity {
-            username: sspi::Username::parse(user_name).map_err(|e| Error::SspiError(e.into()))?,
-            password: password.into(),
-        };
+        let identity = Self::_identity(user_name, password)?;
 
-        let (_, connected_now) = self._share_connect(target, &identity).await?;
+        let (share, connected_now) = self._share_connect(target, &identity).await?;
         if !connected_now {
             return Ok(());
         }
 
         // Establish an additional channel if multi-channel is enabled.
-        let mchannel_map = match self._setup_multi_channel(target, &identity).await {
+        let mchannel_map = match self._setup_multi_channel(target, &share, &identity).await {
             Ok(mchannel_map) => mchannel_map,
             Err(e) => {
                 log::warn!("Failed to establish multi-channel connections: {e}");
@@ -340,30 +176,22 @@ impl Client {
             }
         };
 
-        let (connection, session) = self._tree_session(target).await?;
         log::debug!(
             "Established {} multi-channel connections",
             mchannel_map.as_ref().map(|m| m.len()).unwrap_or(0)
         );
 
-        // The session may have been removed meanwhile (e.g. by `close`),
-        // so a missing entry is an error, not a broken invariant.
-        self._with_connection(&connection, |f| {
-            let session_info = f.sessions.get_mut(&session.session_id()).ok_or_else(|| {
-                Error::NotFound(format!(
-                    "No session found for session ID: {} on connection to {}",
-                    session.session_id(),
-                    connection.address
-                ))
-            })?;
-            if session_info.session_alt_channels.is_none() {
-                session_info.session_alt_channels = mchannel_map;
-            }
-            Ok(())
-        })
-        .await?;
+        self.connections
+            .set_alt_channels(&share.connection, share.session.session_id(), mchannel_map)
+            .await
+    }
 
-        Ok(())
+    /// The identity of `user_name` with `password`.
+    fn _identity(user_name: &str, password: String) -> crate::Result<AuthIdentity> {
+        Ok(AuthIdentity {
+            username: sspi::Username::parse(user_name).map_err(|e| Error::SspiError(e.into()))?,
+            password: password.into(),
+        })
     }
 
     /// (Internal)
@@ -371,13 +199,13 @@ impl Client {
     /// Performs the actual share connection logic,
     /// without setting up multi-channel.
     ///
-    /// Returns the share's tree, and whether this call connected it. A share that is
+    /// Returns the connected share, and whether this call connected it. A share that is
     /// already connected is returned only to the identity that connected it.
     async fn _share_connect(
         &self,
         target: &UncPath,
         identity: &AuthIdentity,
-    ) -> crate::Result<(Arc<Tree>, bool)> {
+    ) -> crate::Result<(ConnectedShare, bool)> {
         if target.share().is_none() {
             return Err(crate::Error::InvalidArgument(
                 "UNC path does not contain a share name.".to_string(),
@@ -386,83 +214,54 @@ impl Client {
 
         let target = target.clone().with_no_path();
 
-        let lock = self.share_locks.get(&target).await?;
-        let result = {
-            let _guard = lock.lock().await?;
-            self._share_connect_locked(&target, identity).await
-        };
-        self.share_locks.forget(&target, lock).await?;
-        result
-    }
+        let lock = self.shares.lock(&target).await?;
+        let _guard = lock.lock().await?;
 
-    /// [`Client::_share_connect`], for a `target` with no path, while holding its lock.
-    async fn _share_connect_locked(
-        &self,
-        target: &UncPath,
-        identity: &AuthIdentity,
-    ) -> crate::Result<(Arc<Tree>, bool)> {
-        let connected = self
-            .share_connects
-            .lock()
-            .await?
-            .get(target)
-            .map(|connected| (connected.tree.clone(), connected.is_connected_as(identity)));
-        if let Some((tree, same_identity)) = connected {
-            if !same_identity {
-                return Err(Error::CredentialConflict(target.clone()));
-            }
+        if let Some(share) = self.shares.reuse(&target, identity).await? {
             log::debug!("Share {target} is already connected with this identity.");
-            return Ok((tree, false));
+            return Ok((share, false));
         }
 
-        let (connection_key, connection) = self._connect(target.server()).await?;
-
-        let session = {
-            let session = connection.authenticate(identity.clone()).await?;
-            log::debug!(
-                "Successfully authenticated to {} as {}",
+        let server_address = TransportUtils::parse_socket_address(target.server())?;
+        let (connection_key, connection) = self
+            ._connect(
                 target.server(),
-                identity.username.account_name()
-            );
-            let session = Arc::new(session);
-
-            self._with_connection(&connection_key, |f| {
-                f.sessions.insert(
-                    session.session_id(),
-                    ClientSessionInfo {
-                        session: session.clone(),
-                        session_alt_channels: None,
-                    },
-                );
-                Ok(())
-            })
+                server_address,
+                &self.config.connection.transport,
+            )
             .await?;
 
-            session
-        };
+        let session = connection.authenticate(identity.clone()).await?;
+        log::debug!(
+            "Successfully authenticated to {} as {}",
+            target.server(),
+            identity.username.account_name()
+        );
+        let session = Arc::new(session);
+        self.connections
+            .add_session(&connection_key, session.clone())
+            .await?;
 
-        let tree = Arc::new(session.tree_connect(target).await?);
+        let tree = Arc::new(session.tree_connect(&target).await?);
 
-        let connect_share_info = ClientConectedTree {
+        let share = ConnectedShare {
             connection: connection_key,
             session,
-            tree: tree.clone(),
-            identity: identity.to_owned(),
+            tree,
         };
-
-        self.share_connects
-            .lock()
-            .await?
-            .insert(target.clone(), connect_share_info);
+        self.shares
+            .insert(
+                target.clone(),
+                ShareEntry {
+                    share: share.clone(),
+                    identity: identity.to_owned(),
+                },
+            )
+            .await?;
 
         log::debug!("Successfully connected to share: {target}");
 
-        Ok((tree, true))
-    }
-
-    async fn _get_credentials(&self, target: &UncPath) -> crate::Result<AuthIdentity> {
-        self._with_tree(target, |tree| Ok(tree.identity.clone()))
-            .await
+        Ok((share, true))
     }
 
     async fn _create_file(&self, path: &UncPath, args: &FileCreateArgs) -> crate::Result<Resource> {
@@ -487,14 +286,11 @@ impl Client {
     /// ## Returns
     /// The connected connection, if succeeded. Error if failed to make the connection,
     pub async fn connect(&self, server: &str) -> crate::Result<Arc<Connection>> {
-        Ok(self._connect(server).await?.1)
-    }
-
-    /// [`Client::connect`], that also returns the connection's key.
-    async fn _connect(&self, server: &str) -> crate::Result<(ConnectionKey, Arc<Connection>)> {
         let server_address = TransportUtils::parse_socket_address(server)?;
-        self._connect_with_config(server, server_address, self.config.connection.clone())
-            .await
+        Ok(self
+            ._connect(server, server_address, &self.config.connection.transport)
+            .await?
+            .1)
     }
 
     /// Makes a connection to the specified server and address.
@@ -520,9 +316,8 @@ impl Client {
         server: &str,
         server_address: SocketAddr,
     ) -> crate::Result<Arc<Connection>> {
-        let config = self.config.connection.clone();
         Ok(self
-            ._connect_with_config(server, server_address, config)
+            ._connect(server, server_address, &self.config.connection.transport)
             .await?
             .1)
     }
@@ -534,78 +329,28 @@ impl Client {
         server_address: SocketAddr,
         transport: TransportConfig,
     ) -> crate::Result<Arc<Connection>> {
-        let config = ConnectionConfig {
-            transport,
-            ..self.config.connection.clone()
-        };
-        Ok(self
-            ._connect_with_config(server, server_address, config)
-            .await?
-            .1)
+        Ok(self._connect(server, server_address, &transport).await?.1)
     }
 
-    /// Returns the client's connection to `server` at `server_address` with `config`'s
-    /// transport, and its key. Makes and adds the connection if there is none.
-    async fn _connect_with_config(
+    /// Returns the client's connection to `server` at `server_address` over `transport`,
+    /// and its key. Makes and adds the connection if there is none.
+    async fn _connect(
         &self,
         server: &str,
         server_address: SocketAddr,
-        config: ConnectionConfig,
+        transport: &TransportConfig,
     ) -> crate::Result<(ConnectionKey, Arc<Connection>)> {
-        let key = ConnectionKey::new(server, server_address, &config);
-
-        let lock = self.connection_locks.get(&key).await?;
-        let result = {
-            let _guard = lock.lock().await?;
-            self._connect_locked(&key, server, server_address, config)
-                .await
-        };
-        self.connection_locks.forget(&key, lock).await?;
-        Ok((key, result?))
-    }
-
-    /// [`Client::_connect_with_config`], while holding the lock of `key`.
-    async fn _connect_locked(
-        &self,
-        key: &ConnectionKey,
-        server: &str,
-        server_address: SocketAddr,
-        config: ConnectionConfig,
-    ) -> crate::Result<Arc<Connection>> {
-        if let Some(existing) = self.connections.read().await?.get(key) {
-            log::debug!("Reusing existing connection to {server}");
-            return Ok(existing.connection.clone());
-        }
-
-        let connection = self._new_connection(server, server_address, config).await?;
-        self.connections.write().await?.insert(
-            key.clone(),
-            ClientConnectionInfo {
-                connection: connection.clone(),
-                sessions: Default::default(),
-            },
-        );
-        Ok(connection)
-    }
-
-    /// Makes and connects a new connection, which the client does not keep.
-    #[maybe_async]
-    async fn _new_connection(
-        &self,
-        server: &str,
-        server_address: SocketAddr,
-        config: ConnectionConfig,
-    ) -> crate::Result<Arc<Connection>> {
-        log::debug!("Creating new connection to {server}");
-        let connection = Arc::new(Connection::build(
+        let key = ConnectionKey::new(
             server,
             server_address,
-            self.config.client_guid,
-            config,
-        )?);
-        connection.connect().await?;
-        log::debug!("Successfully connected to {server}");
-        Ok(connection)
+            transport,
+            self.config.connection.port,
+        );
+        let connection = self
+            .connections
+            .get_or_connect(&key, server, server_address, &self.config)
+            .await?;
+        Ok((key, connection))
     }
 
     /// Returns the underlying [`Connection`] for the specified server,
@@ -617,50 +362,25 @@ impl Client {
     pub async fn get_connection(&self, server: &str) -> crate::Result<Arc<Connection>> {
         let server_name = server.to_ascii_lowercase();
         let transport = &self.config.connection.transport;
-        self._find_connection(server, |key| {
-            key.server_name == server_name && &key.transport == transport
-        })
-        .await
+        self.connections
+            .find(server, |key| {
+                key.server_name == server_name && &key.transport == transport
+            })
+            .await
     }
 
     /// Returns the client's connection to `ip`. Fails if there is none, or if there is more
     /// than one (to several server names, ports or transports at that address).
     pub async fn get_connection_ip(&self, ip: IpAddr) -> crate::Result<Arc<Connection>> {
-        self._find_connection(&ip.to_string(), |key| key.address.ip() == ip)
+        self.connections
+            .find(&ip.to_string(), |key| key.address.ip() == ip)
             .await
     }
 
-    /// Returns the one connection whose key `matches`. `server` names it in errors.
-    #[maybe_async]
-    async fn _find_connection(
-        &self,
-        server: &str,
-        matches: impl Fn(&ConnectionKey) -> bool,
-    ) -> crate::Result<Arc<Connection>> {
-        let connections = self.connections.read().await?;
-        let mut found = connections.iter().filter(|(key, _)| matches(key));
-        match (found.next(), found.next()) {
-            (Some((_, info)), None) => Ok(info.connection.clone()),
-            (None, _) => Err(Error::NotFound(format!(
-                "No connection found for server: {server}"
-            ))),
-            (Some(_), Some(_)) => Err(Error::InvalidArgument(format!(
-                "More than one connection matches server {server}"
-            ))),
-        }
-    }
-
     pub async fn get_session(&self, path: &UncPath) -> crate::Result<Arc<Session>> {
-        self._with_tree(path, |tree| Ok(tree.session.clone())).await
-    }
-
-    /// Returns the session of the share of `path`, and the key of its connection.
-    #[maybe_async]
-    async fn _tree_session(&self, path: &UncPath) -> crate::Result<(ConnectionKey, Arc<Session>)> {
-        self._with_tree(path, |tree| {
-            Ok((tree.connection.clone(), tree.session.clone()))
-        })
-        .await
+        self.shares
+            .with(path, |entry| entry.share.session.clone())
+            .await
     }
 
     /// Returns a map of channel IDs to their corresponding connections for the specified session,
@@ -668,73 +388,28 @@ impl Client {
         &self,
         path: &UncPath,
     ) -> crate::Result<HashMap<u32, AltChannelInfo>> {
-        let (connection, session) = self._tree_session(path).await?;
-        let channels = self
-            ._with_connection(&connection, |c| {
-                let session_info = c.sessions.get(&session.session_id()).ok_or_else(|| {
-                    Error::NotFound(format!(
-                        "No session found for session ID: {}",
-                        session.session_id()
-                    ))
-                })?;
-
-                let mut alt_channels = session_info
-                    .session_alt_channels
-                    .as_ref()
-                    .map(|m| {
-                        m.iter()
-                            .map(|(&k, v)| (k, v.clone()))
-                            .collect::<HashMap<u32, AltChannelInfo>>()
-                    })
-                    .unwrap_or_default();
-
-                alt_channels.insert(
+        let share = self.shares.with(path, |entry| entry.share.clone()).await?;
+        let session = &share.session;
+        self.connections
+            .with_session(&share.connection, session.session_id(), |entry, info| {
+                let mut channels = info.alt_channels.clone().unwrap_or_default();
+                channels.insert(
                     session.channel_id(),
                     AltChannelInfo {
-                        connection: c.connection.clone(),
+                        connection: entry.connection.clone(),
                     },
                 );
-                Ok(alt_channels)
+                channels
             })
-            .await?;
-
-        Ok(channels)
+            .await
     }
 
     /// Returns the underlying [`Tree`] for the specified UNC path,
     /// after a successful call to [`Client::share_connect`].
     pub async fn get_tree(&self, path: &UncPath) -> crate::Result<Arc<Tree>> {
-        self._with_tree(path, |tree| Ok(tree.tree.clone())).await
-    }
-
-    #[maybe_async]
-    async fn _with_connection<F, R>(&self, key: &ConnectionKey, f: F) -> crate::Result<R>
-    where
-        F: FnOnce(&mut ClientConnectionInfo) -> crate::Result<R>,
-    {
-        let mut connections = self.connections.write().await?;
-        let conn = connections.get_mut(key).ok_or_else(|| {
-            Error::NotFound(format!(
-                "No connection found for server: {} at {}",
-                key.server_name, key.address
-            ))
-        })?;
-        f(conn)
-    }
-
-    /// Locks `share_connects`, locates the tree for the specified path,
-    /// and calls the specified closure with the tree.
-    #[maybe_async]
-    async fn _with_tree<F, R>(&self, path: &UncPath, f: F) -> crate::Result<R>
-    where
-        F: FnOnce(&mut ClientConectedTree) -> crate::Result<R>,
-    {
-        let tree_path = path.clone().with_no_path();
-        let mut sc = self.share_connects.lock().await?;
-        let sc = sc.get_mut(&tree_path).ok_or_else(|| {
-            Error::NotFound(format!("No connected share found for path: {path}",))
-        })?;
-        f(sc)
+        self.shares
+            .with(path, |entry| entry.share.tree.clone())
+            .await
     }
 
     /// Creates (or opens) a file on the specified path, using the specified args.
@@ -783,14 +458,12 @@ impl Client {
         password: String,
     ) -> crate::Result<()> {
         let ipc_share = UncPath::ipc_share(server)?;
-        let identity = AuthIdentity {
-            username: sspi::Username::parse(username).map_err(|e| Error::SspiError(e.into()))?,
-            password: password.into(),
-        };
+        let identity = Self::_identity(username, password)?;
         self._share_connect(&ipc_share, &identity).await?;
         Ok(())
     }
 
+    #[deprecated(note = "use `ipc_connect`")]
     pub async fn _ipc_connect(&self, server: &str, identity: &AuthIdentity) -> crate::Result<()> {
         let ipc_share = UncPath::ipc_share(server)?;
         self._share_connect(&ipc_share, identity).await?;
@@ -830,11 +503,14 @@ impl Client {
     /// this method will attempt to establish an additional channel to the server,
     /// using a different network interface, if available.
     ///
+    /// `share` is the share of `unc` that `identity` connected.
+    ///
     /// This method returns a map of channel IDs to their corresponding connections.
     #[maybe_async]
     async fn _setup_multi_channel(
         &self,
         unc: &UncPath,
+        share: &ConnectedShare,
         identity: &AuthIdentity,
     ) -> crate::Result<Option<HashMap<u32, AltChannelInfo>>> {
         if unc.is_ipc_share() {
@@ -848,10 +524,13 @@ impl Client {
             return Ok(None);
         }
 
-        let (primary_key, session) = self._tree_session(unc).await?;
+        let session = &share.session;
         let primary_conn_info = {
             let primary = self
-                ._with_connection(&primary_key, |c| Ok(c.connection.clone()))
+                .connections
+                .with_session(&share.connection, session.session_id(), |entry, _| {
+                    entry.connection.clone()
+                })
                 .await?;
             primary.conn_info().cloned().ok_or_else(|| {
                 Error::InvalidState(format!(
@@ -872,8 +551,7 @@ impl Client {
 
         // Connect IPC and query network interfaces.
         let ipc_share = UncPath::ipc_share(unc.server())?;
-        self._ipc_connect(ipc_share.server(), identity).await?;
-        let ipc_tree = self.get_tree(&ipc_share).await?;
+        let ipc_tree = self._share_connect(&ipc_share, identity).await?.0.tree;
         // The server picks the share type of IPC$ (MS-SMB2 2.2.10), so it may
         // not be a pipe share; `as_ipc_tree` returns an error in that case.
         let network_interfaces = ipc_tree.as_ipc_tree()?.query_network_interfaces().await?;
@@ -907,7 +585,7 @@ impl Client {
                     unc,
                     interface,
                     primary_conn_info.server_address.port(),
-                    &session,
+                    session,
                     identity,
                 )
                 .await;
@@ -930,8 +608,8 @@ impl Client {
 
     /// Connects to the server's `interface`, and binds `session` to that connection as a
     /// new channel. Returns the channel's ID and its connection, which the client does not
-    /// keep in its connections: the session's [`ClientSessionInfo`] does. Closes the
-    /// connection if binding fails.
+    /// keep in its connections: the session's entry does. Closes the connection if
+    /// binding fails.
     ///
     /// Only the interface's IP address is used. A TCP channel connects to `primary_port`,
     /// the port of the session's connection, and an RDMA channel to the configured port,
@@ -961,7 +639,8 @@ impl Client {
             });
         }
 
-        let connection = self._new_connection(unc.server(), address, config).await?;
+        let connection =
+            ConnectionPool::open(unc.server(), address, self.config.client_guid, config).await?;
         match connection.bind_session(session, identity.clone()).await {
             Ok(channel) => Ok((channel, connection)),
             Err(e) => {
@@ -996,10 +675,16 @@ impl<'a> DfsResolver<'a> {
         dfs_path: &UncPath,
         args: &FileCreateArgs,
     ) -> crate::Result<Resource> {
-        let dfs_ref_paths = self.get_dfs_refs(dfs_path).await?;
-
         // Re-use the same credentials for the DFS referral.
-        let dfs_creds = self.client._get_credentials(dfs_path).await?;
+        let (dfs_root, dfs_creds) = self
+            .client
+            .shares
+            .with(dfs_path, |entry| {
+                (entry.share.tree.clone(), entry.identity.clone())
+            })
+            .await?;
+
+        let dfs_ref_paths = self.get_dfs_refs(dfs_path, &dfs_root).await?;
 
         self.create_on_referrals(dfs_path, &dfs_ref_paths, &dfs_creds, args)
             .await
@@ -1020,7 +705,7 @@ impl<'a> DfsResolver<'a> {
             // A share that another identity connected is a failure too: its tree must not
             // open files for this caller.
             let tree = match self.client._share_connect(ref_unc_path, dfs_creds).await {
-                Ok((tree, _)) => tree,
+                Ok((share, _)) => share.tree,
                 Err(e) => {
                     log::error!("Failed to open DFS referral: {e}",);
                     continue;
@@ -1040,20 +725,18 @@ impl<'a> DfsResolver<'a> {
         Err(Error::DfsError(dfs_path.clone()))
     }
 
-    /// Returns a list of DFS referral paths for the given input UNC path.
+    /// Returns a list of DFS referral paths for the given input UNC path, from
+    /// `dfs_root`, the tree of its share.
     #[maybe_async]
-    async fn get_dfs_refs(&self, unc: &UncPath) -> crate::Result<Vec<UncPath>> {
+    async fn get_dfs_refs(&self, unc: &UncPath, dfs_root: &Tree) -> crate::Result<Vec<UncPath>> {
         log::debug!("Resolving DFS referral for {unc}");
         // One leading backslash, unlike a UNC path. PathConsumed counts from it.
         let dfs_path_string = unc.to_string()[1..].to_string();
 
-        let dfs_refs = {
-            let dfs_root = &self.client.get_tree(unc).await?;
-            dfs_root
-                .as_dfs_tree()?
-                .dfs_get_referrals(&dfs_path_string)
-                .await?
-        };
+        let dfs_refs = dfs_root
+            .as_dfs_tree()?
+            .dfs_get_referrals(&dfs_path_string)
+            .await?;
         if !dfs_refs.referral_header_flags.storage_servers() {
             return Err(Error::InvalidMessage(
                 "DFS referral does not contain storage servers".to_string(),
@@ -1255,17 +938,14 @@ mod tests {
     #[maybe_async]
     async fn add_connection(client: &Client, server: &str, address: SocketAddr) -> Arc<Connection> {
         let config = client.config.connection.clone();
-        let key = ConnectionKey::new(server, address, &config);
+        let key = ConnectionKey::new(server, address, &config.transport, config.port);
         let connection = Arc::new(
             Connection::build(server, address, client.config.client_guid, config).unwrap(),
         );
-        client.connections.write().await.unwrap().insert(
-            key,
-            ClientConnectionInfo {
-                connection: connection.clone(),
-                sessions: Default::default(),
-            },
-        );
+        client
+            .connections
+            .insert_for_test(key, connection.clone())
+            .await;
         connection
     }
 
@@ -1280,18 +960,21 @@ mod tests {
         let session = Arc::new(session_for_test(1).await);
         let tree = Arc::new(tree_on_session_for_test(&session));
         let address = "127.0.0.1:1".parse().unwrap();
-        let connected = ClientConectedTree {
-            connection: ConnectionKey::new(share.server(), address, &client.config.connection),
-            session,
-            tree: tree.clone(),
+        let config = &client.config.connection;
+        let entry = ShareEntry {
+            share: ConnectedShare {
+                connection: ConnectionKey::new(
+                    share.server(),
+                    address,
+                    &config.transport,
+                    config.port,
+                ),
+                session,
+                tree: tree.clone(),
+            },
             identity: identity.clone(),
         };
-        client
-            .share_connects
-            .lock()
-            .await
-            .unwrap()
-            .insert(share.clone(), connected);
+        client.shares.insert(share.clone(), entry).await.unwrap();
         tree
     }
 
@@ -1383,7 +1066,7 @@ mod tests {
             ._share_connect(&share, &identity("ALICE", "alice-pass"))
             .await
             .unwrap();
-        assert!(Arc::ptr_eq(&got, &tree) && !connected_now);
+        assert!(Arc::ptr_eq(&got.tree, &tree) && !connected_now);
 
         for other in [identity("bob", "bob-pass"), identity("alice", "wrong")] {
             let result = client._share_connect(&share, &other).await;
@@ -1430,41 +1113,6 @@ mod tests {
             "{:?}",
             result.err()
         );
-    }
-}
-
-#[cfg(test)]
-mod close_tests {
-    use super::Client;
-    use crate::{
-        msg_handler::HandlerReference,
-        session::{ChannelMessageHandler, SessionAndChannel, SessionInfo, SessionMessageHandler},
-        sync_helpers::RwLock,
-        tree::tests::{is_disconnected, tree_for_test},
-    };
-    use std::sync::Arc;
-
-    /// A tree that fails to disconnect doesn't keep the others connected.
-    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
-    async fn test_disconnect_trees_continues_after_failure() {
-        // No worker: every TREE_DISCONNECT fails to send.
-        let connection = crate::connection::tests::handler_without_worker();
-        let session_info = Arc::new(RwLock::new(SessionInfo::new(1)));
-        let setup = Arc::new(RwLock::new(SessionAndChannel::new(1, session_info)));
-        let channel = ChannelMessageHandler::make_for_setup(&setup, &connection, false)
-            .await
-            .expect("session info is readable");
-        let session =
-            HandlerReference::new(SessionMessageHandler::new(HandlerReference::new(channel)));
-        let trees = (1..=3)
-            .map(|id| tree_for_test(&session, id))
-            .collect::<Vec<_>>();
-
-        let result = Client::_disconnect_trees(trees.iter()).await;
-        assert!(result.is_err(), "the failed disconnects must be reported");
-        for (i, tree) in trees.iter().enumerate() {
-            assert!(is_disconnected(tree), "tree {i} is still connected");
-        }
     }
 }
 
