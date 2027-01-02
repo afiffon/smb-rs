@@ -405,39 +405,16 @@ pub trait MessageHandler {
     }
 }
 
-/// A templated shared reference to an SMB message handler.
-///
-/// Provides a more ergonomic way to interact with the handler.
-/// Provided methods are:
-/// - `send*`: Send a message content to the server.
-/// - `receive*`: Receive a message from the server.
-/// - `send*_receive*`: Send a message and receive a response.
-/// - `*o`: Send a message and receive a response with custom options:
-///     - `sendo`: Send a message with custom, low-level handler options.
-///     - `recvo`: Receive a message with custom, low-level handler options.
-pub(crate) struct HandlerReference<T: MessageHandler + ?Sized> {
-    pub handler: Arc<T>,
-}
-
-impl<T: MessageHandler> HandlerReference<T> {
-    pub(crate) fn new(handler: T) -> HandlerReference<T> {
-        HandlerReference {
-            handler: Arc::new(handler),
-        }
-    }
-
-    /// Returns a weak reference to the handler.
-    pub(crate) fn weak(&self) -> std::sync::Weak<T> {
-        Arc::downgrade(&self.handler)
-    }
-
+/// Sends FSCTLs. Only for the handlers that FSCTLs are sent through: a tree's and a
+/// resource's.
+#[maybe_async(AFIT)]
+pub(crate) trait FsctlHandler: MessageHandler {
     /// Sends an FSCTL request on `file_id` and parses its response. Use [`FileId::FULL`]
     /// for an FSCTL that isn't for an open file.
     ///
     /// The server may answer any request asynchronously (MS-SMB2 3.3.4.2), so this waits
     /// for the final response.
-    #[maybe_async]
-    pub(crate) async fn fsctl<R: FsctlRequest>(
+    async fn fsctl<R: FsctlRequest>(
         &self,
         file_id: FileId,
         request: R,
@@ -467,6 +444,33 @@ impl<T: MessageHandler> HandlerReference<T> {
     }
 }
 
+/// A templated shared reference to an SMB message handler.
+///
+/// Provides a more ergonomic way to interact with the handler.
+/// Provided methods are:
+/// - `send*`: Send a message content to the server.
+/// - `receive*`: Receive a message from the server.
+/// - `send*_receive*`: Send a message and receive a response.
+/// - `*o`: Send a message and receive a response with custom options:
+///     - `sendo`: Send a message with custom, low-level handler options.
+///     - `recvo`: Receive a message with custom, low-level handler options.
+pub(crate) struct HandlerReference<T: MessageHandler + ?Sized> {
+    pub handler: Arc<T>,
+}
+
+impl<T: MessageHandler> HandlerReference<T> {
+    pub(crate) fn new(handler: T) -> HandlerReference<T> {
+        HandlerReference {
+            handler: Arc::new(handler),
+        }
+    }
+
+    /// Returns a weak reference to the handler.
+    pub(crate) fn weak(&self) -> std::sync::Weak<T> {
+        Arc::downgrade(&self.handler)
+    }
+}
+
 // Implement deref that returns the content of Arc<T> above (T)
 impl<T: MessageHandler> std::ops::Deref for HandlerReference<T> {
     type Target = T;
@@ -489,8 +493,8 @@ impl<T: MessageHandler> Clone for HandlerReference<T> {
 mod tests {
     // Not `super::*`: its `maybe_async::*` would make `#[test]` ambiguous in sync builds.
     use super::{
-        HandlerReference, IncomingMessage, MessageForm, MessageHandler, OutgoingMessage,
-        ReceiveOptions, SendMessageResult,
+        FsctlHandler, HandlerReference, IncomingMessage, MessageForm, MessageHandler,
+        OutgoingMessage, ReceiveOptions, SendMessageResult,
     };
     use crate::connection::worker::tests::response;
     use smb_msg::{
@@ -534,6 +538,8 @@ mod tests {
             ))
         }
     }
+
+    impl FsctlHandler for FsctlServer {}
 
     /// The FSCTL goes out with the caller's file ID, input and output limit, and its
     /// output is parsed from the response.

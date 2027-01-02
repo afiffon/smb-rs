@@ -15,7 +15,7 @@ use smb_msg::{
 
 use crate::{
     Error, Resource, SecurityPolicyError,
-    msg_handler::{HandlerReference, MessageHandler},
+    msg_handler::{FsctlHandler, HandlerReference, MessageHandler},
     session::{SessionInfo, SessionMessageHandler},
 };
 mod dfs_tree;
@@ -373,6 +373,8 @@ impl MessageHandler for TreeMessageHandler {
         Ok(msg)
     }
 }
+
+impl FsctlHandler for TreeMessageHandler {}
 
 #[cfg(not(feature = "async"))]
 impl Drop for TreeMessageHandler {

@@ -13,7 +13,7 @@ use crate::{
     Error,
     connection::connection_info::ConnectionInfo,
     msg_handler::{
-        AsyncIds, HandlerReference, IncomingMessage, MessageHandler, OutgoingMessage,
+        AsyncIds, FsctlHandler, HandlerReference, IncomingMessage, MessageHandler, OutgoingMessage,
         ReceiveOptions, SendMessageResult,
     },
     sync_helpers::finish_on_drop,
@@ -1081,6 +1081,8 @@ impl MessageHandler for ResourceMessageHandle {
         self.upstream.recvo(options).await
     }
 }
+
+impl FsctlHandler for ResourceMessageHandle {}
 
 #[cfg(not(feature = "async"))]
 impl Drop for ResourceHandle {
