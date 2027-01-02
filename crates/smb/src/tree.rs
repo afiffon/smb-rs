@@ -209,7 +209,7 @@ impl Tree {
         let conn_info = &self.conn_info;
         let sent = &conn_info.client;
         let request = ValidateNegotiateInfoRequest {
-            capabilities: u32::from_le_bytes(sent.capabilities.into_bytes()),
+            capabilities: sent.capabilities,
             guid: sent.guid,
             security_mode: sent.security_mode,
             dialects: sent.supported_dialects.clone(),
@@ -246,10 +246,11 @@ impl Tree {
 
         let negotiation = &conn_info.negotiation;
         let negotiated_caps = u32::from_le_bytes(negotiation.caps.into_bytes());
-        let mismatch = if validated.capabilities != negotiated_caps {
+        let validated_caps = u32::from_le_bytes(validated.capabilities.into_bytes());
+        let mismatch = if validated_caps != negotiated_caps {
             NegotiateMismatch::Capabilities {
                 negotiated: negotiated_caps,
-                validated: validated.capabilities,
+                validated: validated_caps,
             }
         } else if validated.guid != negotiation.server_guid {
             NegotiateMismatch::ServerGuid {
@@ -664,8 +665,9 @@ pub(crate) mod tests {
         use crate::connection::worker::tests::{message, response};
         use smb_dtyp::Guid;
         use smb_msg::{
-            Command, ErrorResponse, FileId, FsctlCodes, IoctlResponse, NegotiateSecurityMode,
-            ResponseContent, TreeCapabilities, TreeConnectResponse, ValidateNegotiateInfoResponse,
+            Command, ErrorResponse, FileId, FsctlCodes, GlobalCapabilities, IoctlResponse,
+            NegotiateSecurityMode, ResponseContent, TreeCapabilities, TreeConnectResponse,
+            ValidateNegotiateInfoResponse,
         };
         use smb_transport::IoVec;
 
@@ -694,7 +696,7 @@ pub(crate) mod tests {
             Answer::Validate { signed, body } => {
                 // `conn_info`: no capabilities, a zero GUID, and SecurityMode 0.
                 let mut validated = ValidateNegotiateInfoResponse {
-                    capabilities: 0,
+                    capabilities: GlobalCapabilities::new(),
                     guid: Guid::default(),
                     security_mode: NegotiateSecurityMode::new(),
                     dialect: Dialect::Smb0302,
@@ -702,7 +704,7 @@ pub(crate) mod tests {
                 if let Validation::Wrong(mismatch) = body {
                     match mismatch {
                         NegotiateMismatch::Capabilities { validated: v, .. } => {
-                            validated.capabilities = v
+                            validated.capabilities = GlobalCapabilities::from_bytes(v.to_le_bytes())
                         }
                         NegotiateMismatch::ServerGuid { validated: v, .. } => validated.guid = v,
                         NegotiateMismatch::SecurityMode { validated: v, .. } => {

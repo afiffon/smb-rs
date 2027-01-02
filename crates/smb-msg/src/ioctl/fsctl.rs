@@ -8,7 +8,7 @@ use modular_bitfield::prelude::*;
 use smb_dtyp::binrw_util::prelude::*;
 use smb_msg_derive::{smb_message_binrw, smb_request_binrw, smb_response_binrw};
 
-use crate::{Dialect, NegotiateSecurityMode};
+use crate::{Dialect, GlobalCapabilities, NegotiateSecurityMode};
 
 use crate::dfsc::{ReqGetDfsReferral, ReqGetDfsReferralEx, RespGetDfsReferral};
 use smb_dtyp::*;
@@ -163,7 +163,7 @@ impl IoctlRequestContent for NetworkResiliencyRequest {
 #[smb_request_binrw]
 pub struct ValidateNegotiateInfoRequest {
     /// The capabilities of the client.
-    pub capabilities: u32,
+    pub capabilities: GlobalCapabilities,
     /// The ClientGuid of the client.
     pub guid: Guid,
     /// The security mode of the client.
@@ -459,15 +459,20 @@ impl SocketAddrStorageV6 {
 ///
 /// Reference: MS-SMB2 2.2.32.6
 #[smb_response_binrw]
+#[derive(Clone, Copy)]
 pub struct ValidateNegotiateInfoResponse {
     /// The capabilities of the server.
-    pub capabilities: u32,
+    pub capabilities: GlobalCapabilities,
     /// The ServerGuid of the server.
     pub guid: Guid,
     /// The security mode of the server.
     pub security_mode: NegotiateSecurityMode,
     /// The SMB2 dialect in use by the server on the connection.
     pub dialect: Dialect,
+}
+
+impl ValidateNegotiateInfoResponse {
+    pub const SIZE: usize = size_of::<u32>() + Guid::GUID_SIZE + size_of::<u16>() * 2;
 }
 
 impl_fsctl_response!(ValidateNegotiateInfo, ValidateNegotiateInfoResponse);
