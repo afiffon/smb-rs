@@ -3,7 +3,7 @@
 `smb-rs` is a pure-Rust SMB2/3 client library (`smb` crate) with a CLI
 (`smb-cli`). It is a Cargo workspace (`Cargo.toml`, `resolver = "2"`, edition
 2024, `rust-version = 1.93.0`). All crates share one version (currently
-`0.14.0`, pinned with `=` in `[workspace.dependencies]`).
+`0.15.0`, pinned with `=` in `[workspace.dependencies]`).
 
 For the connection worker and transport internals, see
 [connection-worker.md](connection-worker.md).
