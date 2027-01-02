@@ -7,15 +7,23 @@ use smb_msg::*;
 
 use super::ConnectionConfig;
 
-/// Contains important information from the negotiation process,
-/// to be used during connection operations.
+/// What the server answered in its NEGOTIATE response (MS-SMB2 2.2.4), and what the
+/// connection negotiated from it.
 #[derive(Debug)]
 pub struct NegotiatedProperties {
+    /// The dialect the server selected (`Connection.Dialect`).
+    /// Use [ConnectionInfo::dialect] to get the implementation of the selected dialect.
+    pub selected_dialect: Dialect,
+
     /// From the server's negotiation response.
     pub server_guid: Guid,
 
     /// From the server's negotiation response.
     pub caps: GlobalCapabilities,
+
+    /// The response's `SecurityMode` (`Connection.ServerSecurityMode`, MS-SMB2 3.2.5.2).
+    /// See [`Self::server_requires_signing`].
+    pub security_mode: NegotiateSecurityMode,
 
     /// From the server's negotiation response.
     pub max_transact_size: u32,
@@ -32,13 +40,6 @@ pub struct NegotiatedProperties {
     /// and if not specified, this property is not set, but the connection may still be
     /// signed using the default algorithm, as specified in the spec.
     pub signing_algo: Option<SigningAlgorithmId>,
-    /// Whether the server set `SMB2_NEGOTIATE_SIGNING_REQUIRED` in its negotiation response
-    /// (`Connection.RequireSigning`, MS-SMB2 3.2.5.2).
-    pub server_requires_signing: bool,
-    /// The whole `SecurityMode` of the server's negotiation response
-    /// (`Connection.ServerSecurityMode`, MS-SMB2 3.2.5.2), which
-    /// FSCTL_VALIDATE_NEGOTIATE_INFO compares (3.2.5.14.12).
-    pub server_security_mode: NegotiateSecurityMode,
     /// Encryption cipher used for the connection, and specified by the server
     /// using negotiation context. This is irrelevant for dialects below 3.1.1,
     /// and if not specified, this property is not set, but the connection may still be
@@ -51,13 +52,15 @@ pub struct NegotiatedProperties {
     /// The negotiated POSIX extension version, or unsupported if absent.
     #[cfg(feature = "posix")]
     pub posix_version: PosixVersion,
-
-    /// The selected dialect revision for the connection.
-    /// Use [ConnectionInfo::dialect] to get the implementation of the selected dialect.
-    pub dialect_rev: Dialect,
 }
 
 impl NegotiatedProperties {
+    /// Whether the server set `SMB2_NEGOTIATE_SIGNING_REQUIRED` in its
+    /// [`security_mode`](Self::security_mode) (`Connection.RequireSigning`, MS-SMB2 3.2.5.2).
+    pub fn server_requires_signing(&self) -> bool {
+        self.security_mode.signing_required()
+    }
+
     /// Returns the buffer size to request in a transaction-sized message (for
     /// example QUERY_DIRECTORY or QUERY_INFO): `requested`, or the server's
     /// [`max_transact_size`](Self::max_transact_size) if that is smaller.
@@ -76,16 +79,28 @@ impl NegotiatedProperties {
     }
 }
 
-/// What the client sent in its NEGOTIATE request. FSCTL_VALIDATE_NEGOTIATE_INFO sends it
-/// again, for the server to compare with what it received (MS-SMB2 2.2.31.4, 3.2.5.5).
+/// What the client sent in its NEGOTIATE request (MS-SMB2 2.2.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClientNegotiateRequest {
-    /// The request's `Capabilities`.
+pub struct ClientNegotiation {
+    /// The request's `ClientGuid` (`Connection.ClientGuid`).
+    pub guid: Guid,
+    /// The request's `Capabilities` (`Connection.ClientCapabilities`).
     pub capabilities: GlobalCapabilities,
-    /// The request's `SecurityMode`.
+    /// The request's `SecurityMode` (`Connection.ClientSecurityMode`).
     pub security_mode: NegotiateSecurityMode,
-    /// The request's `Dialects`, in the order sent.
-    pub dialects: Vec<Dialect>,
+    /// The request's `Dialects` (`Connection.OfferedDialects`).
+    pub supported_dialects: Vec<Dialect>,
+}
+
+impl From<&NegotiateRequest> for ClientNegotiation {
+    fn from(request: &NegotiateRequest) -> Self {
+        Self {
+            guid: request.client_guid,
+            capabilities: request.capabilities,
+            security_mode: request.security_mode,
+            supported_dialects: request.dialects.clone(),
+        }
+    }
 }
 
 /// This struct is initalized once a connection is established and negotiated.
@@ -97,7 +112,9 @@ pub struct ConnectionInfo {
     /// The server address used for the connection.
     pub server_address: std::net::SocketAddr,
 
-    /// Contains negotiated properties of the connection.
+    /// What the client sent in NEGOTIATE.
+    pub client: ClientNegotiation,
+    /// What the server answered in NEGOTIATE, and what was negotiated from it.
     pub negotiation: NegotiatedProperties,
     /// Contains the implementation of the selected dialect.
     pub dialect: Arc<DialectImpl>,
@@ -105,10 +122,6 @@ pub struct ConnectionInfo {
     pub config: ConnectionConfig,
     /// Preauthentication hash state, if applicable.
     pub preauth_hash: PreauthHashState,
-    /// The client GUID used for the connection.
-    pub client_guid: Guid,
-    /// The client's NEGOTIATE request.
-    pub client_negotiate: ClientNegotiateRequest,
 }
 
 impl ConnectionInfo {
@@ -143,31 +156,30 @@ pub(crate) mod tests {
         ConnectionInfo {
             server_name: "server".to_string(),
             server_address: "127.0.0.1:445".parse().unwrap(),
+            client: ClientNegotiation {
+                guid: Guid::default(),
+                capabilities: GlobalCapabilities::new(),
+                security_mode: NegotiateSecurityMode::new(),
+                supported_dialects: Dialect::ALL.to_vec(),
+            },
             negotiation: NegotiatedProperties {
+                selected_dialect: Dialect::Smb0311,
                 server_guid: Guid::default(),
                 caps: GlobalCapabilities::new(),
+                security_mode: NegotiateSecurityMode::new(),
                 max_transact_size: 0x10000,
                 max_read_size: 0x10000,
                 max_write_size: 0x10000,
                 auth_buffer: vec![],
                 signing_algo: None,
-                server_requires_signing: false,
-                server_security_mode: NegotiateSecurityMode::new(),
                 encryption_cipher: None,
                 compression: None,
                 #[cfg(feature = "posix")]
                 posix_version: PosixVersion::Unsupported,
-                dialect_rev: Dialect::Smb0311,
             },
             dialect: DialectImpl::new(Dialect::Smb0311),
             config,
             preauth_hash: PreauthHashState::begin(),
-            client_guid: Guid::default(),
-            client_negotiate: ClientNegotiateRequest {
-                capabilities: GlobalCapabilities::new(),
-                security_mode: NegotiateSecurityMode::new(),
-                dialects: Dialect::ALL.to_vec(),
-            },
         }
     }
 }

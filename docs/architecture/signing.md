@@ -12,7 +12,7 @@ See also: [overview.md](overview.md) and
 | Input | Where it comes from | Stored in |
 | --- | --- | --- |
 | `SigningMode` | `ConnectionConfig::signing_mode` (`connection/config.rs`), default `Required` | `conn_info.config.signing_mode` |
-| Server requires signing | `SIGNING_REQUIRED` in the NEGOTIATE response, `Connection.RequireSigning` (MS-SMB2 3.2.5.2) | `NegotiatedProperties::server_requires_signing`, set in `Connection::_negotiate_smb2` (`connection.rs`) |
+| Server requires signing | `SIGNING_REQUIRED` in the NEGOTIATE response, `Connection.RequireSigning` (MS-SMB2 3.2.5.2) | `NegotiatedProperties::server_requires_signing()`, a bit of `NegotiatedProperties::security_mode`, set in `Connection::_negotiate_smb2` (`connection.rs`) |
 | Session kind | `SessionFlags` from the final SESSION_SETUP response: guest, null (anonymous), `ENCRYPT_DATA` | passed to `SessionInfo::ready` |
 
 The modes are ordered from least to most strict (`SigningMode` derives `Ord`),
@@ -169,10 +169,10 @@ Request-specific checks belong with that request, not in the shared pipeline
   client offered a 3.x dialect and the session is not guest or anonymous.
   `Tree::_must_validate_negotiate` decides, and `Tree::_validate_negotiate`
   sends the request on the new tree, signed whatever the mode, with what the
-  client sent in NEGOTIATE (`ConnectionInfo::client_negotiate`). The response
+  client sent in NEGOTIATE (`ConnectionInfo::client`). The response
   must be signed or encrypted (`UnsignedMessage`), and its Capabilities,
   ServerGuid, SecurityMode and Dialect must equal the server's NEGOTIATE
-  response (`NegotiatedProperties::server_security_mode` keeps the whole
+  response (`NegotiatedProperties::security_mode` keeps the whole
   SecurityMode); a difference is `NegotiateValidationMismatch`, which carries
   the first field that differs with both values (`NegotiateMismatch`). A signed
   `STATUS_NOT_SUPPORTED`, `STATUS_INVALID_DEVICE_REQUEST` or

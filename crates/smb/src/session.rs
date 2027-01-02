@@ -97,18 +97,18 @@ impl Session {
         conn_info: &Arc<ConnectionInfo>,
     ) -> crate::Result<u32> {
         // The server fails a binding on these (MS-SMB2 3.3.5.5).
-        let session_dialect = self.conn_info.negotiation.dialect_rev;
-        if session_dialect != conn_info.negotiation.dialect_rev {
+        let session_dialect = self.conn_info.negotiation.selected_dialect;
+        if session_dialect != conn_info.negotiation.selected_dialect {
             return Err(Error::SessionBindRejected(BindRejection::DialectMismatch {
                 session: session_dialect,
-                connection: conn_info.negotiation.dialect_rev,
+                connection: conn_info.negotiation.selected_dialect,
             }));
         }
-        if self.conn_info.client_guid != conn_info.client_guid {
+        if self.conn_info.client.guid != conn_info.client.guid {
             return Err(Error::SessionBindRejected(
                 BindRejection::ClientGuidMismatch {
-                    session: self.conn_info.client_guid,
-                    connection: conn_info.client_guid,
+                    session: self.conn_info.client.guid,
+                    connection: conn_info.client.guid,
                 },
             ));
         }

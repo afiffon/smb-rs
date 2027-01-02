@@ -69,7 +69,7 @@ where
     /// the channel's signer (MS-SMB2 3.2.5.3.1), and checks the server's signed final
     /// response with it. Without it, setup would fail only after sending credentials.
     fn _check_signing(conn_info: &ConnectionInfo) -> crate::Result<()> {
-        if conn_info.negotiation.server_requires_signing
+        if conn_info.negotiation.server_requires_signing()
             && conn_info.config.signing_mode == SigningMode::Disabled
         {
             return Err(SecurityPolicyError::ServerRequiresSigning.into());
@@ -695,10 +695,12 @@ mod tests {
                 signing_mode: mode,
                 ..Default::default()
             });
-            info.negotiation.dialect_rev = dialect;
+            info.negotiation.selected_dialect = dialect;
             info.dialect = crate::dialects::DialectImpl::new(dialect);
             info.negotiation.signing_algo = negotiated;
-            info.negotiation.server_requires_signing = server_requires_signing;
+            info.negotiation
+                .security_mode
+                .set_signing_required(server_requires_signing);
             let algorithm = negotiated.unwrap_or(info.dialect.default_signing_algo());
 
             let actual = SessionSetup::<SmbSessionNew>::_check_signing(&info);

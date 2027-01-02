@@ -811,7 +811,9 @@ mod tests {
         ];
         for (session_id, (mode, server_requires_signing, expected)) in (0x20..).zip(cases) {
             let mut info = conn_info(mode);
-            info.negotiation.server_requires_signing = server_requires_signing;
+            info.negotiation
+                .security_mode
+                .set_signing_required(server_requires_signing);
             let session = ready_session(session_id, named, &info);
             worker.session_started(&session).await.unwrap();
             let channel = ChannelMessageHandler::new(session_id, 1, &upstream, &session);

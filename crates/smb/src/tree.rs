@@ -54,7 +54,7 @@ impl Tree {
         conn_info: &ConnectionInfo,
         session: &SessionInfo,
     ) -> crate::Result<bool> {
-        Ok(conn_info.negotiation.dialect_rev == Dialect::Smb0311
+        Ok(conn_info.negotiation.selected_dialect == Dialect::Smb0311
             && !session.should_encrypt()?
             && !session.is_guest_or_null()?)
     }
@@ -74,10 +74,10 @@ impl Tree {
         conn_info: &ConnectionInfo,
         session: &SessionInfo,
     ) -> crate::Result<bool> {
-        Ok(conn_info.negotiation.dialect_rev < Dialect::Smb0311
+        Ok(conn_info.negotiation.selected_dialect < Dialect::Smb0311
             && conn_info
-                .client_negotiate
-                .dialects
+                .client
+                .supported_dialects
                 .iter()
                 .any(|dialect| *dialect >= Dialect::Smb030)
             && conn_info.config.signing_mode != SigningMode::Disabled
@@ -207,12 +207,12 @@ impl Tree {
         const RESPONSE_SIZE: u32 = 24;
 
         let conn_info = &self.conn_info;
-        let sent = &conn_info.client_negotiate;
+        let sent = &conn_info.client;
         let request = ValidateNegotiateInfoRequest {
             capabilities: u32::from_le_bytes(sent.capabilities.into_bytes()),
-            guid: conn_info.client_guid,
+            guid: sent.guid,
             security_mode: sent.security_mode,
-            dialects: sent.dialects.clone(),
+            dialects: sent.supported_dialects.clone(),
         };
         let mut message = OutgoingMessage::new(RequestContent::Ioctl(IoctlRequest {
             ctl_code: ValidateNegotiateInfoRequest::FSCTL_CODE as u32,
@@ -256,14 +256,14 @@ impl Tree {
                 negotiated: negotiation.server_guid,
                 validated: validated.guid,
             }
-        } else if validated.security_mode != negotiation.server_security_mode {
+        } else if validated.security_mode != negotiation.security_mode {
             NegotiateMismatch::SecurityMode {
-                negotiated: negotiation.server_security_mode,
+                negotiated: negotiation.security_mode,
                 validated: validated.security_mode,
             }
-        } else if validated.dialect != negotiation.dialect_rev {
+        } else if validated.dialect != negotiation.selected_dialect {
             NegotiateMismatch::Dialect {
-                negotiated: negotiation.dialect_rev,
+                negotiated: negotiation.selected_dialect,
                 validated: validated.dialect,
             }
         } else {
@@ -626,7 +626,7 @@ pub(crate) mod tests {
                 // The session is set up on SMB 3.0.2; only the dialect check reads `info`.
                 let mut info = conn_info(mode);
                 let session = ready_session(1, flags, &info);
-                info.negotiation.dialect_rev = dialect;
+                info.negotiation.selected_dialect = dialect;
                 let state = session.read().await.unwrap();
                 let session = state.session.read().await.unwrap();
                 let actual = Tree::_must_sign_connect(&info, &session).unwrap();
@@ -861,8 +861,8 @@ pub(crate) mod tests {
 
         // Only the tree's checks read this one: the session's keys come from `info`.
         let mut tree_info = conn_info(mode);
-        tree_info.negotiation.dialect_rev = dialect;
-        tree_info.client_negotiate.dialects = offered.to_vec();
+        tree_info.negotiation.selected_dialect = dialect;
+        tree_info.client.supported_dialects = offered.to_vec();
         let result = Tree::connect(r"\\server\share", &upstream, &Arc::new(tree_info)).await;
         let outcome = match &result {
             Ok(_) => Outcome::Connected,

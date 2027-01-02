@@ -143,7 +143,7 @@ fn info(dialect: Dialect, signing_mode: SigningMode) -> Arc<ConnectionInfo> {
         signing_mode,
         ..Default::default()
     });
-    info.negotiation.dialect_rev = dialect;
+    info.negotiation.selected_dialect = dialect;
     info.dialect = DialectImpl::new(dialect);
     if dialect != Dialect::Smb0311 {
         info.preauth_hash = PreauthHashState::unsupported();
@@ -200,7 +200,7 @@ fn serve_setup(
             let mut raw = IoVec::from(message(&response));
             if let With(key) | Tampered(key) = reply.sign {
                 // An interim response is signed only in a binding, by the primary session.
-                let hash = (info.negotiation.dialect_rev == Dialect::Smb0311)
+                let hash = (info.negotiation.selected_dialect == Dialect::Smb0311)
                     .then(|| hash.clone().finish().unwrap_final_hash().copied())
                     .flatten();
                 let channel = ChannelInfo::new(1, &key.into(), &hash, &info).unwrap();
