@@ -10,6 +10,8 @@ this file does not repeat them.
   connection worker and transport internals.
 - [docs/architecture/session-setup.md](../docs/architecture/session-setup.md):
   authentication rounds, keys and the final response.
+- [docs/architecture/multichannel.md](../docs/architecture/multichannel.md):
+  binding channels, routing I/O to them, and block copies over them.
 - [docs/architecture/rpc-ndr.md](../docs/architecture/rpc-ndr.md): DCE/RPC
   binds and the NDR20/NDR64 codec in `smb-rpc`.
 - [docs/conventions.md](../docs/conventions.md): coding rules settled in review.

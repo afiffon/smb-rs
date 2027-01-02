@@ -227,10 +227,10 @@ pub struct FileSystemControlFlags {
     /// the FILE_VC_QUOTA_ENFORCE flag is ignored.
     /// This flag will be ignored if a client attempts to set it.
     pub quota_enforce: bool,
-    /// Content indexing is disabled.
-    pub content_indexing_disabled: bool,
     #[skip]
     __: bool,
+    /// Content indexing is disabled (`FILE_VC_CONTENT_INDEX_DISABLED`, 0x8).
+    pub content_indexing_disabled: bool,
 
     /// An event log entry will be created when the user exceeds his or her assigned quota warning threshold.
     pub log_quota_threshold: bool,

@@ -117,3 +117,96 @@ fn ace_size_smaller_than_header_is_error() {
         "unexpected error: {err}"
     );
 }
+
+/// An ACCESS_ALLOWED_ACE for `S-1-<sid_auth>-<rid>`, with `slack` after the
+/// SID and counted in AceSize.
+fn access_allowed_ace(sid_auth: u8, rid: u32, mask: u32, slack: &[u8]) -> Vec<u8> {
+    let mut v = vec![0u8, 0];
+    v.extend(((4 + 4 + 12 + slack.len()) as u16).to_le_bytes());
+    v.extend(mask.to_le_bytes());
+    v.extend([1, 1, 0, 0, 0, 0, 0, sid_auth]);
+    v.extend(rid.to_le_bytes());
+    v.extend(slack);
+    v
+}
+
+/// An ACL of `aces`, with `free_space` more bytes counted in AclSize.
+fn acl_bytes(aces: &[Vec<u8>], free_space: &[u8]) -> Vec<u8> {
+    let body: Vec<u8> = aces.concat();
+    let mut v = vec![2u8, 0];
+    v.extend(((8 + body.len() + free_space.len()) as u16).to_le_bytes());
+    v.extend((aces.len() as u16).to_le_bytes());
+    v.extend([0, 0]);
+    v.extend(body);
+    v.extend(free_space);
+    v
+}
+
+fn read_acl(bytes: &[u8]) -> BinResult<ACL> {
+    ACL::read_le(&mut binrw::io::Cursor::new(bytes))
+}
+
+/// MS-DTYP 2.4.4.1: the next ACE starts AceSize bytes after the last one.
+/// Bytes left in an ACE after its value are not read as the next ACE, and
+/// must be zero.
+#[test]
+fn ace_slack_is_not_read_as_next_ace() {
+    let decoy = access_allowed_ace(5, 18, 0x0012_0089, &[]);
+    let first = access_allowed_ace(5, 18, 0x0012_0089, &decoy);
+    let everyone = access_allowed_ace(1, 0, 0x001F_01FF, &[]);
+    let err = read_acl(&acl_bytes(&[first, everyone.clone()], &[])).unwrap_err();
+    assert!(
+        err.to_string().contains("must be zero"),
+        "unexpected error: {err}"
+    );
+
+    // Zero slack is skipped, and the ACE after it is read.
+    let first = access_allowed_ace(5, 18, 0x0012_0089, &[0; 4]);
+    let acl = read_acl(&acl_bytes(&[first, everyone], &[])).unwrap();
+    assert_eq!(acl.ace.len(), 2);
+    assert_eq!(
+        acl.ace[1].value.as_access_allowed().unwrap().sid,
+        SID::from_str(SID::S_EVERYONE).unwrap()
+    );
+}
+
+/// MS-DTYP 2.4.5: the ACEs lie within AclSize; free space after them is
+/// skipped.
+#[test]
+fn aces_are_bounded_by_acl_size() {
+    let everyone = access_allowed_ace(1, 0, 0x001F_01FF, &[]);
+    let mut bytes = acl_bytes(&[everyone.clone(), everyone.clone()], &[]);
+    // AclSize covers only the first ACE.
+    bytes[2..4].copy_from_slice(&((8 + everyone.len()) as u16).to_le_bytes());
+    assert!(read_acl(&bytes).is_err());
+
+    let bytes = acl_bytes(&[everyone], &[0xff; 8]);
+    let mut cursor = binrw::io::Cursor::new(&bytes);
+    let acl = ACL::read_le(&mut cursor).unwrap();
+    assert_eq!(acl.ace.len(), 1);
+    assert_eq!(cursor.position(), bytes.len() as u64);
+}
+
+/// MS-DTYP 2.4.6: the parts are found by their offsets, in any order.
+#[test]
+fn sd_parts_are_read_by_offset() {
+    let dacl = acl_bytes(&[access_allowed_ace(1, 0, 0x001F_01FF, &[])], &[]);
+    let mut audit = access_allowed_ace(5, 18, 1, &[]);
+    audit[0] = AceType::SystemAudit as u8;
+    let sacl = acl_bytes(&[audit], &[]);
+    let mut sd = vec![1u8, 0];
+    let control = SecurityDescriptorControl::new()
+        .with_self_relative(true)
+        .with_sacl_present(true)
+        .with_dacl_present(true);
+    sd.extend(control.into_bytes());
+    sd.extend([0; 8]); // no owner, no group
+    sd.extend((20 + dacl.len() as u32).to_le_bytes()); // OffsetSacl
+    sd.extend(20u32.to_le_bytes()); // OffsetDacl
+    sd.extend(&dacl);
+    sd.extend(&sacl);
+
+    let parsed = SecurityDescriptor::read_le(&mut binrw::io::Cursor::new(&sd)).unwrap();
+    assert_eq!(parsed.dacl, Some(read_acl(&dacl).unwrap()));
+    assert_eq!(parsed.sacl, Some(read_acl(&sacl).unwrap()));
+}

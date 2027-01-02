@@ -13,7 +13,7 @@ use crate::{
     Error,
     connection::connection_info::ConnectionInfo,
     msg_handler::{
-        AsyncIds, HandlerReference, IncomingMessage, MessageHandler, OutgoingMessage,
+        AsyncIds, FsctlHandler, HandlerReference, IncomingMessage, MessageHandler, OutgoingMessage,
         ReceiveOptions, SendMessageResult,
     },
     sync_helpers::finish_on_drop,
@@ -762,18 +762,9 @@ impl ResourceHandle {
         request: T,
         max_output_response: u32,
     ) -> crate::Result<T::Response> {
-        const NO_INPUT_IN_RESPONSE: u32 = 0;
-        let ioctl_result = self
-            ._ioctl(
-                T::FSCTL_CODE as u32,
-                request.into(),
-                NO_INPUT_IN_RESPONSE,
-                max_output_response,
-                IoctlRequestFlags::new().with_is_fsctl(true),
-            )
-            .await?
-            .parse_fsctl::<T::Response>()?;
-        Ok(ioctl_result)
+        self.handler
+            .fsctl(self.file_id()?, request, max_output_response)
+            .await
     }
 
     /// Sends an IOCTL message for the current resource (file).
@@ -791,37 +782,15 @@ impl ResourceHandle {
     ) -> crate::Result<Vec<u8>> {
         const NO_INPUT_IN_RESPONSE: u32 = 0;
         let response = self
-            ._ioctl(
-                ctl_code,
-                IoctlReqData::Ioctl(request.into()),
-                NO_INPUT_IN_RESPONSE,
-                max_output_response,
-                IoctlRequestFlags::new(),
-            )
-            .await?;
-        Ok(response.out_buffer)
-    }
-
-    /// (Internal)
-    #[maybe_async]
-    async fn _ioctl(
-        &self,
-        ctl_code: u32,
-        req_data: IoctlReqData,
-        max_in: u32,
-        max_out: u32,
-        flags: IoctlRequestFlags,
-    ) -> crate::Result<IoctlResponse> {
-        let result = self
             .handler
             .send_recvo(
                 RequestContent::Ioctl(IoctlRequest {
                     ctl_code,
                     file_id: self.file_id()?,
-                    max_input_response: max_in,
-                    max_output_response: max_out,
-                    flags,
-                    buffer: req_data,
+                    max_input_response: NO_INPUT_IN_RESPONSE,
+                    max_output_response,
+                    flags: IoctlRequestFlags::new(),
+                    buffer: IoctlReqData::Ioctl(request.into()),
                 }),
                 ReceiveOptions::default().with_allow_async(true),
             )
@@ -829,7 +798,7 @@ impl ResourceHandle {
             .message
             .content
             .to_ioctl()?;
-        Ok(result)
+        Ok(response.out_buffer)
     }
 
     /// Queries the file system information for the current file.
@@ -927,11 +896,48 @@ impl ResourceHandle {
     /// # Arguments
     /// * `info` - The information to set - a [SecurityDescriptor].
     /// * `additional_info` - The information that is set on the security descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] if `additional_info` names the owner,
+    /// group, DACL or SACL and `info` doesn't have it.
     pub async fn set_security_info(
         &self,
         info: SecurityDescriptor,
         additional_info: AdditionalInfo,
     ) -> crate::Result<()> {
+        // The server sets each part that `additional_info` names from the
+        // descriptor. A named part the descriptor lacks would be set to
+        // nothing: for the DACL, the server may install a NULL DACL, which
+        // grants everyone full access.
+        for (part, named, present) in [
+            (
+                "owner",
+                additional_info.owner_security_information(),
+                info.owner_sid.is_some(),
+            ),
+            (
+                "group",
+                additional_info.group_security_information(),
+                info.group_sid.is_some(),
+            ),
+            (
+                "DACL",
+                additional_info.dacl_security_information(),
+                info.dacl.is_some(),
+            ),
+            (
+                "SACL",
+                additional_info.sacl_security_information(),
+                info.sacl.is_some(),
+            ),
+        ] {
+            if named && !present {
+                return Err(Error::InvalidArgument(format!(
+                    "additional_info sets the {part}, but the security descriptor has no {part}"
+                )));
+            }
+        }
         self.set_info_common(SetInfoRequest::security(
             info,
             additional_info,
@@ -1013,7 +1019,16 @@ impl ResourceHandle {
     #[maybe_async]
     #[inline]
     /// Sends an SMB2 CANCEL for the pending async request `ids` (MS-SMB2 3.2.4.24).
+    ///
+    /// Fails with [`Error::InvalidState`] without sending anything while `ids` are still
+    /// unset, before the request's interim response has arrived: a CANCEL for an unknown
+    /// MessageId is a protocol error the server may answer by dropping the connection.
     pub async fn send_cancel(&self, ids: AsyncIds) -> crate::Result<SendMessageResult> {
+        if ids == AsyncIds::NONE {
+            return Err(Error::InvalidState(
+                "No interim response yet: the request has no AsyncId to cancel".to_string(),
+            ));
+        }
         let mut outgoing_message = OutgoingMessage::new(CancelRequest {}.into());
         outgoing_message.message.header.message_id = ids.msg_id;
         outgoing_message.message.header.to_async(ids.async_id);
@@ -1066,6 +1081,8 @@ impl MessageHandler for ResourceMessageHandle {
         self.upstream.recvo(options).await
     }
 }
+
+impl FsctlHandler for ResourceMessageHandle {}
 
 #[cfg(not(feature = "async"))]
 impl Drop for ResourceHandle {
@@ -1151,5 +1168,79 @@ pub(crate) mod tests {
             #[cfg(feature = "posix")]
             posix_info: None,
         }
+    }
+
+    mod set_security_info {
+        use super::closed_handle_for_test;
+        use crate::Error;
+        use smb_dtyp::{ACL, AclRevision, SecurityDescriptor, SecurityDescriptorControl};
+        use smb_msg::AdditionalInfo;
+
+        fn descriptor(dacl: Option<ACL>) -> SecurityDescriptor {
+            SecurityDescriptor {
+                sbz1: 0,
+                control: SecurityDescriptorControl::new()
+                    .with_self_relative(true)
+                    .with_dacl_present(dacl.is_some()),
+                owner_sid: None,
+                group_sid: None,
+                sacl: None,
+                dacl,
+            }
+        }
+
+        /// A part that `additional_info` names must be in the descriptor: a DACL flag
+        /// without a DACL is refused before anything is sent, not set as a NULL DACL.
+        #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+        async fn part_named_but_missing_is_refused() {
+            let handle = closed_handle_for_test("file").await;
+            let dacl_only = AdditionalInfo::new().with_dacl_security_information(true);
+
+            let result = handle.set_security_info(descriptor(None), dacl_only).await;
+            assert!(
+                matches!(&result, Err(Error::InvalidArgument(msg)) if msg.contains("DACL")),
+                "unexpected result: {result:?}"
+            );
+            let owner = AdditionalInfo::new().with_owner_security_information(true);
+            let result = handle.set_security_info(descriptor(None), owner).await;
+            assert!(
+                matches!(&result, Err(Error::InvalidArgument(msg)) if msg.contains("owner")),
+                "unexpected result: {result:?}"
+            );
+
+            // With the DACL there, the call goes on, and fails only on the closed handle.
+            let dacl = ACL {
+                acl_revision: AclRevision::Nt4,
+                ace: vec![],
+            };
+            let result = handle
+                .set_security_info(descriptor(Some(dacl)), dacl_only)
+                .await;
+            assert!(
+                matches!(&result, Err(Error::InvalidState(_))),
+                "unexpected result: {result:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    // Not `super::*`: its `maybe_async::*` would make `#[test]` ambiguous in sync builds.
+    use super::tests::closed_handle_for_test;
+    use crate::{Error, msg_handler::AsyncIds};
+
+    /// A CANCEL before the interim response has no ids to carry, so it is refused
+    /// before anything is sent.
+    #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
+    async fn test_send_cancel_without_async_ids_is_refused() {
+        let handle = closed_handle_for_test("cancel").await;
+        let result = handle.send_cancel(AsyncIds::NONE).await;
+        assert!(
+            // The test tree is closed, so a CANCEL that got as far as the tree would fail
+            // with a different `InvalidState`.
+            matches!(result, Err(Error::InvalidState(ref m)) if m.contains("no AsyncId")),
+            "expected the no-AsyncId error, got {result:?}"
+        );
     }
 }

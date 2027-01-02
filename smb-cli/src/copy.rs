@@ -2,7 +2,6 @@ use crate::{Cli, path::*};
 use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
 use maybe_async::*;
-use smb::sync_helpers::*;
 use smb::{Client, CreateOptions, FileAccessMask, FileAttributes, resource::*};
 use std::collections::HashMap;
 use std::error::Error;
@@ -29,7 +28,7 @@ pub struct CopyCmd {
 }
 
 enum CopyFileValue {
-    Local(Mutex<fs::File>),
+    Local(LocalFile),
     Remote(File),
 }
 
@@ -57,7 +56,9 @@ impl CopyFile {
                     .truncate(!read)
                     .open(path_buf)
                     .await?;
-                CopyFileValue::Local(Mutex::new(file))
+                #[cfg(feature = "async")]
+                let file = file.into_std().await;
+                CopyFileValue::Local(LocalFile::new(file))
             }
             Path::Remote(unc_path) => {
                 client

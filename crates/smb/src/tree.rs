@@ -20,7 +20,7 @@ use smb_msg::{
 
 use crate::{
     Error, NegotiateMismatch, Resource, SecurityPolicyError, SecurityViolation,
-    msg_handler::{HandlerReference, MessageHandler},
+    msg_handler::{FsctlHandler, HandlerReference, MessageHandler},
     session::{ChannelMessageHandler, SessionInfo, SessionMessageHandler},
 };
 mod dfs_tree;
@@ -342,14 +342,16 @@ impl Tree {
         Ok(())
     }
 
-    // TODO: Make it common with ResourceHandle::fsctl_with_options
+    /// Sends an FSCTL message that isn't for an open file on this tree.
     #[maybe_async]
     pub(crate) async fn fsctl_with_options<T: FsctlRequest>(
         &self,
         request: T,
         max_output_response: u32,
     ) -> crate::Result<T::Response> {
-        self._fsctl(request, max_output_response, false).await
+        self.handler
+            .fsctl(FileId::FULL, request, max_output_response)
+            .await
     }
 
     /// Sends the FSCTL `request` on this tree and returns the server's answer. A `signed`
@@ -454,11 +456,13 @@ impl MessageHandler for TreeMessageHandler {
         mut msg: crate::msg_handler::OutgoingMessage,
     ) -> crate::Result<crate::msg_handler::SendMessageResult> {
         self.info()?;
+        // An async header (a CANCEL of a pending request) has no TreeId, but on an
+        // encrypted share it must be encrypted all the same (MS-SMB2 3.2.4.1.8).
         if !msg.message.header.flags.async_command() {
             msg.message.header.tree_id = self.tree_id.load(Ordering::SeqCst).into();
-            if self.info.share_flags.encrypt_data() {
-                msg.encrypt = true;
-            }
+        }
+        if self.info.share_flags.encrypt_data() {
+            msg.encrypt = true;
         }
 
         self.upstream.sendo(msg).await
@@ -490,6 +494,8 @@ impl MessageHandler for TreeMessageHandler {
         Ok(msg)
     }
 }
+
+impl FsctlHandler for TreeMessageHandler {}
 
 #[cfg(not(feature = "async"))]
 impl Drop for TreeMessageHandler {
@@ -541,6 +547,29 @@ pub(crate) mod tests {
         msg_handler::HandlerReference,
     };
     use smb_msg::{Dialect, SessionFlags, ShareFlags, ShareType};
+
+    /// A connected disk tree with id `tree_id` on `upstream`.
+    pub(crate) fn tree_for_test(upstream: &Upstream, tree_id: u32) -> Tree {
+        Tree {
+            handler: TreeMessageHandler::new(
+                upstream,
+                tree_id,
+                "test".into(),
+                TreeConnectInfo {
+                    share_type: ShareType::Disk,
+                    share_flags: ShareFlags::new(),
+                },
+            ),
+            conn_info: std::sync::Arc::new(
+                crate::connection::connection_info::tests::conn_info_for_test(Default::default()),
+            ),
+        }
+    }
+
+    /// Whether `tree` was disconnected, or a disconnect was attempted.
+    pub(crate) fn is_disconnected(tree: &Tree) -> bool {
+        tree.handler.info().is_err()
+    }
 
     /// A disk tree handler that is already disconnected, so dropping it sends nothing.
     pub(crate) fn handler_for_test(upstream: &Upstream) -> HandlerReference<TreeMessageHandler> {

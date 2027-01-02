@@ -221,10 +221,11 @@ pub struct WriteResponse {
 /// Reference: MS-SMB2 2.2.21
 #[smb_dtyp::mbitfield]
 pub struct WriteFlags {
-    /// Bypass cache and write directly to disk.
-    pub write_unbuffered: bool,
-    /// Ensure data is written to persistent storage before response.
+    /// Ensure data is written to persistent storage before response
+    /// (`SMB2_WRITEFLAG_WRITE_THROUGH`, 0x1).
     pub write_through: bool,
+    /// Bypass cache and write directly to disk (`SMB2_WRITEFLAG_WRITE_UNBUFFERED`, 0x2).
+    pub write_unbuffered: bool,
     #[skip]
     __: B30,
 }
@@ -234,6 +235,39 @@ mod tests {
     use crate::*;
 
     use super::*;
+
+    // WRITE requests that smb-rs sent to Samba 4.22.11 (SMB 3.1.1), captured with
+    // tcpdump. The 20 data bytes after the fixed part are left out. tshark decodes
+    // the Flags as "Write through" (0x1) and "Unbuffered" (0x2), and Samba wrote both.
+    test_request! {
+        write_through: Write {
+            offset: 0,
+            file_id: [
+                0xfc, 0xc7, 0x65, 0x3f, 0x00, 0x00, 0x00, 0x00, 0xb3, 0xd2, 0x9d, 0x12, 0x00, 0x00,
+                0x00, 0x00,
+            ]
+            .into(),
+            flags: WriteFlags::new().with_write_through(true),
+            length: 20,
+            _write_offset: (),
+        } => "31007000140000000000000000000000fcc7653f00000000b3d29d1200000000000000000000000000000000
+        01000000"
+    }
+
+    test_request! {
+        write_unbuffered: Write {
+            offset: 0,
+            file_id: [
+                0xfc, 0xc7, 0x65, 0x3f, 0x00, 0x00, 0x00, 0x00, 0xb3, 0xd2, 0x9d, 0x12, 0x00, 0x00,
+                0x00, 0x00,
+            ]
+            .into(),
+            flags: WriteFlags::new().with_write_unbuffered(true),
+            length: 20,
+            _write_offset: (),
+        } => "31007000140000000000000000000000fcc7653f00000000b3d29d1200000000000000000000000000000000
+        02000000"
+    }
 
     test_binrw_request! {
         struct FlushRequest {
