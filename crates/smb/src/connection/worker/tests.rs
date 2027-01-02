@@ -183,6 +183,42 @@ pub(crate) fn serve(script: Vec<Step>) -> SocketAddr {
     addr
 }
 
+/// Starts a server that accepts one connection and answers each request with
+/// `reply(request)`, framed, until the client closes the connection. `request` is the SMB2
+/// message without its transport header; a `None` reply writes nothing. Returns the
+/// requests, once the client has closed the connection.
+#[cfg_attr(not(feature = "sign_cmac"), allow(dead_code))]
+pub(crate) fn serve_requests(
+    mut reply: impl FnMut(&[u8]) -> Option<Vec<u8>> + Send + 'static,
+) -> (SocketAddr, std::thread::JoinHandle<Vec<Vec<u8>>>) {
+    use std::io::Read;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut requests = vec![];
+        loop {
+            // The client may close the connection at any point once it is done.
+            let mut len = [0; 4];
+            if socket.read_exact(&mut len).is_err() {
+                return requests;
+            }
+            let mut request = vec![0; u32::from_be_bytes(len) as usize];
+            if socket.read_exact(&mut request).is_err() {
+                return requests;
+            }
+            let answer = reply(&request);
+            requests.push(request);
+            if let Some(answer) = answer
+                && socket.write_all(&frame(answer)).is_err()
+            {
+                return requests;
+            }
+        }
+    });
+    (addr, server)
+}
+
 #[maybe_async::maybe_async]
 pub(crate) async fn start_worker(addr: SocketAddr) -> Arc<WorkerImpl> {
     let mut transport = TcpTransport::new(TIMEOUT);

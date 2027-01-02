@@ -7,7 +7,7 @@ use thiserror::Error;
 use crate::sync_helpers::ThreadGroupTag;
 use crate::{UncPath, connection::TransformError, sync_helpers::AcquireError};
 use smb_dtyp::Guid;
-use smb_msg::{Command, Dialect, ErrorResponse, NegotiateSecurityMode, Status};
+use smb_msg::{Command, Dialect, ErrorResponse, Status, ValidateNegotiateInfoResponse};
 
 #[derive(Debug)]
 pub enum TimedOutTask {
@@ -22,7 +22,8 @@ pub enum TimedOutTask {
 /// connection fail with [`Error::SecurityViolation`].
 ///
 /// With the `minimal-security-checks` feature, the client drops the connection only where
-/// MS-SMB2 requires it, the encrypted-message checks of 3.2.5.1.1.1. Other violations
+/// MS-SMB2 requires it: the encrypted-message checks of 3.2.5.1.1.1, and a failed
+/// validation of the negotiation (3.2.5.14.12). Other violations
 /// discard the message and fail only the request it answers (3.2.5.1.3).
 ///
 /// A refusal by the client's own configuration is a [`SecurityPolicyError`] instead.
@@ -58,48 +59,49 @@ pub enum SecurityViolation {
     /// changed on the way, for example to a lower dialect.
     #[error("the server's validation of the negotiation doesn't match it: {0}")]
     NegotiateValidationMismatch(NegotiateMismatch),
+    /// The server failed FSCTL_VALIDATE_NEGOTIATE_INFO with this status (MS-SMB2
+    /// 3.2.5.14.12). The client sends it only on SMB 3.0 and 3.0.2, whose servers implement
+    /// it (3.3.5.15.12), so the negotiation can't be validated.
+    #[error("the server failed the validation of the negotiation with status {status:#x}")]
+    NegotiateValidationFailed { status: u32 },
 }
 
-/// The first value of an FSCTL_VALIDATE_NEGOTIATE_INFO response that differs from the
-/// server's NEGOTIATE response (MS-SMB2 3.2.5.14.12): `negotiated` is the NEGOTIATE
-/// response's value, `validated` the FSCTL response's.
+/// An FSCTL_VALIDATE_NEGOTIATE_INFO response that differs from the server's NEGOTIATE
+/// response (MS-SMB2 3.2.5.14.12).
 #[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NegotiateMismatch {
-    #[error("Capabilities {validated:#x} differ from the negotiated {negotiated:#x}")]
-    Capabilities { negotiated: u32, validated: u32 },
-    #[error("ServerGuid {validated} differs from the negotiated {negotiated}")]
-    ServerGuid { negotiated: Guid, validated: Guid },
-    #[error("SecurityMode {validated:?} differs from the negotiated {negotiated:?}")]
-    SecurityMode {
-        negotiated: NegotiateSecurityMode,
-        validated: NegotiateSecurityMode,
-    },
-    #[error("Dialect {validated:?} differs from the negotiated {negotiated:?}")]
-    Dialect {
-        negotiated: Dialect,
-        validated: Dialect,
-    },
+#[error("the server validated {validated:?}, but negotiated {negotiated:?}")]
+pub struct NegotiateMismatch {
+    /// The response that the server's NEGOTIATE response implies: its Capabilities,
+    /// ServerGuid, SecurityMode and DialectRevision.
+    pub negotiated: ValidateNegotiateInfoResponse,
+    /// The server's FSCTL_VALIDATE_NEGOTIATE_INFO response.
+    pub validated: ValidateNegotiateInfoResponse,
 }
 
 impl SecurityViolation {
     /// Whether the client should drop the connection on this violation.
     ///
     /// Always, unless the `minimal-security-checks` feature is enabled. Then only for the
-    /// violations MS-SMB2 3.2.5.1.1.1 needs a disconnect for; the others fail only the
+    /// violations MS-SMB2 needs a disconnect for; the others fail only the
     /// message or operation they concern.
     pub(crate) fn should_disconnect(&self) -> bool {
         !cfg!(feature = "minimal-security-checks") || self.spec_requires_disconnect()
     }
 
-    /// Whether MS-SMB2 requires the client to disconnect on this violation (3.2.5.1.1.1).
+    /// Whether MS-SMB2 requires the client to disconnect on this violation (3.2.5.1.1.1,
+    /// 3.2.5.14.12).
     fn spec_requires_disconnect(&self) -> bool {
         matches!(
             self,
             Self::UnknownEncryptedSession { .. }
                 | Self::DecryptionFailed { .. }
                 | Self::EncryptedSessionIdMismatch { .. }
-                // MS-SMB2 3.2.5.14.12 terminates the connection on a mismatch.
+                // MS-SMB2 3.2.5.14.12 terminates the connection on a mismatch,
                 | Self::NegotiateValidationMismatch { .. }
+        ) || matches!(
+            self,
+            // and on STATUS_ACCESS_DENIED, but not on other errors.
+            Self::NegotiateValidationFailed { status } if *status == Status::AccessDenied as u32
         )
     }
 }

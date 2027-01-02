@@ -61,6 +61,17 @@ impl NegotiatedProperties {
         self.security_mode.signing_required()
     }
 
+    /// The FSCTL_VALIDATE_NEGOTIATE_INFO response that this NEGOTIATE response implies: the
+    /// values the server must answer with (MS-SMB2 3.2.5.14.12).
+    pub(crate) fn expected_validate_negotiate_response(&self) -> ValidateNegotiateInfoResponse {
+        ValidateNegotiateInfoResponse {
+            capabilities: self.caps,
+            guid: self.server_guid,
+            security_mode: self.security_mode,
+            dialect: self.selected_dialect,
+        }
+    }
+
     /// Returns the buffer size to request in a transaction-sized message (for
     /// example QUERY_DIRECTORY or QUERY_INFO): `requested`, or the server's
     /// [`max_transact_size`](Self::max_transact_size) if that is smaller.
@@ -90,6 +101,19 @@ pub struct ClientNegotiation {
     pub security_mode: NegotiateSecurityMode,
     /// The request's `Dialects` (`Connection.OfferedDialects`).
     pub supported_dialects: Vec<Dialect>,
+}
+
+impl ClientNegotiation {
+    /// The FSCTL_VALIDATE_NEGOTIATE_INFO request: what the client sent in NEGOTIATE, for
+    /// the server to compare with what it received (MS-SMB2 2.2.31.4, 3.2.5.5).
+    pub(crate) fn validate_negotiate_request(&self) -> ValidateNegotiateInfoRequest {
+        ValidateNegotiateInfoRequest {
+            capabilities: self.capabilities,
+            guid: self.guid,
+            security_mode: self.security_mode,
+            dialects: self.supported_dialects.clone(),
+        }
+    }
 }
 
 impl From<&NegotiateRequest> for ClientNegotiation {
