@@ -114,15 +114,24 @@ impl Session {
         }
         // A channel binds only to the session's own server. A 3.x client disconnects a
         // connection whose ServerGuid differs from the one known for that server
-        // (MS-SMB2 3.2.5.2). The GUID is a consistency check, not authentication
-        // (MS-SMB2 2.2.4): the signed binding exchange proves the server holds the key.
+        // (MS-SMB2 3.2.5.2). The GUID is not a secure identifier (MS-SMB2 2.2.4): the
+        // signed binding exchange is what proves the server has the session key. Under
+        // `minimal-security-checks` the client skips this check.
         if self.conn_info.negotiation.server_guid != conn_info.negotiation.server_guid {
-            return Err(Error::SessionBindRejected(
-                BindRejection::ServerGuidMismatch {
-                    session: self.conn_info.negotiation.server_guid,
-                    connection: conn_info.negotiation.server_guid,
-                },
-            ));
+            if cfg!(feature = "minimal-security-checks") {
+                log::warn!(
+                    "Binding to a connection whose server GUID {} differs from the session's {}",
+                    conn_info.negotiation.server_guid,
+                    self.conn_info.negotiation.server_guid
+                );
+            } else {
+                return Err(Error::SessionBindRejected(
+                    BindRejection::ServerGuidMismatch {
+                        session: self.conn_info.negotiation.server_guid,
+                        connection: conn_info.negotiation.server_guid,
+                    },
+                ));
+            }
         }
         // A binding request is always signed; `SigningMode::Disabled` never signs it.
         if conn_info.config.signing_mode == SigningMode::Disabled {
@@ -481,7 +490,8 @@ pub(crate) mod tests {
     }
 
     /// A channel is bound only to a connection to the session's own server, as its
-    /// ServerGuid identifies it. The check comes before anything is sent.
+    /// ServerGuid identifies it. The check comes before anything is sent. Under
+    /// `minimal-security-checks` the client skips it, so the bind fails later instead.
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
     async fn bind_rejects_another_server_guid() {
         let session = session_for_test(1).await;
@@ -500,13 +510,15 @@ pub(crate) mod tests {
             )
             .await;
 
-        assert!(
-            matches!(
-                result,
-                Err(Error::SessionBindRejected(
-                    BindRejection::ServerGuidMismatch { .. }
-                ))
-            ),
+        let guid_mismatch = matches!(
+            result,
+            Err(Error::SessionBindRejected(
+                BindRejection::ServerGuidMismatch { .. }
+            ))
+        );
+        assert_eq!(
+            guid_mismatch,
+            !cfg!(feature = "minimal-security-checks"),
             "{result:?}"
         );
     }

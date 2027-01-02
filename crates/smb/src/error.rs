@@ -179,7 +179,9 @@ pub enum BindRejection {
     ClientGuidMismatch { session: Guid, connection: Guid },
     /// The new connection's server reports another ServerGuid (MS-SMB2 2.2.4) than the
     /// session's server: it is a different server, so the client doesn't send it the
-    /// session's credentials.
+    /// session's credentials. Under the `minimal-security-checks` feature the client
+    /// doesn't check the ServerGuid: it logs a warning and binds anyway, since MS-SMB2
+    /// 2.2.4 does not make the GUID a secure identifier.
     #[error("the connection's server GUID {connection} differs from the session's {session}")]
     ServerGuidMismatch { session: Guid, connection: Guid },
     /// The session is a guest or anonymous session (MS-SMB2 3.3.5.5: STATUS_NOT_SUPPORTED).
