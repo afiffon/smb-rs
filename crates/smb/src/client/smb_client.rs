@@ -463,7 +463,10 @@ impl Client {
         Ok(())
     }
 
-    #[deprecated(note = "use `ipc_connect`")]
+    #[deprecated(
+        since = "0.15.0",
+        note = "use `ipc_connect`, which takes the user name and password"
+    )]
     pub async fn _ipc_connect(&self, server: &str, identity: &AuthIdentity) -> crate::Result<()> {
         let ipc_share = UncPath::ipc_share(server)?;
         self._share_connect(&ipc_share, identity).await?;
