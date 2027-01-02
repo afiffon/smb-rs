@@ -242,8 +242,8 @@ pub struct ConnectionConfig {
     /// Note, that if set, the minimum dialect must be less than or equal to the maximum dialect.
     ///
     /// Below SMB 3.1.1, the client can check that the negotiation wasn't changed on the way
-    /// only after the first TREE_CONNECT, and only on SMB 3.0 and 3.0.2
-    /// (FSCTL_VALIDATE_NEGOTIATE_INFO, MS-SMB2 3.2.5.5). Only a minimum of
+    /// only after the first TREE_CONNECT (FSCTL_VALIDATE_NEGOTIATE_INFO, MS-SMB2 3.2.5.5),
+    /// and a server on SMB 2.x may not support that. Only a minimum of
     /// [`Dialect::Smb0311`], or [`EncryptionMode::Required`], guarantees that a session the
     /// server would encrypt is encrypted.
     #[getset(get_copy = "pub")]

@@ -21,7 +21,7 @@ use smb_msg::{
 use crate::{
     Error, NegotiateMismatch, Resource, SecurityPolicyError, SecurityViolation,
     msg_handler::{HandlerReference, MessageHandler},
-    session::{SessionInfo, SessionMessageHandler},
+    session::{ChannelMessageHandler, SessionInfo, SessionMessageHandler},
 };
 mod dfs_tree;
 mod ipc_tree;
@@ -59,24 +59,22 @@ impl Tree {
             && !session.is_guest_or_null()?)
     }
 
-    /// Whether to validate the negotiation with FSCTL_VALIDATE_NEGOTIATE_INFO after a
-    /// TREE_CONNECT: on SMB 3.0 and 3.0.2, for a session that is not guest or anonymous.
-    /// `session` must be ready.
-    ///
-    /// MS-SMB2 3.2.5.5 validates below 3.1.1 whenever the client offered a 3.x dialect; on
-    /// 3.1.1 the preauthentication hash protects the negotiation instead. Only servers of
-    /// the 3.x family implement the FSCTL (3.3.5.15.12), so a 2.x server fails it, and the
-    /// client doesn't send it on 2.0.2 or 2.1: `min_dialect` is what rules out a downgrade
-    /// to those. A guest or anonymous session has no key to sign the request with, and
-    /// [`SigningMode::Disabled`] doesn't sign it.
+    /// MS-SMB2 3.2.5.5: below SMB 3.1.1, after a TREE_CONNECT, the client validates the
+    /// negotiation with FSCTL_VALIDATE_NEGOTIATE_INFO if it offered a 3.x dialect. On 3.1.1
+    /// the preauthentication hash protects the negotiation instead. A guest or anonymous
+    /// session has no key to sign the request with, and [`SigningMode::Disabled`] doesn't
+    /// sign it. `session` must be ready.
     fn _must_validate_negotiate(
         conn_info: &ConnectionInfo,
         session: &SessionInfo,
     ) -> crate::Result<bool> {
-        Ok(matches!(
-            conn_info.negotiation.selected_dialect,
-            Dialect::Smb030 | Dialect::Smb0302
-        ) && conn_info.config.signing_mode != SigningMode::Disabled
+        Ok(conn_info.negotiation.selected_dialect < Dialect::Smb0311
+            && conn_info
+                .client
+                .supported_dialects
+                .iter()
+                .any(Dialect::is_smb3)
+            && conn_info.config.signing_mode != SigningMode::Disabled
             && !session.is_guest_or_null()?)
     }
 
@@ -171,14 +169,27 @@ impl Tree {
     /// the session's signing policy, and checks that the server's signed answer matches its
     /// NEGOTIATE response.
     ///
-    /// An unsigned answer is a [`SecurityViolation::UnsignedMessage`], an error status a
-    /// [`SecurityViolation::NegotiateValidationFailed`], and a different answer a
-    /// [`SecurityViolation::NegotiateValidationMismatch`].
+    /// An unsigned answer is a [`SecurityViolation::UnsignedMessage`], and a different answer
+    /// a [`SecurityViolation::NegotiateValidationMismatch`]. An error status is a
+    /// [`SecurityViolation::NegotiateValidationFailed`] on SMB 3.0 and 3.0.2, whose servers
+    /// implement the FSCTL (3.3.5.15.12). On 2.0.2 and 2.1 the server may implement only
+    /// 2.x, which fails it: that error is signed with the session's key, so it comes from the
+    /// server the client authenticated, and it is accepted.
     async fn _validate_negotiate(&self, upstream: &Upstream) -> crate::Result<()> {
         let request = self.conn_info.client.validate_negotiate_request();
         let max_output_response = ValidateNegotiateInfoResponse::SIZE as u32;
+        let dialect = self.conn_info.negotiation.selected_dialect;
         let validated = match self._fsctl(request, max_output_response, true).await {
             Ok(validated) => validated,
+            // The channel reports a lost session unverified: it proves nothing.
+            Err(
+                Error::ReceivedErrorMessage(status, _) | Error::UnexpectedMessageStatus(status),
+            ) if !dialect.is_smb3() && !ChannelMessageHandler::is_session_lost_status(status) => {
+                log::debug!(
+                    "The server does not validate the negotiation on {dialect:?} (status {status:#x})."
+                );
+                return Ok(());
+            }
             Err(
                 Error::ReceivedErrorMessage(status, _) | Error::UnexpectedMessageStatus(status),
             ) => {
@@ -583,49 +594,54 @@ pub(crate) mod tests {
         }
     }
 
-    /// MS-SMB2 3.2.5.5: the negotiation is validated on SMB 3.0 and 3.0.2, for a session that
-    /// is not guest or anonymous, in every mode that signs. Not on 2.x, even with 3.x offered
-    /// (the fixture offers every dialect), and not on 3.1.1.
+    /// MS-SMB2 3.2.5.5: below 3.1.1, the negotiation is validated if the client offered a
+    /// 3.x dialect, for a session that is not guest or anonymous, in every mode that signs.
     #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
-    async fn negotiation_validated_on_30_and_302_authenticated_sessions() {
+    async fn negotiation_validated_below_311_if_3x_offered() {
         use crate::connection::transformer::tests::ready_session;
         use Dialect::*;
         use SigningMode::*;
         let named = SessionFlags::new();
         let guest = SessionFlags::new().with_is_guest(true);
         let null = SessionFlags::new().with_is_null_session(true);
+        const ALL: &[Dialect] = &Dialect::ALL;
+        const ONLY_2X: &[Dialect] = &[Smb0202, Smb021];
         #[rustfmt::skip]
         let cases = [
-            // dialect, mode, session flags, expected
-            (Smb030, Enabled, named, true),
-            (Smb0302, Enabled, named, true),
-            (Smb0302, RequiredUnlessGuest, named, true),
-            (Smb0302, Required, named, true),
-            (Smb030, Required, named, true),
-            (Smb0302, Disabled, named, false),
-            (Smb030, Disabled, named, false),
-            (Smb0302, Enabled, guest, false),
-            (Smb0302, Enabled, null, false),
-            (Smb030, RequiredUnlessGuest, guest, false),
-            (Smb030, RequiredUnlessGuest, null, false),
-            (Smb0202, Enabled, named, false),
-            (Smb021, Enabled, named, false),
-            (Smb021, Required, named, false),
-            (Smb0311, Enabled, named, false),
-            (Smb0311, Required, named, false),
+            // dialect, offered, mode, session flags, expected
+            (Smb030, ALL, Enabled, named, true),
+            (Smb0302, ALL, Enabled, named, true),
+            (Smb0302, ALL, RequiredUnlessGuest, named, true),
+            (Smb0302, ALL, Required, named, true),
+            (Smb0202, ALL, Enabled, named, true),
+            (Smb021, ALL, Enabled, named, true),
+            (Smb021, ALL, Required, named, true),
+            (Smb021, ONLY_2X, Enabled, named, false),
+            (Smb0202, ONLY_2X, Required, named, false),
+            (Smb0302, ALL, Disabled, named, false),
+            (Smb021, ALL, Disabled, named, false),
+            (Smb0302, ALL, Enabled, guest, false),
+            (Smb0302, ALL, Enabled, null, false),
+            (Smb030, ALL, RequiredUnlessGuest, guest, false),
+            (Smb021, ALL, RequiredUnlessGuest, null, false),
+            (Smb0311, ALL, Enabled, named, false),
+            (Smb0311, ALL, Required, named, false),
         ];
-        for (dialect, mode, flags, expected) in cases {
-            // The session is set up on SMB 3.0.2; only the dialect check reads `info`.
+        for (dialect, offered, mode, flags, expected) in cases {
+            // The session is set up on SMB 3.0.2; only the checks read `info`.
             let mut info = conn_info(mode);
             let session = ready_session(1, flags, &info);
             info.negotiation.selected_dialect = dialect;
+            info.client.supported_dialects = offered.to_vec();
             let state = session.read().await.unwrap();
             let session = state.session.read().await.unwrap();
             let actual = Tree::_must_validate_negotiate(&info, &session).unwrap();
-            assert_eq!(actual, expected, "{dialect:?}, {mode:?}, {flags:?}");
+            assert_eq!(
+                actual, expected,
+                "{dialect:?}, {offered:?}, {mode:?}, {flags:?}"
+            );
         }
     }
-
     #[cfg(feature = "sign_cmac")]
     mod loopback {
         use super::{SigningMode, Tree, conn_info};
@@ -895,11 +911,12 @@ pub(crate) mod tests {
             assert_eq!(ioctl.buffer, expected, "{name}");
         }
 
-        /// MS-SMB2 3.2.5.5, 3.2.5.14.12: on SMB 3.0.2, a named session validates the negotiation
+        /// MS-SMB2 3.2.5.5, 3.2.5.14.12: below 3.1.1, a named session validates the negotiation
         /// after TREE_CONNECT with a signed FSCTL_VALIDATE_NEGOTIATE_INFO, also when the session
-        /// doesn't sign. The answer must be signed, must not be an error, and must match the
-        /// server's NEGOTIATE response, or the connection is dropped. The client used to skip
-        /// the validation, so a downgraded negotiation went unnoticed.
+        /// doesn't sign. The answer must be signed and match the server's NEGOTIATE response, or
+        /// the connection is dropped. A signed error is accepted only on 2.x, from a server
+        /// that implements only 2.x. The client used to skip the validation, so a downgraded
+        /// negotiation went unnoticed.
         #[maybe_async::test(not(feature = "async"), async(feature = "async", tokio::test))]
         async fn negotiation_is_validated() {
             use SecurityViolation::*;
@@ -979,11 +996,36 @@ pub(crate) mod tests {
                 assert_eq!(actual, expected, "{name}");
             }
 
-            // No FSCTL on SMB 2.1, though the client offered 3.x.
-            let (actual, requests) = connect(Enabled, Dialect::Smb021, true, matching()).await;
-            assert_eq!(actual, Outcome::Connected, "SMB 2.1");
-            let commands: Vec<_> = requests.iter().map(|r| r.header.command).collect();
-            assert_eq!(commands, [Command::TreeConnect], "SMB 2.1");
+            // On SMB 2.1, with 3.x offered, a signed error is a 2.x server's answer. A 3.x
+            // server answers with its real dialect.
+            let on_21 = ValidateNegotiateInfoResponse {
+                dialect: Dialect::Smb021,
+                ..negotiated()
+            };
+            let downgraded = Outcome::Violation(NegotiateValidationMismatch(NegotiateMismatch {
+                negotiated: on_21,
+                validated: negotiated(),
+            }));
+            let matching_21 = Validation {
+                body: on_21,
+                ..matching()
+            };
+            #[rustfmt::skip]
+            let cases = [
+                // name, validation, expected
+                ("match", matching_21, Outcome::Connected),
+                ("signed NOT_SUPPORTED", error(Sign::Yes, Status::NotSupported), Outcome::Connected),
+                ("unsigned NOT_SUPPORTED", error(Sign::No, Status::NotSupported), unsigned),
+                ("signed, the server's real dialect", matching(), downgraded),
+            ];
+            for (name, validation, expected) in cases {
+                let name = format!("SMB 2.1, {name}");
+                let (actual, requests) = connect(Enabled, Dialect::Smb021, true, validation).await;
+                let commands: Vec<_> = requests.iter().map(|r| r.header.command).collect();
+                assert_eq!(commands, [Command::TreeConnect, Command::Ioctl], "{name}");
+                assert_validate_request(&requests[1], &name);
+                assert_eq!(actual, expected, "{name}");
+            }
         }
 
         /// The server signs its response to a signed TREE_CONNECT (MS-SMB2 3.3.4.1.1), as on SMB

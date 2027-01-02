@@ -163,9 +163,9 @@ Request-specific checks belong with that request, not in the shared pipeline
   a session that doesn't sign (`Enabled`, `ReceiveOptions::signed_request`):
   an unsigned one is `UnsignedMessage`, and its share flags, such as
   `ENCRYPT_DATA`, are not trusted.
-- **On SMB 3.0 and 3.0.2, the negotiation is validated after TREE_CONNECT**
+- **Below 3.1.1, the negotiation is validated after TREE_CONNECT**
   (FSCTL_VALIDATE_NEGOTIATE_INFO, MS-SMB2 3.2.5.5, 3.2.5.14.12), when the
-  session is not guest or anonymous. `Tree::_must_validate_negotiate`
+  client offered a 3.x dialect and the session is not guest or anonymous. `Tree::_must_validate_negotiate`
   decides, and `Tree::_validate_negotiate` sends the request on the new tree
   through `Tree::_fsctl`, signed whatever the mode, with what the client sent
   in NEGOTIATE (`ClientNegotiation::validate_negotiate_request`). The
@@ -173,13 +173,12 @@ Request-specific checks belong with that request, not in the shared pipeline
   `NegotiatedProperties::expected_validate_negotiate_response` (the server's
   Capabilities, ServerGuid, SecurityMode and dialect); a difference is
   `NegotiateValidationMismatch`, which carries both responses
-  (`NegotiateMismatch`). A server of the 3.x family implements the FSCTL
-  (3.3.5.15.12), so any error status, signed or not, fails the tree connect
-  too: unsigned it is `UnsignedMessage`, signed
-  `NegotiateValidationFailed`. 3.2.5.5 also validates a 2.0.2 or 2.1
-  negotiation when the client offered 3.x, but a 2.x-only server fails the
-  FSCTL, so the client doesn't send it there (section 8). `Disabled` doesn't
-  sign the request, so it doesn't validate.
+  (`NegotiateMismatch`). An unsigned error is `UnsignedMessage`. On 3.0 and
+  3.0.2 a signed error is `NegotiateValidationFailed`: 3.x servers implement
+  the FSCTL (3.3.5.15.12). On 2.0.2 and 2.1 a signed error is accepted: a
+  2.x-only server fails the FSCTL, and the signature shows the error comes
+  from the authenticated server. `Disabled` doesn't sign the request, so it
+  doesn't validate.
 - **A response to a request signed whatever the mode must be signed.** The
   server signs its response to a signed request (3.3.4.1.1). A caller that
   signs a request its session wouldn't sign (the 3.1.1 TREE_CONNECT, the
@@ -342,9 +341,9 @@ unchanged by the signing-mode work.
 - **Encryption is guaranteed only with `min_dialect = Smb0311` or
   `EncryptionMode::Required`.** Below 3.1.1 nothing ties the keys to
   NEGOTIATE, and the negotiation is checked only after the first
-  TREE_CONNECT, and only on 3.0 and 3.0.2 (section 4). A negotiation
-  changed to 2.0.2 or 2.1, and any negotiation under `SigningMode::Disabled`,
-  go undetected. The default `min_dialect` still allows 2.0.2.
+  TREE_CONNECT (section 4). A 2.x server's signed error, and
+  `SigningMode::Disabled`, leave a changed negotiation undetected. The
+  default `min_dialect` still allows 2.0.2.
 
 - **Compound responses** are not parsed as compounds, so only the
   single-message SessionId rule of 3.2.5.1.1.1 applies after decryption.

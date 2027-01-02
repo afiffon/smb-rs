@@ -254,6 +254,13 @@ impl ChannelMessageHandler {
         self._check_session_status(incoming)
     }
 
+    /// Whether `status` says that the session is gone. The channel reports such a response
+    /// without verifying its signature or encryption (see `_check_session_status`).
+    pub(crate) fn is_session_lost_status(status: u32) -> bool {
+        status == Status::NetworkSessionExpired as u32
+            || status == Status::UserSessionDeleted as u32
+    }
+
     fn _check_session_status(&self, incoming: IncomingMessage) -> crate::Result<IncomingMessage> {
         // Report lost sessions before requiring their former protection keys.
         // This is a narrow error-reporting policy, not an exhaustive list of
@@ -262,9 +269,7 @@ impl ChannelMessageHandler {
         // specifies session-expiration handling.
         // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/36172e53-ac81-48fb-b2e3-caa3761b9157
         // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/717222e4-72c6-40e7-9121-a9646d874058
-        if incoming.message.header.status == Status::NetworkSessionExpired as u32
-            || incoming.message.header.status == Status::UserSessionDeleted as u32
-        {
+        if Self::is_session_lost_status(incoming.message.header.status) {
             self._verify_session_id(&incoming)?;
             return Err(incoming.into_status_error());
         }

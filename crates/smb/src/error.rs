@@ -59,9 +59,9 @@ pub enum SecurityViolation {
     /// changed on the way, for example to a lower dialect.
     #[error("the server's validation of the negotiation doesn't match it: {0}")]
     NegotiateValidationMismatch(NegotiateMismatch),
-    /// The server failed FSCTL_VALIDATE_NEGOTIATE_INFO with this status (MS-SMB2
-    /// 3.2.5.14.12). The client sends it only on SMB 3.0 and 3.0.2, whose servers implement
-    /// it (3.3.5.15.12), so the negotiation can't be validated.
+    /// The server failed FSCTL_VALIDATE_NEGOTIATE_INFO with this status on SMB 3.0 or 3.0.2
+    /// (MS-SMB2 3.2.5.14.12), whose servers implement it (3.3.5.15.12), so the negotiation
+    /// can't be validated.
     #[error("the server failed the validation of the negotiation with status {status:#x}")]
     NegotiateValidationFailed { status: u32 },
 }
