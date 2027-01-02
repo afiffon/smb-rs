@@ -31,14 +31,16 @@ pub enum EncryptionMode {
 /// - on SMB 3.1.1, a TREE_CONNECT request on a session that is not guest, anonymous or
 ///   encrypted (3.2.4.2.4). [`SigningMode::Disabled`] never signs, so it can't use
 ///   SMB 3.1.1;
-/// - the server's final SESSION_SETUP response, which the client verifies (3.2.5.3.1
-///   requires it on SMB 3.1.1; this client checks it on every dialect, and servers always
-///   sign it). The only exception is a guest or anonymous session when the client logs on
-///   as `/GUEST` or anonymously;
+/// - the server's final SESSION_SETUP response of a session that is not guest or
+///   anonymous, which the client verifies (3.2.5.3.1 requires it on SMB 3.1.1; this
+///   client checks it on every dialect, and servers always sign it);
 /// - a session binding request, for multichannel (the server rejects an unsigned one, 3.3.5.5), except in
 ///   [`SigningMode::Disabled`], which refuses binding instead.
 ///
 /// So every session that gets keys needs a signer in the build: see the `sign_*` features.
+///
+/// In every mode, `/GUEST` and anonymous logons must get a guest or anonymous session, and
+/// other users an authenticated one ([`crate::SecurityViolation::SessionKindMismatch`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum SigningMode {
@@ -54,23 +56,15 @@ pub enum SigningMode {
     /// - session binding and multichannel are refused
     ///   ([`SecurityPolicyError::BindingRequiresSigning`]), in
     ///   [`ConnectionConfig::validate`] and when binding;
-    /// - the negotiation is not validated after a TREE_CONNECT (FSCTL_VALIDATE_NEGOTIATE_INFO,
-    ///   MS-SMB2 3.2.5.5), which must be signed.
+    /// - the negotiation is not validated (FSCTL_VALIDATE_NEGOTIATE_INFO, MS-SMB2 3.2.5.5).
     ///
     /// The client still verifies the server's signed final SESSION_SETUP response.
     Disabled,
     /// Sign only when the server requires it. This is the MS-SMB2 client default
-    /// (`RequireMessageSigning` is FALSE). Guest and anonymous sessions are allowed, unsigned,
-    /// when the client logs on as `/GUEST` or anonymously (an empty user name).
+    /// (`RequireMessageSigning` is FALSE). Guest and anonymous sessions are allowed, unsigned.
     Enabled,
     /// Sign every authenticated session, whether or not the server requires it.
-    /// Guest and anonymous sessions are allowed, unsigned, when the client logs on as
-    /// `/GUEST` or anonymously (an empty user name).
-    ///
-    /// Any other user gets a signed session or none: the server's unsigned final
-    /// SESSION_SETUP response is not authenticated, so its guest flag is not trusted, and
-    /// setup fails with [`crate::SecurityViolation::UnsignedMessage`]. A server that maps a
-    /// named user to its guest account is therefore refused; log on as `/GUEST` instead.
+    /// Guest and anonymous sessions are allowed, unsigned.
     RequiredUnlessGuest,
     /// Sign every session, and reject guest and anonymous sessions.
     /// The client also tells the server that it requires signing (`SIGNING_REQUIRED`).
@@ -241,11 +235,8 @@ pub struct ConnectionConfig {
     ///
     /// Note, that if set, the minimum dialect must be less than or equal to the maximum dialect.
     ///
-    /// Below SMB 3.1.1, the client can check that the negotiation wasn't changed on the way
-    /// only after the first TREE_CONNECT (FSCTL_VALIDATE_NEGOTIATE_INFO, MS-SMB2 3.2.5.5),
-    /// and a server on SMB 2.x may not support that. Only a minimum of
-    /// [`Dialect::Smb0311`], or [`EncryptionMode::Required`], guarantees that a session the
-    /// server would encrypt is encrypted.
+    /// Below SMB 3.1.1, a changed negotiation is detected only after the first TREE_CONNECT
+    /// (MS-SMB2 3.2.5.5).
     #[getset(get_copy = "pub")]
     pub(crate) min_dialect: Option<Dialect>,
 
