@@ -10,7 +10,7 @@ use smb_msg::{
 use crate::FileCreateArgs;
 use crate::connection::SigningMode;
 use crate::connection::connection_info::ConnectionInfo;
-use crate::msg_handler::{IncomingMessage, ReceiveOptions};
+use crate::msg_handler::ReceiveOptions;
 use smb_fscc::{FileAccessMask, FileAttributes};
 use smb_msg::{
     CreateOptions, RequestContent, ShareFlags, ShareType,
@@ -84,23 +84,6 @@ impl Tree {
             && !session.is_guest_or_null()?)
     }
 
-    /// Fails with [`SecurityViolation::UnsignedMessage`], and reports it so that the
-    /// connection is dropped, if `response` answers a signed request but is neither signed nor
-    /// encrypted. The response of a session that signs or encrypts is checked by its channel
-    /// already; this covers one that doesn't, whose request was signed anyway.
-    async fn _require_signed_response(
-        upstream: &Upstream,
-        response: &IncomingMessage,
-    ) -> crate::Result<()> {
-        if response.form.signed_or_encrypted() {
-            return Ok(());
-        }
-        let command = response.message.header.command;
-        Err(upstream
-            .report_violation(SecurityViolation::UnsignedMessage { command })
-            .await)
-    }
-
     /// Connects to a tree on the session of `upstream`.
     pub(crate) async fn connect(
         name: &str,
@@ -119,13 +102,12 @@ impl Tree {
         if must_sign {
             request.message.header.flags.set_signed(true);
         }
-        // send and receive tree request & response.
-        let response = upstream.sendo_recv(request).await?;
-        // The server signs the response to a signed request (MS-SMB2 3.3.4.1.1). An unsigned
-        // one isn't authentic, and its share flags (such as ENCRYPT_DATA) can't be trusted.
-        if must_sign {
-            Self::_require_signed_response(upstream, &response).await?;
-        }
+        // A signed request needs a signed response: an unsigned one isn't authentic, and its
+        // share flags (such as ENCRYPT_DATA) can't be trusted.
+        let options = ReceiveOptions::default()
+            .with_cmd(Some(Command::TreeConnect))
+            .with_signed_request(must_sign);
+        let response = upstream.sendo_recvo(request, options).await?;
 
         let content = response.message.content.to_treeconnect()?;
 
@@ -226,9 +208,9 @@ impl Tree {
         // The status is checked below, once the response is known to be authentic.
         let options = ReceiveOptions::default()
             .with_cmd(Some(Command::Ioctl))
-            .with_skip_status_check(true);
+            .with_skip_status_check(true)
+            .with_signed_request(true);
         let response = self.handler.sendo_recvo(message, options).await?;
-        Self::_require_signed_response(upstream, &response).await?;
 
         let status = response.message.header.status;
         if NOT_IMPLEMENTED_STATUSES.contains(&status) {

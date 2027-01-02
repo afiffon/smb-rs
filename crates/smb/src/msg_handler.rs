@@ -237,6 +237,11 @@ pub struct ReceiveOptions<'a> {
     /// session protection has been verified. This does not skip authentication.
     pub(crate) skip_status_check: bool,
 
+    /// Whether the request was signed whatever the session's signing policy, so that its
+    /// response must be signed or encrypted: the server signs its response to a signed
+    /// request (MS-SMB2 3.3.4.1.1). The channel checks it. Defaults to false.
+    pub(crate) signed_request: bool,
+
     /// If set, this command will be checked against the received command.
     /// If not set, no check will be performed.
     pub(crate) cmd: Option<Command>,
@@ -282,6 +287,7 @@ impl<'a> Default for ReceiveOptions<'a> {
         ReceiveOptions {
             status: &[Status::Success],
             skip_status_check: false,
+            signed_request: false,
             cmd: None,
             msg_id: 0,
             allow_async: false,
